@@ -2427,3 +2427,9 @@ body.resizing {
 .msg .body table {
   --panel-solid: var(--bg);
 }
+
+/* The mic while a reply is on its way or playing (§33.6): a stop square that
+   is not "pressed" — it hangs up and records, rather than ending a clip. */
+#mic[data-voice='reply'] {
+  color: var(--accent);
+}

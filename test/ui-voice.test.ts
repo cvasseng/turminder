@@ -100,7 +100,38 @@ describe('the mic button exists only where it can work (§24.4, §33.6)', () => 
     const guard = js.slice(js.indexOf('if (isSecureContext && navigator.mediaDevices'));
     const onclick = guard.slice(guard.indexOf('.onclick = () => {'));
     expect(onclick).toContain('if (state.voice.recorder) stopRecording()');
-    expect(onclick).toContain('else void startRecording()');
+    expect(onclick).toContain('void startRecording()');
+  });
+
+  it('stays enabled while a reply is on its way, and a click stops it and records (§33.6)', () => {
+    const guard = js.slice(js.indexOf('if (isSecureContext && navigator.mediaDevices'));
+    const onclick = guard.slice(guard.indexOf('.onclick = () => {'), guard.indexOf('\n}'));
+    // Interrupting is the same click that records — stop first, then start.
+    expect(onclick).toMatch(
+      /if \(state\.voice\.busy\) stopReply\(\);\s*void startRecording\(\)/,
+    );
+    expect(onclick).not.toMatch(/if \(state\.voice\.busy\) return/);
+    expect(js).not.toContain("$('mic').disabled");
+    // One context for the page, woken inside the click (iOS), never closed
+    // per turn, and a context that will not run fails loudly.
+    expect(onclick).toContain('wakeAudio()');
+    expect(onclick.indexOf('wakeAudio()')).toBeLessThan(onclick.indexOf('startRecording'));
+    expect(functionSource('sendRecording')).not.toContain('new AudioCtx');
+    expect(functionSource('sendRecording')).not.toContain('ctx.close');
+    expect(functionSource('sendRecording')).toContain("ctx.state === 'running'");
+    expect(onclick).toContain('if (state.voice.opening) return');
+    const mode = functionSource('setMicMode');
+    expect(mode).toContain("'Stop and talk'");
+    expect(mode).toContain('aria-label');
+    expect(css).toContain("#mic[data-voice='reply']");
+  });
+
+  it('hangs up by aborting the request and cutting playback', () => {
+    const stop = functionSource('stopReply');
+    expect(stop).toContain('turn?.abort.abort()');
+    expect(stop).toContain('turn?.player?.stop()');
+    expect(functionSource('sendRecording')).toContain('signal: turn.abort.signal');
+    expect(functionSource('sendRecording')).toContain("e?.name !== 'AbortError'");
   });
 });
 
@@ -132,8 +163,12 @@ describe('a recording is re-encoded before it is sent (§33.2, §33.6)', () => {
     expect(encode).toContain("type: 'audio/wav'");
   });
 
-  it('closes the audio context and stops the mic tracks rather than leaking them', () => {
-    expect(functionSource('toVoiceWav')).toMatch(/finally\s*\{\s*void ctx\.close\(\)/);
+  it("decodes on the page's one audio context and stops the mic tracks rather than leaking them", () => {
+    // §33.6: one context for the page, woken by the click — a decode context
+    // per turn is a second context WebKit counts against.
+    const decode = functionSource('toVoiceWav');
+    expect(decode).toContain('state.voice.ctx');
+    expect(decode).not.toMatch(/new\s+\w*AudioC(on)?t(e)?x?\w*\(/);
     const start = functionSource('startRecording');
     expect(start).toContain('for (const track of stream.getTracks()) track.stop()');
   });
@@ -166,9 +201,7 @@ describe('every /api/voice status is a human sentence (App. E, §33.6)', () => {
 
   it('reports a network failure and a microphone refusal the same honest way', () => {
     const send = functionSource('sendRecording');
-    expect(send).toMatch(
-      /catch \(e\) \{\s*addMessage\('error', `voice request failed: \$\{e\.message\}`/,
-    );
+    expect(send).toMatch(/addMessage\('error', `voice request failed: \$\{e\.message\}`/);
     const start = functionSource('startRecording');
     expect(start).toContain(
       "addMessage('error', `couldn't reach the microphone: ${e.message}`",
@@ -189,10 +222,21 @@ describe('a reply lands in its conversation, not just in the speaker (§33.1, §
     expect(send).toContain('refreshConversations()');
   });
 
-  it('plays the reply like the voice-field preview already does (§33.5)', () => {
+  it('plays the reply as it arrives, never after the body ends (§33.6)', () => {
     const send = functionSource('sendRecording');
-    expect(send).toContain('URL.createObjectURL(await res.blob())');
-    expect(send).toContain('new Audio(url)');
-    expect(send).toContain('URL.revokeObjectURL(url)');
+    expect(send).toContain('res.body.getReader()');
+    expect(send).toContain('new ReplyWavStream()');
+    expect(send).toContain('new ReplyPlayer(ctx)');
+    expect(send).not.toContain('await res.blob()');
+    expect(send).not.toContain('new Audio(');
+    // A body that was not WAV is reported, not silently dropped.
+    expect(send).toContain('stream.finish()');
+    expect(html).toContain('<script src="/reply-audio.js"></script>');
+  });
+
+  it("appends the same form's speed to the voice preview (D.5)", () => {
+    const preview = functionSource('voicePreviewButton');
+    expect(preview).toContain("select.form?.elements?.namedItem('speed')?.value");
+    expect(preview).toContain('&speed=${encodeURIComponent(speed)}');
   });
 });

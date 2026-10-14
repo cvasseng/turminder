@@ -249,10 +249,11 @@ const state = {
   devices: [],
   /** Uploads waiting to be sent with the next message (§26.2). */
   pending: [],
-  /** The mic button's own state (§33.6): the live `MediaRecorder` and its
-   *  chunks while recording, null otherwise — never both null and mid-request,
-   *  which is what `busy` is for. */
-  voice: { recorder: null, chunks: [], busy: false },
+  /** The mic button's own state (§33.6): the live `MediaRecorder` while
+   *  recording; `opening` while the microphone is being asked for; `busy` and
+   *  `turn` (its AbortController) while a request or reply is in flight; and
+   *  `ctx`, the page's one AudioContext, woken by the mic click. */
+  voice: { recorder: null, busy: false, opening: false, turn: null, ctx: null },
   /** Endpoints and this conversation's override (§10.6). */
   models: { endpoints: [], override: null, effort: null, pending: null },
   retryMs: 500,
@@ -2938,9 +2939,16 @@ function voicePreviewButton(select, status) {
   button.addEventListener('click', async () => {
     button.disabled = true;
     try {
-      const res = await fetch(`/api/voice/preview?voice=${encodeURIComponent(select.value)}`, {
-        headers: { authorization: `Bearer ${token()}` },
-      });
+      // The same form's `speed` field, when it has one, so a pace is heard
+      // before it is chosen (D.5); the server rejects a value it cannot use.
+      const speed = select.form?.elements?.namedItem('speed')?.value;
+      const pace = speed ? `&speed=${encodeURIComponent(speed)}` : '';
+      const res = await fetch(
+        `/api/voice/preview?voice=${encodeURIComponent(select.value)}${pace}`,
+        {
+          headers: { authorization: `Bearer ${token()}` },
+        },
+      );
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         status.textContent = body.message || `preview failed: HTTP ${res.status}`;
@@ -3106,14 +3114,11 @@ function encodeWav(samples, sampleRate) {
 /** Whatever `MediaRecorder` produced, decoded and re-encoded as 16 kHz mono
  *  WAV (§33.6). */
 async function toVoiceWav(blob) {
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  const ctx = new AudioCtx();
-  let audioBuffer;
-  try {
-    audioBuffer = await ctx.decodeAudioData(await blob.arrayBuffer());
-  } finally {
-    void ctx.close();
-  }
+  // The page's one context (§33.6), which the click that ended the clip
+  // woke: a second context per turn is exactly what WebKit counts against.
+  const ctx = state.voice.ctx;
+  if (!ctx) throw new Error("this browser can't decode audio");
+  const audioBuffer = await ctx.decodeAudioData(await blob.arrayBuffer());
   const mono = downmixToMono(audioBuffer);
   return encodeWav(resampleLinear(mono, audioBuffer.sampleRate, 16000), 16000);
 }
@@ -3128,48 +3133,100 @@ function recorderMimeType() {
   return '';
 }
 
-function setMicRecording(on) {
+/** The mic button's three looks: `idle` (a mic), `recording` (a pressed stop
+ *  square: click ends the clip) and `reply` (a stop square while a request is
+ *  out or the answer plays: click cuts it and records the next, §33.6). */
+function setMicMode(mode) {
   const mic = $('mic');
-  mic.setAttribute('aria-pressed', String(on));
-  mic.title = on ? 'Stop recording' : 'Record a voice message';
+  mic.setAttribute('aria-pressed', String(mode === 'recording'));
+  mic.dataset.voice = mode;
+  mic.title =
+    mode === 'recording'
+      ? 'Stop recording'
+      : mode === 'reply'
+        ? 'Stop and talk'
+        : 'Record a voice message';
   mic.setAttribute('aria-label', mic.title);
-  paintIcon(mic, on ? 'stop' : 'mic');
+  paintIcon(mic, mode === 'idle' ? 'mic' : 'stop');
+}
+
+/** The page's one `AudioContext` (§33.6), made and `resume()`d inside the mic
+ *  click — iOS Safari only lets a context run if it was woken by a gesture,
+ *  and the reply arrives long after one. Never closed per turn. */
+function wakeAudio() {
+  try {
+    if (!state.voice.ctx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      state.voice.ctx = new AudioCtx();
+    }
+    state.voice.ctx.resume?.().catch(() => {});
+  } catch {
+    // a browser with no Web Audio: toVoiceWav finds no context and says so
+  }
 }
 
 async function startRecording() {
+  // Claimed before the await: a click while the browser is still opening the
+  // microphone is ignored, rather than opening a second recorder (§33.6).
+  state.voice.opening = true;
+  setMicMode('recording');
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (e) {
     addMessage('error', `couldn't reach the microphone: ${e.message}`, 'error');
+    setMicMode('idle');
     return;
+  } finally {
+    state.voice.opening = false;
   }
   const type = recorderMimeType();
   const recorder = type
     ? new MediaRecorder(stream, { mimeType: type })
     : new MediaRecorder(stream);
   state.voice.recorder = recorder;
-  state.voice.chunks = [];
+  const chunks = [];
   recorder.ondataavailable = (e) => {
-    if (e.data.size) state.voice.chunks.push(e.data);
+    if (e.data.size) chunks.push(e.data);
   };
   recorder.onstop = () => {
     for (const track of stream.getTracks()) track.stop();
-    void sendRecording(new Blob(state.voice.chunks, { type: recorder.mimeType }));
+    // No turn means the clip was hung up on before it ended: nothing to send.
+    if (recorder.turn) {
+      void sendRecording(new Blob(chunks, { type: recorder.mimeType }), recorder.turn);
+    }
   };
   recorder.start();
-  setMicRecording(true);
+  setMicMode('recording');
 }
 
+/** Ending the clip opens the turn at once, not when the recorder gets round to
+ *  `onstop`: from this click on the mic is the stop-and-talk button, and there
+ *  must be a request to hang up on (§33.6). */
 function stopRecording() {
-  state.voice.recorder?.stop();
+  const recorder = state.voice.recorder;
+  state.voice.turn = { abort: new window.AbortController(), player: null };
+  state.voice.busy = true;
+  if (recorder) recorder.turn = state.voice.turn;
+  recorder?.stop();
   state.voice.recorder = null;
-  setMicRecording(false);
+  setMicMode('reply');
+}
+
+/** Hang up on the turn in flight: abort the request (the server sees a client
+ *  hang-up, §33.2) and cut what is playing. The run still finishes there. */
+function stopReply() {
+  const turn = state.voice.turn;
+  state.voice.turn = null;
+  state.voice.busy = false;
+  turn?.abort.abort();
+  turn?.player?.stop();
+  setMicMode('idle');
 }
 
 /**
- * One utterance in, one reply out (§33.2, §33.6). The reply plays the same
- * way the voice-field preview already does (§33.5); the headers name what
+ * One utterance in, one reply out (§33.2, §33.6). The reply plays as it
+ * arrives (`ui/reply-audio.js`); the headers name what
  * was heard and where it landed. Already viewing that conversation: echo the
  * transcript the way a typed message is echoed before the server confirms it
  * (`$('composer').onsubmit`) — the reply itself is already streaming in live,
@@ -3177,18 +3234,21 @@ function stopRecording() {
  * Anywhere else: switch to it, the same way `chat.accepted` moving a turn
  * elsewhere already does.
  */
-async function sendRecording(rawBlob) {
-  state.voice.busy = true;
-  $('mic').disabled = true;
+async function sendRecording(rawBlob, turn) {
+  const live = () => state.voice.turn === turn;
   try {
     const wav = await toVoiceWav(rawBlob);
+    if (!live()) return;
     const res = await fetch('/api/voice', {
       method: 'POST',
       headers: { authorization: `Bearer ${token()}`, 'content-type': 'audio/wav' },
       body: wav,
+      signal: turn.abort.signal,
     });
+    if (!live()) return;
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
+      if (!live()) return;
       addMessage('error', voiceErrorMessage(res.status, body), 'error');
       return;
     }
@@ -3200,16 +3260,67 @@ async function sendRecording(rawBlob) {
       selectConversation(conversationId);
       refreshConversations();
     }
-    const url = URL.createObjectURL(await res.blob());
-    const audio = new Audio(url);
-    audio.addEventListener('ended', () => URL.revokeObjectURL(url), { once: true });
-    audio.addEventListener('error', () => URL.revokeObjectURL(url), { once: true });
-    await audio.play();
+    // Play as it arrives (§33.6): each run of samples is scheduled when it
+    // lands, on one context, never after the body ends.
+    const ctx = state.voice.ctx;
+    if (!ctx) throw new Error("this browser can't play audio");
+    const player = new ReplyPlayer(ctx);
+    turn.player = player;
+    let watchdog = null;
+    try {
+      const stream = new ReplyWavStream();
+      const feed = (bytes) => {
+        for (const piece of stream.push(bytes)) {
+          player.play(piece, stream.format);
+          // A context that is not running never plays and never ends a source,
+          // so `done()` would wait forever: say so instead (§33.6).
+          watchdog ??= setTimeout(() => {
+            if (ctx.state === 'running' || !live()) return;
+            addMessage(
+              'error',
+              "the browser won't play sound yet — tap the mic and try again",
+              'error',
+            );
+            stopReply();
+          }, 2000);
+        }
+        return !stream.error;
+      };
+      if (res.body) {
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!live()) return;
+          if (!feed(value)) {
+            void reader.cancel();
+            break;
+          }
+        }
+      } else {
+        feed(new Uint8Array(await res.arrayBuffer()));
+      }
+      if (!live()) return;
+      if (stream.finish()) {
+        addMessage('error', "the reply wasn't audio the browser could play", 'error');
+        return;
+      }
+      await player.done();
+    } finally {
+      clearTimeout(watchdog);
+      player.stop();
+    }
   } catch (e) {
-    addMessage('error', `voice request failed: ${e.message}`, 'error');
+    // A hang-up we asked for is not a failure.
+    if (live() && e?.name !== 'AbortError') {
+      addMessage('error', `voice request failed: ${e.message}`, 'error');
+    }
   } finally {
-    state.voice.busy = false;
-    $('mic').disabled = false;
+    if (live()) {
+      state.voice.turn = null;
+      state.voice.busy = false;
+      setMicMode('idle');
+    }
   }
 }
 
@@ -3218,9 +3329,15 @@ async function sendRecording(rawBlob) {
 if (isSecureContext && navigator.mediaDevices && window.MediaRecorder) {
   $('mic').hidden = false;
   $('mic').onclick = () => {
-    if (state.voice.busy) return;
+    if (state.voice.opening) return;
+    wakeAudio();
     if (state.voice.recorder) stopRecording();
-    else void startRecording();
+    else {
+      // While a request is out or the answer plays the mic is the interrupt:
+      // stop it and start recording in the same click (§33.6).
+      if (state.voice.busy) stopReply();
+      void startRecording();
+    }
   };
 }
 

@@ -139,6 +139,8 @@ export default tseslint.config(
         TOKEN_KEY: 'readonly',
         greetingLine: 'readonly',
         tokenVerdict: 'readonly',
+        ReplyWavStream: 'readonly',
+        ReplyPlayer: 'readonly',
       },
       sourceType: 'script',
     },
@@ -184,7 +186,8 @@ export default tseslint.config(
         'error',
         {
           argsIgnorePattern: '^_',
-          varsIgnorePattern: '^(_|previewKind$|greetingFor$|greetingLine$|tokenVerdict$)',
+          varsIgnorePattern:
+            '^(_|previewKind$|greetingFor$|greetingLine$|tokenVerdict$|ReplyWavStream$|ReplyPlayer$)',
         },
       ],
     },

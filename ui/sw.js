@@ -23,6 +23,7 @@ const PRECACHE = [
   '/greeting.js',
   '/preview.js',
   '/verdict.js',
+  '/reply-audio.js',
   '/app.js',
   '/style.css',
   '/manifest.webmanifest',

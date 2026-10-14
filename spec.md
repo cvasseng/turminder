@@ -6323,8 +6323,37 @@ API decodes the recording, `ui/app.js` downmixes it to mono, resamples to
 the 16-bit PCM — no dependency, and `/api/voice` stays exactly the one-format
 adapter §33.2 describes.
 
-The reply plays through an `Audio` element built from the response body,
-the same way `GET /api/voice/preview` already does (§33.5).
+**One voice system, two clients (normative; Christer, 2026-10-14).** The
+chat UI and the desktop shell are two clients of the same §33.2 route, and
+everything about a spoken turn that is not about the device lives on the
+server, once: transcription, the voice conversation, the `{{voice}}`
+fragment, `routes.voice` and its effort (§10.6), the sentence split, the
+acknowledgement, the speaking speed (§33.5). A client adds nothing of its
+own to what is heard or said. What *is* about the device follows the same
+three rules in both:
+
+- **Play as it arrives.** The reply is one streamed WAV (§33.2); the
+  client plays each run of samples as it lands, never after the body ends.
+  The chat UI reads `res.body` with a reader, takes the format from the
+  header, and schedules each piece of 16-bit PCM back to back on one Web
+  Audio `AudioContext` — one for the page, created and `resume()`d inside
+  the mic click before any `await`, because WebKit plays only from a
+  context a gesture woke; a context that will not run is an error the
+  page says, never a reply that waits forever — the browser's `ReplyAudio` (§28.6), as `ReplyWavStream` (the splitter)
+  and `ReplyPlayer` (the scheduler) in `ui/reply-audio.js`. Holding a
+  half-sample back, as the shell does, is the same rule.
+- **Stopping hangs up.** Stopping cuts playback and aborts the request
+  (`AbortController`), which the server sees as a client hang-up (§33.2);
+  the run finishes on the server and the conversation records it.
+- **Interrupting starts the next turn.** The shell interrupts on its wake
+  word (§28.6). The chat UI has no wake word, so the mic button is the
+  interrupt: it stays enabled while a reply plays, reads as a stop square,
+  and a click stops the reply **and starts recording** in the same click.
+  A second click ends that recording as usual.
+
+The chat UI shows the reply as text as well, because it is the chat: the
+voice conversation's `chat.delta` frames arrive on its socket like any
+other conversation's.
 `X-Turminder-Transcript` and `X-Turminder-Conversation` (§33.2) name what was
 heard and where it landed, and the chat UI opens that conversation, labelled
 `voice` like any other (§33.1). Every status `/api/voice` can answer —
@@ -7260,7 +7289,8 @@ and voice), secret_key?: string (required for secret fields — the target key
 in secrets/secrets.yaml)}`. A `voice` field is a select whose current
 option can be **previewed**: a play button fetches
 `GET /api/voice/preview?voice=<value>` with the device token and plays it
-inline (§33.5); validation is select's, and a surface that cannot play
+inline (§33.5) — with `&speed=<value>` of the same form's `speed` field when
+it has one, so a pace is heard before it is chosen; validation is select's, and a surface that cannot play
 audio renders it as a plain select. A `choice` renders its options as a **button
 row** — one click sets the value and submits the form (the UI hides the
 Submit button when every field is a choice); validation is select's:
