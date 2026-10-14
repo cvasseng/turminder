@@ -15,6 +15,12 @@
    so "try again" after a failure picks up from what was already built,
    instead of starting over or rebuilding it.
 
+ * A headless install can let its first device in without a token from the
+   logs: start the service with `TURMINDER_PAIR_FIRST_DEVICE=1` and the first
+   browser that opens it is connected without a click. The door shuts for good
+   once that device is in, or as soon as any device signs in, even if the
+   variable stays set.
+
  * Every run knows today's date and time from the start, and tool sets you
    stopped using in a conversation close again after three messages.
 
@@ -283,10 +289,13 @@
    with a different mouth: the same tools, the same permissions, the same
    record. Anything that needs your approval still asks on a screen.
 
- * The desktop app shows what it is doing while you talk to it: a small window
-   that says it is listening, then what it heard — within a fraction of a
-   second, long before the answer — then that it is working, then that it is
-   answering. It used to show nothing at all.
+ * The desktop app shows what it is doing while you talk to it: a small card at
+   the bottom of the screen that says it is listening, with a level bar that
+   moves when the microphone hears you, then what it heard — within a fraction
+   of a second, long before the answer — then that it is working, and
+   "answering" only once you can actually hear the answer. Click it to finish
+   talking, to stop an answer mid-sentence, or to open the conversation; the
+   hotkey and the tray stop an answer too. It used to show nothing at all.
 
  * A spoken answer that takes a while now says so out loud, once, rather than
    leaving the room in silence wondering whether it heard you. A quick answer
@@ -295,20 +304,27 @@
  * "Talk to it" in the tray starts a spoken turn with no key held and no wake
    word — the way in before you have set either up, and on a machine where
    something else already owns the hotkey. It listens until you stop talking,
-   and says "Stop listening" while it does if you change your mind.
+   and says "Stop listening" while it does if you change your mind. Click it
+   by mistake and say nothing, and after five seconds it gives up with a soft
+   tone and sends nothing.
 
  * The wake word is trained on your own voice, on your own machine: say the
    assistant's name five times and it learns that, in whatever language it is —
    no model download, nothing recorded kept, and nothing leaves the computer
    until you have actually triggered it. After a reply you have a few seconds to
-   ask a follow-up without saying the name again.
+   ask a follow-up without saying the name again — a bar on the card shows the
+   time left, and the words that started the follow-up are kept rather than
+   cut off.
 
  * The desktop app picks its microphone and speaker explicitly — both are in the
    tray, both are remembered, and one that will not open falls back to one that
    does and says so rather than listening to nothing. It opens the microphone
    once and shares it, so the wake word, a turn you started, and the moment
    after a reply are not three programs fighting over one device; and when
-   nothing is listening, nothing is open.
+   nothing is listening, nothing is open. The chime means "speak now": it
+   plays once the microphone is actually open, so the first word said on it
+   is kept, and the hotkey answers at once because the device list is read
+   at startup and on "Rescan devices", not on every press.
 
  * Quiet mode in the tray silences the whole app: no notifications, no spoken
    replies, no chime. Whatever arrives while it is on comes back when you switch
@@ -356,8 +372,9 @@
 
  * A model that thinks before answering can be told not to. Thinking is now a
    level like any other — off, low, high — pickable per conversation, and
-   spoken conversations turn it off by default because a second of silence
-   before the first word is a second too long.
+   spoken conversations turn it off by default — or down to the lowest level
+   the model offers, when it can't be switched off — because a second of
+   silence before the first word is a second too long.
 
  * The desktop app remembers which port it ran on and takes it again next
    launch, so a link to a chart or dashboard you opened in a browser tab still

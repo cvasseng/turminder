@@ -73,6 +73,14 @@ the one moment there is nobody to ask:
 npx tsx src/index.ts token create phone --qr
 ```
 
+On a VM or a box nobody watches, that token scrolls past in a journal. Start
+the service once with `TURMINDER_PAIR_FIRST_DEVICE=1` instead, and the first
+browser that opens it is connected without a click or a code. The door shuts
+for good as soon as that device is in, or as soon as any device signs in, and
+stays shut across restarts even with the variable still set. Until then,
+anyone who can reach the port can be that first device, so set it, connect,
+remove it, and keep the bind on a network you trust while it is set.
+
 ## Reaching it over a LAN
 
 Set `bind: 0.0.0.0:7787` in `~/.turminder/config/turminder.yaml` and put it

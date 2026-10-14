@@ -273,10 +273,17 @@ kroner, due Friday" instead of the three-line body it wrote for the screen.
 The words are always the server's; a device asks for a delivery by id and gets
 audio back.
 
-Thinking is off for spoken conversations where the model can be told to stop —
-a second of silence before the first word is a second too long — and every
+Thinking is off for spoken conversations where the model can be told to stop,
+and at the lowest level it offers where it can't — a second of silence before
+the first word is a second too long — and every
 transcription and every spoken sentence shows up in the Requests panel with
 what it cost.
+
+On the desktop, a small card at the bottom of the screen follows the turn: a
+level bar while it listens, so a wrong microphone shows as a flat line; what it
+heard; "working on it" until the answer is audible. The card is the off
+switch as well — click it to finish talking, to stop an answer mid-sentence, or
+to open the conversation.
 
 The chat has a microphone button too. Press it, speak, press again: what it
 heard appears in the conversation and the answer is played back. Browsers only
