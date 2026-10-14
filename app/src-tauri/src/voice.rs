@@ -54,7 +54,8 @@ pub enum Event {
     /// …and came up. The release is the end of the utterance (§28.6): no
     /// silence detection, the fastest path.
     HotkeyUp,
-    /// The wake word fired (V7).
+    /// The wake word fired (V7). Mid-reply it is also the interruption
+    /// (§28.6 *Saying the name interrupts*).
     WakeWord,
     /// "Talk to it" was clicked in the tray (§28.6). Push-to-talk without the
     /// key and the wake word without the name: the same turn, started
@@ -81,8 +82,12 @@ pub enum Action {
     /// Close the microphone and throw it away.
     Discard,
     /// Cut playback and drop the response mid-read (a client hang-up); the
-    /// follow-up window does not open. Not barge-in (§16): nothing new starts.
+    /// follow-up window does not open. Nothing new starts.
     StopReply,
+    /// `StopReply`, and a new end-pointed turn started in the same step: the
+    /// name said over a reply (§28.6 *Saying the name interrupts*). The new
+    /// turn opens like any wake-word turn — claim, chime, audio after it.
+    StopAndListen,
     /// Nothing to do — the trigger arrived at a moment that has no meaning.
     Ignore,
 }
@@ -140,7 +145,8 @@ impl Machine {
             }
             // The hotkey starts a turn from idle; while a reply is on its way
             // it stops it (below). It never starts a second turn over the
-            // first — that would be barge-in, which is §16.
+            // first: a press is how somebody says *stop*, and only the name
+            // means "stop, and listen" (§28.6).
             (State::Idle, Event::HotkeyDown) => {
                 self.state = State::Listening;
                 self.end_pointed = false;
@@ -179,6 +185,18 @@ impl Machine {
                 self.state = State::Idle;
                 Action::StopReply
             }
+            // Saying the name over a reply (§28.6): stopped as above, and a
+            // new turn listening at once. The wake word's own conditions
+            // still hold — quiet mode is exactly when a detector firing at
+            // the room must not cut anything — and `enabled` too, because the
+            // refusal above only guards idle.
+            (State::Uploading | State::Speaking, Event::WakeWord)
+                if self.enabled && self.wake_word && !self.quiet =>
+            {
+                self.state = State::Listening;
+                self.end_pointed = true;
+                Action::StopAndListen
+            }
             (State::Uploading, Event::ReplyStarted) => {
                 self.state = State::Speaking;
                 Action::Ignore
@@ -189,9 +207,9 @@ impl Machine {
             }
             // A key-up with no key-down (the shortcut plugin fires on both
             // edges and the app may have started with the key held, or the
-            // press stopped a reply), a wake word mid-reply, a summons while
-            // one is already happening: all no-ops, and deliberately not
-            // errors.
+            // press stopped a reply), a wake word mid-reply in quiet mode, a
+            // summons while one is already happening: all no-ops, and
+            // deliberately not errors.
             _ => Action::Ignore,
         }
     }
@@ -729,6 +747,13 @@ pub fn apply<L>(
             turn.stop.store(true, Ordering::Release);
             released.extend(turn.next(None));
         }
+        // The stop and the start, one retirement: the old turn's flag is set
+        // before its id goes, and the id it goes to is the new turn's — so no
+        // worker of the old one finds itself current again.
+        Action::StopAndListen => {
+            turn.stop.store(true, Ordering::Release);
+            released.extend(turn.next(install.take()));
+        }
         Action::SendUtterance => {
             send = turn.lease.take();
             turn.release_pending = send.is_none();
@@ -822,7 +847,7 @@ impl Voice {
         let done = apply(&mut turn, machine, event, guard, install)?;
         if matches!(
             done.action,
-            Action::StartListening | Action::Discard | Action::StopReply
+            Action::StartListening | Action::Discard | Action::StopReply | Action::StopAndListen
         ) {
             self.follow_up.lock().expect("follow-up poisoned").take();
         }
@@ -968,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn the_wake_word_needs_enabling_and_silence_and_an_idle_shell() {
+    fn the_wake_word_needs_enabling_and_silence() {
         let mut off = Machine::new(&on());
         assert_eq!(off.handle(Event::WakeWord), Action::Ignore);
         assert_eq!(off.state(), State::Idle);
@@ -987,12 +1012,9 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(live.handle(Event::WakeWord), Action::StartListening);
-        // And not while a reply is playing: barge-in is §16.
-        live.handle(Event::HotkeyUp);
-        live.handle(Event::ReplyStarted);
-        assert_eq!(live.state(), State::Speaking);
+        // And not a second time while that turn is still listening.
         assert_eq!(live.handle(Event::WakeWord), Action::Ignore);
-        assert_eq!(live.state(), State::Speaking);
+        assert_eq!(live.state(), State::Listening);
     }
 
     #[test]
@@ -1069,21 +1091,145 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_summons_or_a_wake_word_mid_reply_does_not_stop_it() {
-        // Only the press, *Stop* and the overlay's click stop a reply; the
-        // detector hearing its own name in the reply must not.
-        let mut m = Machine::new(&VoiceSettings {
+    fn woken() -> VoiceSettings {
+        VoiceSettings {
             enabled: true,
             wake_word: true,
             ..Default::default()
-        });
-        m.handle(Event::HotkeyDown);
-        m.handle(Event::HotkeyUp);
-        m.handle(Event::ReplyStarted);
-        assert_eq!(m.handle(Event::WakeWord), Action::Ignore);
-        assert_eq!(m.handle(Event::Summoned), Action::Ignore);
-        assert_eq!(m.state(), State::Speaking);
+        }
+    }
+
+    #[test]
+    fn a_summons_mid_reply_does_not_stop_it() {
+        // *Talk to it* reads *Stop* then, and that is the click that stops;
+        // the summons itself starts nothing over a reply.
+        for speaking in [false, true] {
+            let mut m = Machine::new(&woken());
+            m.handle(Event::HotkeyDown);
+            m.handle(Event::HotkeyUp);
+            if speaking {
+                m.handle(Event::ReplyStarted);
+            }
+            let before = m.state();
+            assert_eq!(m.handle(Event::Summoned), Action::Ignore);
+            assert_eq!(m.state(), before);
+        }
+    }
+
+    #[test]
+    fn the_name_mid_reply_stops_it_and_listens() {
+        // §28.6 *Saying the name interrupts*: thinking or speaking, the wake
+        // word stops the reply and starts an end-pointed turn, in one step.
+        for speaking in [false, true] {
+            let voice = Voice::default();
+            let settings = woken();
+            let old = voice
+                .transition(&settings, Event::HotkeyDown, None, None)
+                .unwrap()
+                .id;
+            voice.transition(&settings, Event::HotkeyUp, None, None);
+            if speaking {
+                voice
+                    .transition(&settings, Event::ReplyStarted, Some(old), None)
+                    .unwrap();
+                assert_eq!(voice.state(), State::Speaking);
+            }
+            let stop = voice.turn.lock().unwrap().stop.clone();
+            let cut = voice
+                .transition(&settings, Event::WakeWord, None, None)
+                .unwrap();
+            assert_eq!(cut.action, Action::StopAndListen);
+            assert!(cut.moved);
+            assert!(cut.end_pointed, "the new turn end-points, as any wake word");
+            assert!(
+                stop.load(Ordering::Acquire),
+                "the old reply's sink sees the stop"
+            );
+            assert_ne!(cut.id, old, "the new turn is the current one");
+            assert!(
+                !voice.turn.lock().unwrap().stop.load(Ordering::Acquire),
+                "and its own reply is not born stopped"
+            );
+            assert_eq!(voice.state(), State::Listening);
+        }
+    }
+
+    #[test]
+    fn the_old_turn_cannot_act_after_the_name_cut_it() {
+        // Its worker's Finished, ReplyStarted and follow-up window all speak
+        // for a retired id: nothing moves, and the new turn keeps listening.
+        let voice = Voice::default();
+        let settings = woken();
+        let old = voice
+            .transition(&settings, Event::HotkeyDown, None, None)
+            .unwrap()
+            .id;
+        voice.transition(&settings, Event::HotkeyUp, None, None);
+        voice
+            .transition(&settings, Event::ReplyStarted, Some(old), None)
+            .unwrap();
+        let new = voice
+            .transition(&settings, Event::WakeWord, None, None)
+            .unwrap()
+            .id;
+        assert!(voice
+            .transition(&settings, Event::Finished, Some(old), None)
+            .is_none());
+        assert!(voice
+            .transition(&settings, Event::ReplyStarted, Some(old), None)
+            .is_none());
+        assert!(!voice.open_follow_up(old, crate::wake::FollowUp::opening_now()));
+        assert!(voice.follow_up.lock().unwrap().is_none());
+        assert_eq!(voice.state(), State::Listening);
+        assert_eq!(voice.turn.lock().unwrap().id, new);
+        // The new turn ends the way any end-pointed one does.
+        let sent = voice
+            .transition(&settings, Event::HotkeyUp, Some(new), None)
+            .unwrap();
+        assert_eq!(sent.action, Action::SendUtterance);
+    }
+
+    #[test]
+    fn the_name_mid_reply_is_ignored_where_the_wake_word_is() {
+        // Quiet mode, the wake word off, voice off: the reply plays on.
+        let refusing = [
+            VoiceSettings {
+                quiet: true,
+                ..woken()
+            },
+            VoiceSettings {
+                wake_word: false,
+                ..woken()
+            },
+        ];
+        for settings in refusing {
+            let mut m = Machine::new(&settings);
+            m.handle(Event::HotkeyDown);
+            m.handle(Event::HotkeyUp);
+            m.handle(Event::ReplyStarted);
+            assert_eq!(m.handle(Event::WakeWord), Action::Ignore);
+            assert_eq!(m.state(), State::Speaking);
+        }
+        let mut off = Machine::new(&woken());
+        off.handle(Event::HotkeyDown);
+        off.handle(Event::HotkeyUp);
+        off.enabled = false;
+        assert_eq!(off.handle(Event::WakeWord), Action::Ignore);
+        assert_eq!(off.state(), State::Uploading);
+    }
+
+    #[test]
+    fn a_press_mid_reply_still_only_stops() {
+        // With the wake word on, the hotkey is still *stop*, never *stop and
+        // listen*: only the name starts a turn over a reply.
+        let mut turn = Turn::<u32>::default();
+        let mut m = Machine::new(&woken());
+        apply(&mut turn, &mut m, Event::HotkeyDown, None, None);
+        apply(&mut turn, &mut m, Event::HotkeyUp, None, None);
+        apply(&mut turn, &mut m, Event::ReplyStarted, None, None);
+        let stopped = apply(&mut turn, &mut m, Event::HotkeyDown, None, None).unwrap();
+        assert_eq!(stopped.action, Action::StopReply);
+        assert_eq!(m.state(), State::Idle);
     }
 
     #[test]

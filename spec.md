@@ -1971,8 +1971,11 @@ under their own grants.
   device the user holds (§14.3); a `confirm` raised by a voice turn is
   *spoken* and approved on a screen (§33.3). Revisit with speaker
   identification, not before.
-- **Barge-in** (interrupting the speaker by saying the wake word) and
-  **wake-word detectors beyond rustpotter** — openWakeWord via ONNX Runtime
+- **Barge-in by open speech** (any voice, not the name, stopping a reply):
+  without echo cancellation the microphone hears the reply itself, and on
+  speakers the assistant would interrupt itself. Barge-in by the wake word
+  is built (§28.6). And **wake-word detectors beyond rustpotter** —
+  openWakeWord via ONNX Runtime
   is the candidate when accuracy on a trained phrase proves insufficient;
   Porcupine is ruled out by its licence. (§28.6)
 - **Voice satellites** (an M5Stack Atom on an Echo Base, or a Wyoming-style
@@ -5124,7 +5127,8 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
     network — the open, the chime, the upload — runs on a worker. A
     key-up that arrives while the open is still in progress is held and
     applied when it completes: the release still ends the utterance.
-- **Stopping a reply (normative).** Not barge-in (§16): nothing new starts.
+- **Stopping a reply (normative).** Nothing new starts (the name does
+  that, below; open-speech barge-in is §16).
   While a turn is *thinking* or *speaking*, the hotkey press, *Talk to
   it* (which reads *Stop* then) and a click on the overlay each **stop
   it**: playback is cut, the response is dropped mid-read (which the
@@ -5135,6 +5139,19 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
   `(thinking | speaking, HotkeyDown | Cancelled) → idle` with action
   `StopReply`; the matching key-up then arrives in idle and is ignored.
   Quiet mode switched on stops a delivery being read aloud the same way.
+- **Saying the name interrupts (normative; Christer, 2026-10-14).** The
+  wake word heard while a turn is *thinking* or *speaking* stops the reply
+  exactly as above **and starts a new turn** in the same step — the
+  barge-in a person expects: "<name>, stop — actually…". The transition is
+  `(thinking | speaking, WakeWord) → listening` with action
+  `StopAndListen`, under the same conditions as any wake word (wake word
+  on, not quiet). The detector already listens through a reply; its claim
+  is shared, so the new turn's audio starts after the chime like any other.
+  Only the name does this: open speech stopping a reply is §16, because
+  without echo cancellation the microphone hears the reply itself.
+  The reply saying the name aloud could fire the detector the same way, so
+  the `{{voice}}` fragment (H.5) tells the model not to say its own name
+  unless asked; a reply that does anyway can cut itself off (LIMITS).
 - **Re-enrolling replaces the live template.** Enrolment stops the
   detector when it opens (it already does) and does **not** restart it
   until the enrolment window closes — not after training, because the
@@ -5246,8 +5263,9 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
   what puts the model on the box with the GPU and the microphone on the desk.
 - **Dependencies** are app-tier (App. J): `cpal`, `rodio`, `rustpotter`,
   `tauri-plugin-global-shortcut`, pinned in `app/Cargo.lock`. Linux first,
-  as §28 says — PipeWire and PulseAudio through `cpal`. Barge-in, voice
-  approval of confirms, and detectors beyond rustpotter are §16.
+  as §28 says — PipeWire and PulseAudio through `cpal`. Barge-in by open
+  speech, voice approval of confirms, and detectors beyond rustpotter are
+  §16.
 
 ### 28.7 Quick note from the tray (normative)
 

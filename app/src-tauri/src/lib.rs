@@ -481,8 +481,20 @@ fn carry_out(app: &tauri::AppHandle, done: voice::Transition<audio::Lease>) -> b
         tauri::async_runtime::spawn_blocking(move || drop(released));
     }
     let id = done.id;
+    // §28.6 *Stopping a reply*: the stop flag is already set and the turn
+    // retired (in the same step as the transition); what is left is the
+    // sound itself. The name said over a reply stops it the same way.
+    if matches!(done.action, Action::StopReply | Action::StopAndListen) {
+        if let Some(speaker) = voice.speaker.lock().expect("speaker slot poisoned").take() {
+            speaker.stop();
+        }
+    }
     match done.action {
-        Action::StartListening => {
+        // A start, or the start half of the name cutting a reply (§28.6
+        // *Saying the name interrupts*): the new turn claims, chimes and
+        // listens like any other, and the overlay moves to it once the claim
+        // exists. The detector is left running — it is what heard the name.
+        Action::StartListening | Action::StopAndListen => {
             let handle = app.clone();
             let end_pointed = done.end_pointed;
             tauri::async_runtime::spawn_blocking(move || open_turn(&handle, id, end_pointed));
@@ -505,13 +517,8 @@ fn carry_out(app: &tauri::AppHandle, done: voice::Transition<audio::Lease>) -> b
             });
             sync_wake_word(app);
         }
-        // §28.6 *Stopping a reply*: the stop flag is already set and the turn
-        // retired (in the same step as the transition); what is left is the
-        // sound itself, and saying so.
+        // Stopped and nothing new: saying so.
         Action::StopReply => {
-            if let Some(speaker) = voice.speaker.lock().expect("speaker slot poisoned").take() {
-                speaker.stop();
-            }
             overlay_for(app, id, |state| {
                 state.phase = voice::Phase::Idle;
                 state.problem = None;
