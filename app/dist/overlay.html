@@ -230,6 +230,8 @@
     done: 'click when done',
     stop: 'click to stop',
     open: 'open',
+    // Between a session's questions: the click ends the conversation.
+    end: 'click to end',
   };
 
   function setLevel(level) {
@@ -265,7 +267,10 @@
   function render(state) {
     const phase = state.phase || 'idle';
     card.dataset.phase = phase;
-    label.textContent = LABELS[phase] || phase;
+    // Between a session's questions it is simply listening (§28.6): the
+    // follow-up's "Still" is about a window that is about to close.
+    label.textContent =
+      phase === 'followup' && state.hint === 'end' ? 'Listening' : LABELS[phase] || phase;
     card.dataset.hint = state.hint || '';
     hint.textContent = HINTS[state.hint] || '';
     if (phase !== 'listening' && phase !== 'followup') setLevel(0);

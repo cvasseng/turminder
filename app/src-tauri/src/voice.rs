@@ -101,6 +101,12 @@ pub struct Machine {
     /// between the two (§28.6 *The overlay can be clicked*), and only the
     /// trigger knows which it was.
     end_pointed: bool,
+    /// A *Talk to it* session is open (§28.6 *"Talk to it" opens a voice
+    /// session*): the conversation outlives its turns, and only an ending —
+    /// `end_session`, `switch_off`, quiet arriving — closes it. Here rather
+    /// than in the caller so that the step which ends it is the step that
+    /// retires the turn, under the same two locks.
+    session: bool,
     /// Wake word and spoken deliveries are silenced by quiet mode; the hotkey
     /// is not — pressing it is the opposite of being disturbed.
     pub quiet: bool,
@@ -118,6 +124,7 @@ impl Machine {
         Self {
             state: State::Idle,
             end_pointed: false,
+            session: false,
             quiet: settings.quiet,
             wake_word: settings.wake_word,
             enabled: settings.enabled,
@@ -132,6 +139,11 @@ impl Machine {
     /// `Listening`; stale (and harmless) afterwards.
     pub fn end_pointed(&self) -> bool {
         self.end_pointed
+    }
+
+    /// Is a *Talk to it* session open?
+    pub fn in_session(&self) -> bool {
+        self.session
     }
 
     pub fn handle(&mut self, event: Event) -> Action {
@@ -167,10 +179,14 @@ impl Machine {
             // Summoning has none of those conditions but idleness: somebody
             // reached for the tray and chose this, which is the same argument
             // that lets the hotkey work in quiet mode. It is also the only way
-            // in on an install that never enrolled a wake word.
+            // in on an install that never enrolled a wake word. And it opens
+            // a session, or continues the one it is part of: the person who
+            // reached for the tray meant a conversation, not one question
+            // (§28.6 *"Talk to it" opens a voice session*).
             (State::Idle, Event::Summoned) => {
                 self.state = State::Listening;
                 self.end_pointed = true;
+                self.session = true;
                 Action::StartListening
             }
             (State::Listening, Event::Cancelled) => {
@@ -238,6 +254,8 @@ pub struct Utterance {
     /// unreachable, timed out (§28.6 *A trigger with nowhere to send*).
     /// `problem` then says so in a person's words, not the socket's.
     pub unreachable: bool,
+    /// The status the service refused with, when it refused (App. E).
+    pub status: Option<u16>,
 }
 
 /// The overlay's event name — the window shows what was heard and hides itself.
@@ -249,6 +267,51 @@ pub const STATE_EVENT: &str = "voice://state";
 pub const LEVEL_EVENT: &str = "voice://level";
 /// App. A `voice_level_hz`: `voice://level` emits per second while listening.
 pub const LEVEL_HZ: u32 = 15;
+
+/// App. A `voice_session_idle_s`: a *Talk to it* session with no speech for
+/// this long ends itself (§28.6) — long enough to think between questions,
+/// short enough that a session somebody walked away from does not keep the
+/// microphone all afternoon.
+pub const SESSION_IDLE_S: u32 = 120;
+
+/// Has a session been silent long enough to end (§28.6)? `since` is when it
+/// last heard anything or last began listening between questions. Instants
+/// in, so the rule is tested without waiting two minutes.
+pub fn session_idle(since: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(since) >= std::time::Duration::from_secs(SESSION_IDLE_S as u64)
+}
+
+/// How a turn ended short of a reply, as far as a session is concerned
+/// (§28.6, the session's endings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortfall {
+    /// The service heard it and said so — `nothing_heard`, a 4xx or 5xx with
+    /// a body, a reply with no audio. A session listens again.
+    Answered,
+    /// Nowhere to send, a service that could not be reached, a microphone
+    /// that will not open: the next question would fail the same way, so a
+    /// session ends with the problem on the card rather than looping on it.
+    Unanswerable,
+}
+
+impl Shortfall {
+    /// What one utterance's outcome was. A request nothing answered is
+    /// unanswerable, and so are the two answers that will be the same for the
+    /// next question: a refused token (401) and no speech endpoint (503) —
+    /// asking again in a session would only be refused again (§28.6).
+    pub fn of(outcome: &Utterance) -> Self {
+        if outcome.unreachable || matches!(outcome.status, Some(401) | Some(503)) {
+            Shortfall::Unanswerable
+        } else {
+            Shortfall::Answered
+        }
+    }
+
+    /// Does a session survive a turn that ended this way?
+    pub fn session_continues(self) -> bool {
+        self == Shortfall::Answered
+    }
+}
 
 /// The problem a turn shows when it had nowhere to send (§28.6).
 pub const NOT_CONNECTED: &str = "this shell is not connected to a service";
@@ -284,17 +347,34 @@ pub enum Hint {
     Stop,
     /// Hide the overlay and show the main window.
     Open,
+    /// End the voice session: listening between questions, the card is the
+    /// way out that is not waiting two minutes (§28.6).
+    End,
 }
 
 /// §28.6's click table, as a function. A held key has its own way to finish —
 /// letting go — so a click there would be a second, competing one: no hint,
-/// no effect.
-pub fn hint(phase: Phase, end_pointed: bool) -> Option<Hint> {
+/// no effect. Between a session's questions the click ends the session
+/// rather than opening the window: *open* there would leave a microphone
+/// listening behind a hidden card.
+pub fn hint(phase: Phase, end_pointed: bool, session: bool) -> Option<Hint> {
     match phase {
         Phase::Listening if end_pointed => Some(Hint::Done),
         Phase::Listening => None,
         Phase::Thinking | Phase::Speaking => Some(Hint::Stop),
+        Phase::Followup if session => Some(Hint::End),
         Phase::Followup | Phase::Idle => Some(Hint::Open),
+    }
+}
+
+/// How long the overlay's bottom bar drains (§28.6): the follow-up window's
+/// eight seconds, or a session's idle limit between questions; nothing
+/// outside `followup`.
+pub fn followup_s(phase: Phase, session: bool) -> Option<u32> {
+    match phase {
+        Phase::Followup if session => Some(SESSION_IDLE_S),
+        Phase::Followup => Some(crate::wake::FOLLOWUP_S),
+        _ => None,
     }
 }
 
@@ -364,6 +444,7 @@ pub fn run_utterance(
         problem: None,
         spoken_bytes: 0,
         unreachable: false,
+        status: None,
     };
 
     let speaker = match Speaker::open(settings.output_device.as_deref()) {
@@ -472,6 +553,7 @@ pub fn run_utterance(
     if !(200..300).contains(&response.status) {
         let_go(playing, speaker.as_ref());
         result.problem = Some(explain(response.status, &response.text()));
+        result.status = Some(response.status);
         return result;
     }
     if !stop.load(Ordering::Acquire) {
@@ -708,6 +790,10 @@ pub struct Transition<L> {
     /// turn to speak for.
     pub moved: bool,
     pub end_pointed: bool,
+    /// Whether a *Talk to it* session is still open after it: a stopped or
+    /// discarded turn inside one goes back to listening between questions
+    /// rather than to idle (§28.6).
+    pub session: bool,
     /// The turn in flight after the transition.
     pub id: u64,
     /// `SendUtterance`: the claim to send now (none while still opening).
@@ -765,6 +851,7 @@ pub fn apply<L>(
         action,
         moved: machine.state() != before,
         end_pointed: machine.end_pointed(),
+        session: machine.in_session(),
         id: turn.id,
         send,
         released,
@@ -776,8 +863,36 @@ pub fn apply<L>(
 /// listening turn and stops a reply — and the turn retired **even from idle**,
 /// so no worker that started before the switch (a reply finishing, a
 /// follow-up about to open) still holds a current id afterwards.
+///
+/// A session goes with it: voice off is an ending (§28.6).
 pub fn switch_off<L>(turn: &mut Turn<L>, machine: &mut Machine) -> Transition<L> {
     machine.enabled = false;
+    machine.session = false;
+    retire(turn, machine)
+}
+
+/// End the *Talk to it* session (§28.6), in the shape of `switch_off` and for
+/// the same reason: `Cancelled` discards a listening turn or stops a reply,
+/// and the turn is retired **even from idle** — between questions the
+/// session's listener speaks for the last turn's id, and once that id is
+/// gone it can open no window, start no turn and show no card. `guard` is
+/// the turn an ending worker speaks for (the idle limit); a person ending it
+/// passes `None`. `None` back means there was no session to end, or the
+/// guard was stale — and nothing moved.
+pub fn end_session<L>(
+    turn: &mut Turn<L>,
+    machine: &mut Machine,
+    guard: Option<u64>,
+) -> Option<Transition<L>> {
+    if !machine.session || guard.is_some_and(|id| id != turn.id) {
+        return None;
+    }
+    machine.session = false;
+    Some(retire(turn, machine))
+}
+
+/// `Cancelled`, and the turn retired even when that moved nothing.
+fn retire<L>(turn: &mut Turn<L>, machine: &mut Machine) -> Transition<L> {
     let mut done = apply(turn, machine, Event::Cancelled, None, None)
         .expect("an unguarded transition always applies");
     if done.action == Action::Ignore {
@@ -787,17 +902,41 @@ pub fn switch_off<L>(turn: &mut Turn<L>, machine: &mut Machine) -> Transition<L>
     done
 }
 
+/// Settings changed (`sync_settings`), on a pure turn and machine: the flags
+/// copied, and quiet mode **arriving** ends a session (§28.6) in the same
+/// step. Arriving, not being on: a session can be summoned from quiet mode,
+/// and toggling the wake word inside one must not end it.
+pub fn settle<L>(
+    turn: &mut Turn<L>,
+    machine: &mut Machine,
+    settings: &VoiceSettings,
+) -> Option<Transition<L>> {
+    let quiet_arrived = settings.quiet && !machine.quiet;
+    machine.quiet = settings.quiet;
+    machine.wake_word = settings.wake_word;
+    machine.enabled = settings.enabled;
+    if quiet_arrived {
+        end_session(turn, machine, None)
+    } else {
+        None
+    }
+}
+
 /// `NoSpeech` for turn `id` (§28.6): the claim taken and the turn finished,
 /// in one step — and only if the claim is still there. A click on *done*
 /// may have taken it a moment earlier, and finishing that turn would leave
 /// its upload running behind an idle machine that can no longer stop it.
-pub fn abandon<L>(turn: &mut Turn<L>, machine: &mut Machine, id: u64) -> Option<L> {
+///
+/// The flag says whether a session is still open, read in the same step:
+/// inside one, `NoSpeech` is not an ending, and the claim goes on listening
+/// between questions instead of being dropped (§28.6).
+pub fn abandon<L>(turn: &mut Turn<L>, machine: &mut Machine, id: u64) -> Option<(L, bool)> {
     if turn.id != id {
         return None;
     }
     let lease = turn.lease.take()?;
     machine.handle(Event::Finished);
-    Some(lease)
+    Some((lease, machine.in_session()))
 }
 
 /// The running wake-word detector and the template it loaded (§28.6
@@ -822,8 +961,10 @@ pub struct Voice {
     pub delivery_speaker: Mutex<Option<Arc<Speaker>>>,
     /// The wake-word thread, when this machine is listening for its name.
     pub detector: Mutex<Option<LiveDetector>>,
-    /// After a reply, speech starts a new turn without the wake word (§28.6).
-    /// Open is busy: a spoken delivery waits for it to close.
+    /// After a reply, speech starts a new turn without the wake word (§28.6)
+    /// — for eight seconds after a wake-word reply, and between every
+    /// question of a *Talk to it* session. Open is busy: a spoken delivery
+    /// waits for it to close.
     pub follow_up: Mutex<Option<crate::wake::FollowUp>>,
     /// Deliveries waiting to be read aloud (§33.3).
     pub spoken: SpokenQueue,
@@ -865,8 +1006,23 @@ impl Voice {
         done
     }
 
+    /// `end_session`, on the live turn and machine; the window the session
+    /// was listening in closes in the same step.
+    pub fn end_session(
+        &self,
+        settings: &VoiceSettings,
+        guard: Option<u64>,
+    ) -> Option<Transition<audio::Lease>> {
+        let mut turn = self.turn.lock().expect("turn poisoned");
+        let mut slot = self.machine.lock().expect("voice machine poisoned");
+        let machine = slot.get_or_insert_with(|| Machine::new(settings));
+        let done = end_session(&mut turn, machine, guard)?;
+        self.follow_up.lock().expect("follow-up poisoned").take();
+        Some(done)
+    }
+
     /// `abandon`, on the live turn and machine.
-    pub fn abandon(&self, settings: &VoiceSettings, id: u64) -> Option<audio::Lease> {
+    pub fn abandon(&self, settings: &VoiceSettings, id: u64) -> Option<(audio::Lease, bool)> {
         let mut turn = self.turn.lock().expect("turn poisoned");
         let mut slot = self.machine.lock().expect("voice machine poisoned");
         let machine = slot.get_or_insert_with(|| Machine::new(settings));
@@ -913,20 +1069,33 @@ impl Voice {
             .as_ref()
             .is_some_and(|m| m.end_pointed())
     }
+
+    pub fn in_session(&self) -> bool {
+        self.machine
+            .lock()
+            .expect("voice machine poisoned")
+            .as_ref()
+            .is_some_and(|m| m.in_session())
+    }
 }
 
 /// Re-read the settings and tell the machine what changed. Called from every
-/// tray toggle, so the two cannot drift.
-pub fn sync_settings(voice: &Voice, settings: &voice_settings::VoiceSettings) {
+/// tray toggle, so the two cannot drift. Returns the ending of a session
+/// that quiet mode arriving closed (`settle`), for the caller to carry out;
+/// the window it was listening in is already shut.
+pub fn sync_settings(
+    voice: &Voice,
+    settings: &voice_settings::VoiceSettings,
+) -> Option<Transition<audio::Lease>> {
+    let mut turn = voice.turn.lock().expect("turn poisoned");
     let mut slot = voice.machine.lock().expect("voice machine poisoned");
-    match slot.as_mut() {
-        Some(machine) => {
-            machine.quiet = settings.quiet;
-            machine.wake_word = settings.wake_word;
-            machine.enabled = settings.enabled;
-        }
-        None => *slot = Some(Machine::new(settings)),
-    }
+    let Some(machine) = slot.as_mut() else {
+        *slot = Some(Machine::new(settings));
+        return None;
+    };
+    let done = settle(&mut turn, machine, settings)?;
+    voice.follow_up.lock().expect("follow-up poisoned").take();
+    Some(done)
 }
 
 #[cfg(test)]
@@ -1363,12 +1532,271 @@ mod tests {
         assert_eq!(m.state(), State::Uploading);
         // While the claim is still there, it is taken and the turn finished.
         let (mut turn, mut m, id) = listening(9);
-        assert_eq!(abandon(&mut turn, &mut m, id), Some(9));
+        assert_eq!(abandon(&mut turn, &mut m, id), Some((9, true)));
         assert_eq!(m.state(), State::Idle);
         // And never for another turn.
         let (mut turn, mut m, id) = listening(9);
         assert_eq!(abandon(&mut turn, &mut m, id + 1), None);
         assert_eq!(turn.lease, Some(9));
+    }
+
+    /* ── "Talk to it" sessions (§28.6) ── */
+
+    #[test]
+    fn talk_to_it_opens_a_session_and_the_other_triggers_do_not() {
+        let mut summoned = Machine::new(&on());
+        assert!(!summoned.in_session());
+        summoned.handle(Event::Summoned);
+        assert!(summoned.in_session());
+        // A held key is a turn, not a conversation.
+        let mut held = Machine::new(&on());
+        held.handle(Event::HotkeyDown);
+        assert!(!held.in_session());
+        // And a wake-word turn keeps its eight-second window, not a session.
+        let mut woken = Machine::new(&woken());
+        woken.handle(Event::WakeWord);
+        assert!(!woken.in_session());
+        // A refused summons opens nothing.
+        let mut off = Machine::new(&VoiceSettings::default());
+        assert_eq!(off.handle(Event::Summoned), Action::Ignore);
+        assert!(!off.in_session());
+    }
+
+    #[test]
+    fn a_session_outlives_its_turns() {
+        // Ask, hear the answer, ask again: the reply finishing is not an
+        // ending, and the next question starts (as a follow-up does, by a
+        // summons with the kept claim) inside the same session.
+        let mut turn = Turn::<u32>::default();
+        let mut m = Machine::new(&on());
+        let first = apply(&mut turn, &mut m, Event::Summoned, None, None).unwrap();
+        assert!(first.session);
+        apply(&mut turn, &mut m, Event::HotkeyUp, None, None);
+        apply(&mut turn, &mut m, Event::ReplyStarted, Some(first.id), None);
+        let done = apply(&mut turn, &mut m, Event::Finished, Some(first.id), None).unwrap();
+        assert!(done.moved && done.session, "finished, and still a session");
+        assert_eq!(m.state(), State::Idle);
+        let next = apply(&mut turn, &mut m, Event::Summoned, Some(first.id), Some(4)).unwrap();
+        assert_eq!(next.action, Action::StartListening);
+        assert!(next.session);
+        assert_eq!(turn.lease, Some(4), "the claim that heard it is the turn's");
+    }
+
+    #[test]
+    fn the_hotkey_inside_a_session_leaves_it_open() {
+        // A press stops a reply as ever, and a held turn is a turn: the
+        // session continues after both (§28.6).
+        let mut turn = Turn::<u32>::default();
+        let mut m = Machine::new(&on());
+        apply(&mut turn, &mut m, Event::Summoned, None, None);
+        apply(&mut turn, &mut m, Event::HotkeyUp, None, None);
+        let stopped = apply(&mut turn, &mut m, Event::HotkeyDown, None, None).unwrap();
+        assert_eq!(stopped.action, Action::StopReply);
+        assert!(stopped.session, "a stopped reply goes back to listening");
+        let held = apply(&mut turn, &mut m, Event::HotkeyDown, None, None).unwrap();
+        assert_eq!(held.action, Action::StartListening);
+        assert!(!m.end_pointed(), "held, as any press");
+        assert!(held.session);
+    }
+
+    #[test]
+    fn no_speech_inside_a_session_keeps_it() {
+        // The claim comes back to go on listening, and the session is open;
+        // outside one, the same NoSpeech is an ending.
+        let (mut turn, mut m, id) = listening(3);
+        let (claim, session) = abandon(&mut turn, &mut m, id).unwrap();
+        assert_eq!(claim, 3);
+        assert!(session);
+        assert!(m.in_session());
+        assert_eq!(m.state(), State::Idle);
+
+        let mut turn = Turn::<u32>::default();
+        let mut woken_m = Machine::new(&woken());
+        let started = apply(&mut turn, &mut woken_m, Event::WakeWord, None, None).unwrap();
+        turn.lease = Some(5);
+        assert_eq!(
+            abandon(&mut turn, &mut woken_m, started.id),
+            Some((5, false))
+        );
+    }
+
+    #[test]
+    fn ending_a_session_retires_it_from_every_state() {
+        // Listening, thinking, speaking, and between questions: each ending
+        // leaves no worker of the session current, and no session.
+        for at in [
+            State::Listening,
+            State::Uploading,
+            State::Speaking,
+            State::Idle,
+        ] {
+            let voice = Voice::default();
+            let settings = on();
+            let id = voice
+                .transition(&settings, Event::Summoned, None, None)
+                .unwrap()
+                .id;
+            if at != State::Listening {
+                voice.transition(&settings, Event::HotkeyUp, Some(id), None);
+            }
+            if at == State::Speaking {
+                voice.transition(&settings, Event::ReplyStarted, Some(id), None);
+            }
+            if at == State::Idle {
+                voice.transition(&settings, Event::Finished, Some(id), None);
+                assert!(voice.open_follow_up(id, crate::wake::FollowUp::opening_now()));
+            }
+            assert_eq!(voice.state(), at);
+            let stop = voice.turn.lock().unwrap().stop.clone();
+
+            let ended = voice.end_session(&settings, None).expect("a session");
+            assert_eq!(
+                ended.action,
+                match at {
+                    State::Listening => Action::Discard,
+                    State::Uploading | State::Speaking => Action::StopReply,
+                    State::Idle => Action::Ignore,
+                },
+                "{at:?}"
+            );
+            assert!(!ended.session);
+            assert_ne!(ended.id, id, "{at:?}: the turn is retired");
+            assert!(!voice.in_session());
+            assert_eq!(voice.state(), State::Idle);
+            if at != State::Listening && at != State::Idle {
+                assert!(stop.load(Ordering::Acquire), "{at:?}: the sink sees it");
+            }
+            // The late worker: no window, no turn, no finish.
+            assert!(voice.follow_up.lock().unwrap().is_none(), "{at:?}");
+            assert!(!voice.open_follow_up(id, crate::wake::FollowUp::opening_now()));
+            assert!(voice
+                .transition(&settings, Event::Summoned, Some(id), None)
+                .is_none());
+            assert!(voice
+                .transition(&settings, Event::Finished, Some(id), None)
+                .is_none());
+            // And ending again is nothing.
+            assert!(voice.end_session(&settings, None).is_none());
+        }
+    }
+
+    #[test]
+    fn ending_needs_a_session_and_a_current_guard() {
+        // No session: nothing moves, nothing is retired.
+        let mut turn = Turn::<u32>::default();
+        let mut m = Machine::new(&on());
+        let held = apply(&mut turn, &mut m, Event::HotkeyDown, None, None).unwrap();
+        assert!(end_session(&mut turn, &mut m, None).is_none());
+        assert_eq!(turn.id, held.id);
+        assert_eq!(m.state(), State::Listening);
+        // The idle limit speaks for the turn it listened after: a stale one
+        // cannot end the session a newer turn is part of.
+        let (mut turn, mut m, id) = listening(1);
+        assert!(end_session(&mut turn, &mut m, Some(id + 1)).is_none());
+        assert!(m.in_session());
+        let ended = end_session(&mut turn, &mut m, Some(id)).unwrap();
+        assert_eq!(ended.released, vec![1], "the claim is let go");
+        assert!(!m.in_session());
+    }
+
+    fn outcome(problem: Option<&str>, unreachable: bool) -> Utterance {
+        Utterance {
+            transcript: None,
+            conversation_id: None,
+            problem: problem.map(str::to_string),
+            spoken_bytes: 0,
+            unreachable,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn a_service_that_answered_keeps_the_session_and_one_that_did_not_ends_it() {
+        // Answered: `nothing_heard` (the empty problem), a 5xx with a body,
+        // a reply with no audio — the session listens again.
+        for answered in [
+            outcome(Some(""), false),
+            outcome(Some("the transcriber fell over"), false),
+            outcome(None, false),
+        ] {
+            assert_eq!(Shortfall::of(&answered), Shortfall::Answered);
+            assert!(Shortfall::of(&answered).session_continues());
+        }
+        // Nothing answered: the session ends rather than asking a dead
+        // service the same question every two minutes.
+        let refused = outcome(Some(UNREACHABLE), true);
+        assert_eq!(Shortfall::of(&refused), Shortfall::Unanswerable);
+        // Nor do a refused token or a missing speech endpoint get better by
+        // asking again; a 413 or a 500 might.
+        for (status, ends) in [(401, true), (503, true), (413, false), (500, false)] {
+            let answered = Utterance {
+                status: Some(status),
+                ..outcome(Some(&explain(status, "{}")), false)
+            };
+            assert_eq!(
+                Shortfall::of(&answered) == Shortfall::Unanswerable,
+                ends,
+                "status {status}"
+            );
+        }
+        assert!(!Shortfall::Unanswerable.session_continues());
+    }
+
+    #[test]
+    fn two_silent_minutes_end_a_session() {
+        let since = std::time::Instant::now();
+        let at = |s: u64| since + std::time::Duration::from_secs(s);
+        assert!(!session_idle(since, at(0)));
+        assert!(!session_idle(since, at(119)));
+        assert!(session_idle(since, at(120)));
+        assert!(session_idle(since, at(600)));
+    }
+
+    #[test]
+    fn quiet_arriving_ends_the_session_and_quiet_already_on_does_not() {
+        let (mut turn, mut m, id) = listening(2);
+        let quiet = VoiceSettings {
+            quiet: true,
+            ..on()
+        };
+        let ended = settle(&mut turn, &mut m, &quiet).expect("quiet arrived");
+        assert_eq!(ended.action, Action::Discard);
+        assert_ne!(ended.id, id);
+        assert!(!m.in_session());
+        // Summoned from quiet mode: a session; toggling the wake word
+        // inside it changes nothing.
+        let mut turn = Turn::<u32>::default();
+        let mut m = Machine::new(&quiet);
+        apply(&mut turn, &mut m, Event::Summoned, None, None);
+        let woke = VoiceSettings {
+            wake_word: true,
+            ..quiet.clone()
+        };
+        assert!(settle(&mut turn, &mut m, &woke).is_none());
+        assert!(m.in_session());
+        assert!(m.wake_word, "the flags still copy");
+        // Quiet with no session is just quiet.
+        let mut turn = Turn::<u32>::default();
+        let mut m = Machine::new(&on());
+        assert!(settle(&mut turn, &mut m, &quiet).is_none());
+        assert!(m.quiet);
+    }
+
+    #[test]
+    fn voice_off_ends_the_session() {
+        let voice = Voice::default();
+        let settings = on();
+        let id = voice
+            .transition(&settings, Event::Summoned, None, None)
+            .unwrap()
+            .id;
+        voice.transition(&settings, Event::HotkeyUp, Some(id), None);
+        voice.transition(&settings, Event::Finished, Some(id), None);
+        assert!(voice.in_session());
+        let off = voice.switch_off(&settings);
+        assert!(!off.session);
+        assert!(!voice.in_session());
+        assert!(!voice.open_follow_up(id, crate::wake::FollowUp::opening_now()));
     }
 
     #[test]
@@ -1486,16 +1914,37 @@ mod tests {
     #[test]
     fn the_hint_follows_the_click_table() {
         // §28.6 *The overlay can be clicked*.
-        assert_eq!(hint(Phase::Listening, true), Some(Hint::Done));
+        assert_eq!(hint(Phase::Listening, true, false), Some(Hint::Done));
         assert_eq!(
-            hint(Phase::Listening, false),
+            hint(Phase::Listening, false, false),
             None,
             "a held key has no hint"
         );
-        assert_eq!(hint(Phase::Thinking, false), Some(Hint::Stop));
-        assert_eq!(hint(Phase::Speaking, true), Some(Hint::Stop));
-        assert_eq!(hint(Phase::Followup, true), Some(Hint::Open));
-        assert_eq!(hint(Phase::Idle, false), Some(Hint::Open));
+        assert_eq!(hint(Phase::Thinking, false, false), Some(Hint::Stop));
+        assert_eq!(hint(Phase::Speaking, true, false), Some(Hint::Stop));
+        assert_eq!(hint(Phase::Followup, true, false), Some(Hint::Open));
+        assert_eq!(hint(Phase::Idle, false, false), Some(Hint::Open));
+    }
+
+    #[test]
+    fn inside_a_session_the_click_between_questions_ends_it() {
+        // Hint `end` in `followup` only; a session's turns click as any
+        // turn does, and a problem shown idle still opens the window.
+        assert_eq!(hint(Phase::Followup, true, true), Some(Hint::End));
+        assert_eq!(hint(Phase::Listening, true, true), Some(Hint::Done));
+        assert_eq!(hint(Phase::Listening, false, true), None);
+        assert_eq!(hint(Phase::Thinking, true, true), Some(Hint::Stop));
+        assert_eq!(hint(Phase::Speaking, true, true), Some(Hint::Stop));
+        assert_eq!(hint(Phase::Idle, true, true), Some(Hint::Open));
+        assert_eq!(serde_json::to_value(Hint::End).unwrap(), "end");
+    }
+
+    #[test]
+    fn the_bar_drains_over_the_window_or_the_session() {
+        assert_eq!(followup_s(Phase::Followup, false), Some(8));
+        assert_eq!(followup_s(Phase::Followup, true), Some(120));
+        assert_eq!(followup_s(Phase::Listening, true), None);
+        assert_eq!(followup_s(Phase::Idle, false), None);
     }
 
     #[test]

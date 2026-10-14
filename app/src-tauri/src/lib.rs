@@ -368,8 +368,8 @@ fn announce_voice(app: &tauri::AppHandle, note: Option<&str>) {
     let handle = app.clone();
     let note = note.map(str::to_string);
     let _ = app.run_on_main_thread(move || {
-        let (state, _) = machine_view(&handle);
-        tray::refresh(&handle, state, inputs, note.as_deref());
+        let (state, _, session) = machine_view(&handle);
+        tray::refresh(&handle, state, session, inputs, note.as_deref());
         emit_state(&handle, state, quiet);
     });
 }
@@ -387,20 +387,23 @@ fn show_voice_state(app: &tauri::AppHandle, note: Option<&str>) {
     let handle = app.clone();
     let note = note.map(str::to_string);
     let _ = app.run_on_main_thread(move || {
-        let (state, quiet) = machine_view(&handle);
-        tray::show_state(&handle, state, note.as_deref());
+        let (state, quiet, session) = machine_view(&handle);
+        tray::show_state(&handle, state, session, note.as_deref());
         emit_state(&handle, state, quiet);
     });
 }
 
-fn machine_view(app: &tauri::AppHandle) -> (voice::State, bool) {
+/// The machine's state, quiet mode, and whether a session is open — read in
+/// one lock, so the tray never draws a state from one moment beside a
+/// session from another.
+fn machine_view(app: &tauri::AppHandle) -> (voice::State, bool, bool) {
     app.state::<Voice>()
         .machine
         .lock()
         .expect("voice machine poisoned")
         .as_ref()
-        .map(|m| (m.state(), m.quiet))
-        .unwrap_or((voice::State::Idle, false))
+        .map(|m| (m.state(), m.quiet, m.in_session()))
+        .unwrap_or((voice::State::Idle, false, false))
 }
 
 fn emit_state(app: &tauri::AppHandle, state: voice::State, quiet: bool) {
@@ -506,6 +509,16 @@ fn carry_out(app: &tauri::AppHandle, done: voice::Transition<audio::Lease>) -> b
             }
             // Still opening: the open sends when it lands (`release_pending`).
         }
+        // Inside a session the turn is over and the conversation is not
+        // (§28.6): a stopped reply or a dropped utterance goes back to
+        // listening between questions, on a worker, for the turn this step
+        // retired to — so an ending that lands first leaves it nothing to do.
+        Action::Discard | Action::StopReply if done.session => {
+            let handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                listen_between_questions(&handle, id, None, None)
+            });
+        }
         // The microphone closes with the claim; nothing is sent and nothing
         // is written. The detector comes back, because this turn is over as
         // surely as a completed one is.
@@ -545,6 +558,63 @@ fn end_turn_for_voice_off(app: &tauri::AppHandle) {
     hide_overlay(app, None);
 }
 
+/// Tell the machine the settings changed, and carry out the session ending
+/// that quiet mode arriving makes (§28.6) — so every toggle that syncs also
+/// ends, and none can forget to.
+fn sync_voice_settings(app: &tauri::AppHandle, settings: &voice_settings::VoiceSettings) {
+    if let Some(done) = voice::sync_settings(&app.state::<Voice>(), settings) {
+        close_session(app, done);
+    }
+}
+
+/// End the *Talk to it* session (§28.6): *End conversation*, a click on the
+/// card between questions, or two silent minutes. The ending is one locked
+/// step (`Voice::end_session`, in `switch_off`'s shape), so no worker of the
+/// session can reopen listening, show the card or post afterwards. `guard`
+/// is the turn an ending worker speaks for; a person ending it passes
+/// `None`.
+fn end_voice_session(app: &tauri::AppHandle, guard: Option<u64>) {
+    let settings = voice_settings::load(app);
+    if let Some(done) = app.state::<Voice>().end_session(&settings, guard) {
+        close_session(app, done);
+    }
+}
+
+/// Carry out a session's ending: the turn in it discarded or stopped, the
+/// claim released, the soft tone (not in quiet mode — `play_cue` asks), and
+/// the card hidden now rather than after a dwell, since there is nothing
+/// left on it to read.
+fn close_session(app: &tauri::AppHandle, done: voice::Transition<audio::Lease>) {
+    let id = done.id;
+    carry_out(app, done);
+    play_cue(app, audio::soft_tone());
+    hide_overlay(app, Some(id));
+}
+
+/// End turn `id`'s session because the next question would fail the same
+/// way — nowhere to send, no service answering, no microphone (§28.6): the
+/// ending as `close_session` does it, except the card stays up for the
+/// problem's dwell instead of hiding, because a tray reading *End
+/// conversation* over a dead service or a dead microphone is lying, and a
+/// card that vanished would not say why. Returns whether there was a
+/// session (of this turn) to end; outside one the caller ends the turn its
+/// usual way.
+fn end_session_on_problem(app: &tauri::AppHandle, id: u64, problem: String) -> bool {
+    let settings = voice_settings::load(app);
+    let Some(done) = app.state::<Voice>().end_session(&settings, Some(id)) else {
+        return false;
+    };
+    let now = done.id;
+    carry_out(app, done);
+    play_cue(app, audio::soft_tone());
+    show_voice_state(app, Some(&problem));
+    overlay_for(app, now, |state| {
+        state.phase = voice::Phase::Idle;
+        state.problem = Some(problem);
+    });
+    true
+}
+
 /// What arrived on turn `id`'s claim since it last asked; `None` once the
 /// turn has no claim — sent, cancelled, or replaced.
 fn read_turn(app: &tauri::AppHandle, id: u64) -> Option<Vec<i16>> {
@@ -582,6 +652,12 @@ fn open_turn(app: &tauri::AppHandle, id: u64, end_pointed: bool) {
     let mut lease = match audio::listen(settings.input_device.as_deref()) {
         Ok(lease) => lease,
         Err(message) => {
+            // Inside a session a microphone that will not open ends it
+            // (§28.6): there would be nothing to listen between questions
+            // with.
+            if end_session_on_problem(app, id, message.clone()) {
+                return;
+            }
             // Back to idle rather than stuck listening to a microphone that
             // never opened — and said out loud, because the tray tooltip is
             // not somewhere anybody looks (Christer, 2026-08-30: "listening
@@ -700,9 +776,17 @@ fn nothing_caught(app: &tauri::AppHandle, id: u64) {
     let settings = voice_settings::load(app);
     // Taken and finished in one step, and only if the claim is still there
     // (`voice::abandon`); dropping it is what releases the microphone.
-    let Some(lease) = app.state::<Voice>().abandon(&settings, id) else {
+    let Some((lease, session)) = app.state::<Voice>().abandon(&settings, id) else {
         return;
     };
+    if session {
+        // Inside a session NoSpeech is not an ending (§28.6): the claim goes
+        // on listening between questions behind a fresh end-pointer, with no
+        // tone and no chime — nobody has been let down yet.
+        show_voice_state(app, None);
+        listen_between_questions(app, id, Some(lease), None);
+        return;
+    }
     drop(lease);
     show_voice_state(app, None);
     play_cue(app, audio::soft_tone());
@@ -726,14 +810,34 @@ fn meter(app: &tauri::AppHandle, id: u64) {
 }
 
 /// End turn `id` without a reply to play: idle, and the problem if there is
-/// one; the soft tone when `tone`. Never a follow-up window (§28.6).
-fn end_quietly(app: &tauri::AppHandle, id: u64, problem: Option<String>, tone: bool) {
+/// one; the soft tone when `tone`. Never a follow-up window (§28.6). Inside
+/// a session, `shortfall` decides: a service that answered leaves it
+/// listening again, one that could not be reached ends it.
+fn end_quietly(
+    app: &tauri::AppHandle,
+    id: u64,
+    problem: Option<String>,
+    tone: bool,
+    shortfall: voice::Shortfall,
+) {
+    if !shortfall.session_continues() {
+        let reason = problem.clone().unwrap_or_default();
+        if end_session_on_problem(app, id, reason) {
+            return;
+        }
+    }
     let settings = voice_settings::load(app);
     if !dispatch(app, &settings, VoiceEvent::Finished, Some(id)) {
         return;
     }
     if tone {
         play_cue(app, audio::soft_tone());
+    }
+    // A turn the service answered short of a reply is not the session
+    // ending (§28.6): it listens again, the problem still on the card.
+    if app.state::<Voice>().in_session() {
+        listen_between_questions(app, id, None, problem);
+        return;
     }
     overlay_for(app, id, |state| {
         state.phase = voice::Phase::Idle;
@@ -758,7 +862,13 @@ fn send_turn(app: &tauri::AppHandle, id: u64, lease: audio::Lease) {
     let Some(connection) = current_connection(app) else {
         // A trigger with nowhere to send (§28.6): idle, a soft tone, and the
         // reason — never left thinking.
-        end_quietly(app, id, Some(voice::NOT_CONNECTED.into()), true);
+        end_quietly(
+            app,
+            id,
+            Some(voice::NOT_CONNECTED.into()),
+            true,
+            voice::Shortfall::Unanswerable,
+        );
         return;
     };
     let stop = {
@@ -808,9 +918,14 @@ fn send_turn(app: &tauri::AppHandle, id: u64, lease: audio::Lease) {
             state.transcript = outcome.transcript.clone()
         });
     }
+    // Whether the service was there to answer: inside a session that, not
+    // the problem's wording, decides whether it listens again (§28.6).
+    let shortfall = voice::Shortfall::of(&outcome);
     match outcome.problem {
         // Nothing answered (§28.6): the same as nowhere to send.
-        Some(problem) if outcome.unreachable => end_quietly(app, id, Some(problem), true),
+        Some(problem) if outcome.unreachable => {
+            end_quietly(app, id, Some(problem), true, shortfall)
+        }
         // `422 nothing_heard` is the empty problem: a soft tone, nothing to read.
         Some(problem) => {
             let nothing_heard = problem.is_empty() && outcome.spoken_bytes == 0;
@@ -819,11 +934,12 @@ fn send_turn(app: &tauri::AppHandle, id: u64, lease: audio::Lease) {
                 id,
                 Some(problem).filter(|p| !p.is_empty()),
                 nothing_heard,
+                shortfall,
             )
         }
         // A reply with no audio in it ends idle from *thinking* (§28.6) —
         // there was nothing to follow up on.
-        None if !played.get() => end_quietly(app, id, None, false),
+        None if !played.get() => end_quietly(app, id, None, false, voice::Shortfall::Answered),
         None => {
             if dispatch(app, &settings, VoiceEvent::Finished, Some(id)) {
                 // The follow-up window, then the detector back on its feet.
@@ -966,6 +1082,12 @@ fn stop_detector(app: &tauri::AppHandle) -> bool {
 /// listened for eight seconds after every answer would be listening most of the
 /// time — which is the thing §28.6's containment paragraph exists to bound.
 fn after_reply(app: &tauri::AppHandle, id: u64) {
+    // A session listens again whatever the wake word is doing: it is the
+    // person's own *Talk to it*, not the name, that asked for this (§28.6).
+    if app.state::<Voice>().in_session() {
+        listen_between_questions(app, id, None, None);
+        return;
+    }
     let settings = voice_settings::load(app);
     if !(settings.enabled && settings.wake_word && enrolled(app)) || settings.quiet {
         overlay_for(app, id, |state| state.phase = voice::Phase::Idle);
@@ -983,7 +1105,11 @@ fn after_reply(app: &tauri::AppHandle, id: u64) {
         state.phase = voice::Phase::Followup;
         state.problem = None;
     });
-    let heard = listen_for_speech(app, &settings, &window);
+    // A wake-word window on a microphone that would not open is a window
+    // that heard nothing: no session to end, and the turn already over.
+    let heard = listen_for_speech(app, &settings, None, &|| window.open())
+        .ok()
+        .flatten();
     // Still ours only if nothing closed it from outside — a press, *Talk to
     // it* or *open* on the overlay — and whoever did owns the overlay now.
     let ours = voice
@@ -993,10 +1119,65 @@ fn after_reply(app: &tauri::AppHandle, id: u64) {
         .take()
         .is_some();
     match (ours, heard) {
-        (true, Some(lease)) => follow_up_turn(app, id, lease),
+        (true, Some(lease)) => follow_up_turn(app, id, lease, VoiceEvent::WakeWord),
         (true, None) => {
             hide_overlay(app, Some(id));
             sync_wake_word(app);
+        }
+        (false, _) => {}
+    }
+}
+
+/// Between a session's questions (§28.6 *"Talk to it" opens a voice
+/// session*): the follow-up window's mechanics — a claim, an end-pointer, the
+/// speech that opens it rewound into the turn, no chime — with no window to
+/// close. It listens until somebody speaks, and ends the session after
+/// `voice_session_idle_s` of nobody doing so. Runs on a worker, for turn
+/// `id`: the one that just ended, so a press, a summons or an ending that
+/// moved on from it leaves this listener nothing to do.
+///
+/// `claim` is the turn's own when `NoSpeech` handed it over; `problem` is
+/// why a turn ended short of a reply, still shown while the session listens.
+fn listen_between_questions(
+    app: &tauri::AppHandle,
+    id: u64,
+    claim: Option<audio::Lease>,
+    problem: Option<String>,
+) {
+    let settings = voice_settings::load(app);
+    let voice = app.state::<Voice>();
+    // The follow-up slot is what makes the shell busy for deliveries and
+    // what any start closes; its own eight seconds are not consulted here.
+    if !voice.open_follow_up(id, wake::FollowUp::opening_now()) {
+        return;
+    }
+    // Published as `followup` in a session: hint `end` and the bar draining
+    // over the idle limit — a live microphone is never a hidden one.
+    overlay_for(app, id, |state| {
+        state.phase = voice::Phase::Followup;
+        state.problem = problem;
+    });
+    let since = std::time::Instant::now();
+    let heard = listen_for_speech(app, &settings, claim, &|| {
+        !voice::session_idle(since, std::time::Instant::now())
+    });
+    let ours = voice
+        .follow_up
+        .lock()
+        .expect("follow-up poisoned")
+        .take()
+        .is_some();
+    match (ours, heard) {
+        // Summoned, not woken: the next question is the session's, whatever
+        // the wake word is set to.
+        (true, Ok(Some(lease))) => follow_up_turn(app, id, lease, VoiceEvent::Summoned),
+        // Two silent minutes end it, guarded by this turn, so a press that
+        // just started one is left be.
+        (true, Ok(None)) => end_voice_session(app, Some(id)),
+        // A microphone that will not open ends it too — saying why, rather
+        // than a tone and a card that vanished (§28.6).
+        (true, Err(message)) => {
+            end_session_on_problem(app, id, message);
         }
         (false, _) => {}
     }
@@ -1007,12 +1188,27 @@ fn after_reply(app: &tauri::AppHandle, id: u64) {
 /// speech frame (§28.6 *The follow-up window hands its audio to the turn*):
 /// re-claiming at the moment of detection would drop exactly the words that
 /// were detected.
+///
+/// `claim` is one to keep listening on rather than a fresh one (a session's
+/// turn nobody spoke into); `open` is how long to listen — the window's
+/// eight seconds, or a session's idle limit. `Ok(None)` is nobody speaking
+/// before it closed; `Err` is a microphone that would not open, which a
+/// session has to tell apart from silence (§28.6).
 fn listen_for_speech(
     app: &tauri::AppHandle,
     settings: &voice_settings::VoiceSettings,
-    window: &wake::FollowUp,
-) -> Option<audio::Lease> {
-    let mut lease = audio::listen(settings.input_device.as_deref()).ok()?;
+    claim: Option<audio::Lease>,
+    open: &dyn Fn() -> bool,
+) -> Result<Option<audio::Lease>, String> {
+    let mut lease = match claim {
+        // Forget the silence it already heard; the rewind below can still
+        // reach back into it for the preroll.
+        Some(mut lease) => {
+            lease.restart();
+            lease
+        }
+        None => audio::listen(settings.input_device.as_deref())?,
+    };
     let origin = lease.position();
     let mut pointer = wake::EndPointer::new(audio::CAPTURE_RATE);
     // 16 kHz samples handed to pointers before this one. The window outlasts
@@ -1022,7 +1218,7 @@ fn listen_for_speech(
     let mut fed = 0usize;
     let mut before = 0usize;
     let voice = app.state::<Voice>();
-    while window.open()
+    while open()
         && voice
             .follow_up
             .lock()
@@ -1038,30 +1234,37 @@ fn listen_for_speech(
         fed += fresh.len();
         let ending = pointer.push(&fresh);
         if let Some(onset) = pointer.first_speech_sample() {
-            let per_ms = audio::raw_per_ms()?;
+            // Nothing holds the microphone only if it closed under us:
+            // as good as a window that closed.
+            let Some(per_ms) = audio::raw_per_ms() else {
+                return Ok(None);
+            };
             let per_16k = per_ms / (audio::CAPTURE_RATE as f64 / 1000.0);
             let onset_raw = origin + ((before + onset) as f64 * per_16k) as usize;
             let preroll = (wake::PREROLL_MS as f64 * per_ms) as usize;
             lease.rewind_to(onset_raw.saturating_sub(preroll));
-            return Some(lease);
+            return Ok(Some(lease));
         }
         if ending.is_some() {
             pointer = wake::EndPointer::new(audio::CAPTURE_RATE);
             before = fed;
         }
     }
-    None
+    Ok(None)
 }
 
 /// The follow-up's claim becomes the turn's: `Idle → Listening` with no
 /// chime and no new claim, and end-pointing carries on from the preroll, so
 /// the words that opened the window are in the utterance (§28.6).
-fn follow_up_turn(app: &tauri::AppHandle, finished: u64, lease: audio::Lease) {
+///
+/// `event` is what starts it: `WakeWord` after a wake-word reply, `Summoned`
+/// inside a session (which needs no wake word, and continues the session).
+fn follow_up_turn(app: &tauri::AppHandle, finished: u64, lease: audio::Lease, event: VoiceEvent) {
     let settings = voice_settings::load(app);
     let voice = app.state::<Voice>();
     // The claim is installed by the same step that starts the turn, guarded
     // by the turn that opened the window.
-    let started = voice.transition(&settings, VoiceEvent::WakeWord, Some(finished), Some(lease));
+    let started = voice.transition(&settings, event, Some(finished), Some(lease));
     let Some(done) = started.filter(|d| d.action == Action::StartListening) else {
         // Something else got there first, or voice or the wake word was
         // switched off mid-window; an unused claim drops with `released`.
@@ -1122,10 +1325,11 @@ fn voice_overlay_click(app: tauri::AppHandle) {
         .lock()
         .expect("overlay poisoned")
         .phase;
-    let end_pointed = app.state::<Voice>().end_pointed();
-    match voice::hint(phase, end_pointed) {
+    let (end_pointed, session) = overlay_view(&app);
+    match voice::hint(phase, end_pointed, session) {
         Some(voice::Hint::Done) => on_voice_event(&app, VoiceEvent::HotkeyUp),
         Some(voice::Hint::Stop) => on_voice_event(&app, VoiceEvent::Cancelled),
+        Some(voice::Hint::End) => end_voice_session(&app, None),
         Some(voice::Hint::Open) => {
             // An open follow-up window closes with the overlay: a microphone
             // listening behind a hidden overlay is the one thing the
@@ -1180,18 +1384,31 @@ fn overlay_for(app: &tauri::AppHandle, id: u64, change: impl FnOnce(&mut Overlay
 /// the event loop, not a wait on it, so it is safe under a lock. Returns
 /// whether the window should be up.
 fn publish(app: &tauri::AppHandle, change: impl FnOnce(&mut OverlayState)) -> bool {
-    let end_pointed = app.state::<Voice>().end_pointed();
+    let (end_pointed, session) = overlay_view(app);
     let state = app.state::<Overlay>();
     let mut held = state.0.lock().expect("overlay poisoned");
     change(&mut held);
-    held.hint = voice::hint(held.phase, end_pointed);
-    held.followup_s = (held.phase == voice::Phase::Followup).then_some(wake::FOLLOWUP_S);
+    held.hint = voice::hint(held.phase, end_pointed, session);
+    held.followup_s = voice::followup_s(held.phase, session);
     if let Some(window) = app.get_webview_window("overlay") {
         let _ = window.emit(voice::UTTERANCE_EVENT, &*held);
     }
     // Idle with nothing to say: the page hides itself after a beat so the
     // last thing said stays readable.
     !(held.phase == voice::Phase::Idle && held.problem.is_none())
+}
+
+/// What the hint and the bar are derived from besides the phase: the trigger
+/// that started listening, and whether a session is open — one lock, so the
+/// two are from the same moment.
+fn overlay_view(app: &tauri::AppHandle) -> (bool, bool) {
+    app.state::<Voice>()
+        .machine
+        .lock()
+        .expect("voice machine poisoned")
+        .as_ref()
+        .map(|m| (m.end_pointed(), m.in_session()))
+        .unwrap_or((false, false))
 }
 
 /// Show the overlay where it belongs, if it is not up already. Outside every
@@ -1472,6 +1689,9 @@ fn on_tray_click(app: &tauri::AppHandle, id: &str) {
             stop_sidecar(app);
             app.exit(0);
         }
+        // Inside a session it reads *End conversation* whatever the turn in
+        // it is doing, and that is what it does (§28.6).
+        tray::ID_TALK if app.state::<Voice>().in_session() => end_voice_session(app, None),
         // Straight into a turn, or straight out of one — out of listening,
         // or *Stop* on a reply (§28.6). Which is decided by the machine's
         // state, not by the label that was drawn: a menu left open across a
@@ -1506,7 +1726,7 @@ fn on_tray_click(app: &tauri::AppHandle, id: &str) {
             };
             // The machine first, so nothing new can start while what is in
             // flight is ended (§28.6 *Switching voice off ends the turn*).
-            voice::sync_settings(&app.state::<Voice>(), &settings);
+            sync_voice_settings(app, &settings);
             if settings.enabled {
                 register_hotkey(app, &settings.hotkey);
                 voice_switched_on(app);
@@ -1524,7 +1744,7 @@ fn on_tray_click(app: &tauri::AppHandle, id: &str) {
             let Ok(settings) = voice_settings::update(app, |s| s.wake_word = !s.wake_word) else {
                 return;
             };
-            voice::sync_settings(&app.state::<Voice>(), &settings);
+            sync_voice_settings(app, &settings);
             sync_wake_word(app);
             announce_voice(app, None);
         }
@@ -1532,13 +1752,15 @@ fn on_tray_click(app: &tauri::AppHandle, id: &str) {
             let Ok(settings) = voice_settings::update(app, |s| s.quiet = !s.quiet) else {
                 return;
             };
-            voice::sync_settings(&app.state::<Voice>(), &settings);
+            sync_voice_settings(app, &settings);
             if settings.quiet {
                 let voice = app.state::<Voice>();
                 voice.spoken.clear();
                 // A delivery being read aloud stops mid-sentence (§28.6); a
                 // reply somebody asked for does not — quiet silences what
-                // comes next, not what was just requested.
+                // comes next, not what was just requested. A session is the
+                // exception, and already ended above: quiet is one of its
+                // endings, and an ending stops what is in flight.
                 let playing = voice
                     .delivery_speaker
                     .lock()
@@ -1700,7 +1922,7 @@ fn voice_status(app: tauri::AppHandle) -> voice_settings::VoiceSettings {
 #[tauri::command]
 fn set_voice_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     let settings = voice_settings::update(&app, |s| s.enabled = enabled)?;
-    voice::sync_settings(&app.state::<Voice>(), &settings);
+    sync_voice_settings(&app, &settings);
     if settings.enabled {
         register_hotkey(&app, &settings.hotkey);
         voice_switched_on(&app);
@@ -1853,7 +2075,7 @@ fn enrol_train(app: tauri::AppHandle) -> Result<(), String> {
     })?;
     // The machine has to hear it too, or the detector the window's close
     // starts would fire into an `(Idle, WakeWord)` it still thinks is off.
-    voice::sync_settings(&app.state::<Voice>(), &settings);
+    sync_voice_settings(&app, &settings);
     // No detector yet: the verify take comes next, and it is the person
     // saying the name — a live detector would answer it with a real turn.
     // Closing the enrolment window starts one, on this template (§28.6).
@@ -1972,7 +2194,7 @@ pub fn run() {
             audio::rescan_devices();
             let inputs = menu_inputs(&handle);
             let settings = inputs.settings.clone();
-            let (menu, talk) = tray::build(&handle, &inputs, voice::State::Idle)?;
+            let (menu, talk) = tray::build(&handle, &inputs, voice::State::Idle, false)?;
             TrayIconBuilder::with_id(tray::TRAY_ID)
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("Turminder")

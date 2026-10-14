@@ -5193,7 +5193,7 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
   | `listening` | the microphone claim exists | the utterance ends | Listening | "Go ahead…" (dimmed) |
   | `thinking` | the utterance ends | the **first reply audio is played** | Working on it | "…" until the transcript header, then the transcript |
   | `speaking` | first reply audio queued to the speaker | playback finished | Answering | the transcript |
-  | `followup` | playback finished, a follow-up window opened | speech heard (→ `listening`) or the window closed (→ hidden) | Still listening | the transcript |
+  | `followup` | playback finished, a follow-up window opened (or a voice session listens between questions) | speech heard (→ `listening`) or the window closed (→ hidden) | Still listening; *Listening* inside a voice session (hint `end`) | the transcript |
   | `idle` | the turn ended any other way | hidden after the dwell | Heard | the transcript, or the problem |
 
   The transcript arriving does **not** change the phase: a turn calling
@@ -5225,7 +5225,9 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
   when done* — the utterance ends and is sent now (the same `HotkeyUp`);
   in `listening` for a held key, no hint and no effect; in `thinking` and
   `speaking`, *click to stop* — the reply stops as above; in `followup`
-  and `idle`, *open* — the overlay hides and the main window is shown.
+  and `idle`, *open* — the overlay hides and the main window is shown;
+  in `followup` **inside a voice session**, *click to end* (hint `end`) —
+  the session ends (below).
   The click is a Tauri command `voice_overlay_click`, and the shell
   decides from its own state; the page sends no state of its own.
 - **In `followup`**, a 2 px bar along the bottom edge drains over
@@ -5245,6 +5247,52 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
   no worker that started before the switch can open a window, post an
   utterance or redraw the tray afterwards. Audio heard while voice was on
   is never sent after it was switched off.
+- **"Talk to it" opens a voice session (normative; Christer, 2026-10-14:
+  "I expect it to remain open until I exit it").** A summoned turn does not
+  end the conversation with the room: after each reply has played (or a
+  turn ended any other way short of the session ending), the shell
+  **listens again** — the follow-up window's mechanics (the claim is kept,
+  speech onset rewound by `voice_preroll_ms`, no chime), but with no
+  window to close between questions. A `NoSpeech` inside a session is not
+  an ending: the end-pointer starts again and the session keeps listening.
+  The session ends on whichever comes first:
+  - *End conversation* — the tray's *Talk to it* item reads that for the
+    whole session (a reply is stopped by the hotkey or a click on the card,
+    as ever);
+  - a click on the card while it is listening between questions (hint
+    `end`, "click to end");
+  - `voice_session_idle_s` (App. A) with no speech since listening between
+    questions last began;
+  - quiet mode switched on, or voice switched off;
+  - a trigger with nowhere to send, a service that could not be reached, or
+    a microphone that will not open — the problem stays on the card for its
+    dwell, because a tray reading *End conversation* over a dead service or
+    a dead microphone is lying; and likewise the two answers the next
+    question would get again — `401` (this shell's token refused) and `503
+    no_speech_endpoint`. (Any other refusal the service *answered* —
+    `nothing_heard`, `413`, a `5xx` with a body — is a turn that ended short
+    of a reply, and the session listens again.)
+
+  Ending stops a reply in flight (the way *Stopping a reply* does — quiet
+  mode ending a session is the one place quiet cuts a reply somebody asked
+  for), plays the soft tone, releases the claim and hides the card, or
+  leaves it up for the problem's dwell. While
+  a session is open the card stays up between questions with phase
+  `followup`, label *Listening*, hint `end`, and the bottom bar draining
+  over `voice_session_idle_s` (restarted whenever speech is heard), so a
+  live microphone is never a hidden one. The hotkey inside a session
+  behaves as it always does (press stops a reply; a held turn is a turn)
+  and the session continues after it. A wake-word turn that *starts* from
+  idle is not a session: its follow-up window stays the eight seconds it
+  was; the name heard *inside* an open session is a turn of that session.
+  The session does not hold the microphone across a reply: the claim is
+  released when the utterance is sent and taken again when listening
+  between questions begins, as the follow-up window does — so the OS
+  indicator may blink between questions, and on a device the detector is
+  not already holding the first instant after a reply can be lost. Esc is deliberately
+  not a way out: the card never takes focus, so Esc would have to be a
+  global shortcut stolen from every other application for the session's
+  length.
 - **Quiet mode** is do-not-disturb for the whole shell: no spoken replies to
   deliveries, no native notifications, no chime. The hotkey still works —
   the user pressing it is the opposite of being disturbed. Deliveries that
@@ -6771,6 +6819,7 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `voice_calibration_ms` | 300ms | §28.6 — the end-pointer's noise-floor window: 3 × the 20th-percentile 10 ms frame RMS, floor 0.01 (shell state, not G.1) |
 | `voice_no_speech_s` | 5s | §28.6 — an end-pointed turn with no speech frame by then sends nothing (shell state, not G.1) |
 | `voice_preroll_ms` | 300ms | §28.6 — how far before the first speech frame a follow-up turn's audio starts (shell state, not G.1) |
+| `voice_session_idle_s` | 120s | §28.6 — a "Talk to it" session with no speech this long ends itself (shell state, not G.1) |
 | `voice_level_hz` | 15 | §28.6 — `voice://level` emits per second while listening (shell state, not G.1) |
 | Voice sentence minimum (`MIN_SENTENCE_CHARS`) | 12 chars | §33.2 — a candidate sentence shorter than this joins the next one rather than being spoken alone |
 | Voice first-word budget | ≤ 3s on the reference box, no tools | §33.4 — an exit criterion, measured, not enforced |

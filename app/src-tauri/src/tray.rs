@@ -80,12 +80,15 @@ pub fn refresh_kind(previous: Option<&MenuInputs>, next: &MenuInputs) -> Refresh
 }
 
 /// *Talk to it*, read for the state it is in (§28.6): the way into a turn,
-/// the way out of listening, and the way to stop a reply.
-pub fn talk_label(state: State) -> &'static str {
-    match state {
-        State::Idle => "Talk to it",
-        State::Listening => "Stop listening",
-        State::Uploading | State::Speaking => "Stop",
+/// the way out of listening, and the way to stop a reply — or, for the whole
+/// of a session it opened, the way out of the conversation. A reply inside a
+/// session is stopped by the hotkey or the card, as ever; this item ends it.
+pub fn talk_label(state: State, session: bool) -> &'static str {
+    match (state, session) {
+        (_, true) => "End conversation",
+        (State::Idle, false) => "Talk to it",
+        (State::Listening, false) => "Stop listening",
+        (State::Uploading | State::Speaking, false) => "Stop",
     }
 }
 
@@ -105,6 +108,7 @@ pub fn build(
     app: &tauri::AppHandle,
     inputs: &MenuInputs,
     state: State,
+    session: bool,
 ) -> tauri::Result<(Menu<tauri::Wry>, MenuItem<tauri::Wry>)> {
     let settings = &inputs.settings;
     let connected = inputs.connected;
@@ -133,7 +137,7 @@ pub fn build(
     let talk = MenuItem::with_id(
         app,
         ID_TALK,
-        talk_label(state),
+        talk_label(state, session),
         // Greyed rather than silently switching the microphone on: turning
         // voice on is the checkbox directly above, and a menu item that
         // started listening from off would be doing two things, one of which
@@ -302,7 +306,13 @@ pub fn device_choice(id: &str, prefix: &str) -> Option<Option<String>> {
 
 /// Re-render the tray against `inputs`: the menu only if they changed, then
 /// the state through the handles, the icon and the tooltip.
-pub fn refresh(app: &tauri::AppHandle, state: State, inputs: MenuInputs, note: Option<&str>) {
+pub fn refresh(
+    app: &tauri::AppHandle,
+    state: State,
+    session: bool,
+    inputs: MenuInputs,
+    note: Option<&str>,
+) {
     let Some(tray) = app.tray_by_id(&TrayIconId::new(TRAY_ID)) else {
         return;
     };
@@ -313,14 +323,14 @@ pub fn refresh(app: &tauri::AppHandle, state: State, inputs: MenuInputs, note: O
     let previous = live.0.lock().expect("tray menu poisoned").clone();
     match refresh_kind(previous.as_ref().map(|(i, _)| i), &inputs) {
         Refresh::Rebuild => {
-            if let Ok((menu, talk)) = build(app, &inputs, state) {
+            if let Ok((menu, talk)) = build(app, &inputs, state, session) {
                 let _ = tray.set_menu(Some(menu));
                 *live.0.lock().expect("tray menu poisoned") = Some((inputs.clone(), talk));
             }
         }
         Refresh::InPlace => {
             if let Some((_, talk)) = previous.as_ref() {
-                let _ = talk.set_text(talk_label(state));
+                let _ = talk.set_text(talk_label(state, session));
                 let _ = talk.set_enabled(inputs.settings.enabled);
             }
         }
@@ -332,7 +342,7 @@ pub fn refresh(app: &tauri::AppHandle, state: State, inputs: MenuInputs, note: O
 /// the inputs the menu was last drawn from. Never a rebuild, and never a
 /// settings read or a connection check — this runs between a key press and
 /// an open microphone.
-pub fn show_state(app: &tauri::AppHandle, state: State, note: Option<&str>) {
+pub fn show_state(app: &tauri::AppHandle, state: State, session: bool, note: Option<&str>) {
     let Some(tray) = app.tray_by_id(&TrayIconId::new(TRAY_ID)) else {
         return;
     };
@@ -345,7 +355,7 @@ pub fn show_state(app: &tauri::AppHandle, state: State, note: Option<&str>) {
     let Some((inputs, talk)) = current else {
         return;
     };
-    let _ = talk.set_text(talk_label(state));
+    let _ = talk.set_text(talk_label(state, session));
     let _ = talk.set_enabled(inputs.settings.enabled);
     show(app, &tray, state, &inputs, note);
 }
@@ -549,10 +559,24 @@ mod tests {
 
     #[test]
     fn talk_to_it_reads_for_the_state_it_is_in() {
-        assert_eq!(talk_label(State::Idle), "Talk to it");
-        assert_eq!(talk_label(State::Listening), "Stop listening");
-        assert_eq!(talk_label(State::Uploading), "Stop");
-        assert_eq!(talk_label(State::Speaking), "Stop");
+        assert_eq!(talk_label(State::Idle, false), "Talk to it");
+        assert_eq!(talk_label(State::Listening, false), "Stop listening");
+        assert_eq!(talk_label(State::Uploading, false), "Stop");
+        assert_eq!(talk_label(State::Speaking, false), "Stop");
+    }
+
+    #[test]
+    fn a_session_reads_end_conversation_throughout() {
+        // §28.6: the item's label for the whole session, whatever the turn
+        // inside it is doing.
+        for state in [
+            State::Idle,
+            State::Listening,
+            State::Uploading,
+            State::Speaking,
+        ] {
+            assert_eq!(talk_label(state, true), "End conversation", "{state:?}");
+        }
     }
 
     #[test]
