@@ -390,12 +390,19 @@ function pick(from: readonly string[]): string {
   return from[Math.floor(Math.random() * from.length)] ?? from[0]!;
 }
 
-/** The index just past the first sentence ending in `text`, or -1. */
+/**
+ * The index just past the first sentence end in `text` that leaves a candidate
+ * of at least MIN_SENTENCE_CHARS, or -1 (§33.2, The split). Every end is
+ * examined in order: a short one ("Sure.") is carried into the next sentence
+ * rather than blocking everything after it.
+ */
 function nextSentenceEnd(text: string): number {
-  const m = SENTENCE_END.exec(text);
-  if (!m) return -1;
-  const at = m.index + m[0].length;
-  return at >= MIN_SENTENCE_CHARS ? at : -1;
+  const re = new RegExp(SENTENCE_END.source, 'g');
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const at = m.index + m[0].length;
+    if (text.slice(0, at).trim().length >= MIN_SENTENCE_CHARS) return at;
+  }
+  return -1;
 }
 
 /**

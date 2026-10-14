@@ -1255,8 +1255,12 @@ The probe for `none` is a call that must come back with **zero** reasoning
 content; an endpoint whose knob does not actually stop the thinking is not
 tagged with it. Still a request parameter, still no prompt change, still
 cache-safe. A voice conversation (§33.1) pins `none` when its serving
-endpoint declares it and otherwise sends nothing — slow, and honest about
-it in the trace, rather than pretending.
+endpoint declares it, and otherwise the **lowest level the endpoint does
+declare** (in `none < low < medium < high < xhigh` order); an endpoint that
+declares no levels gets nothing sent. A declared level is not a guess, and
+the endpoint's default is usually its most expensive: the reference
+endpoint, declaring `low/medium/xhigh`, spent 9–10 s thinking before the
+first spoken word of a weather question (traces 2026-08-30).
 
 **Handlers ask for a level in frontmatter** (`effort:`, G.7), the way they
 already ask for a class or pin an endpoint. Most behaviours are mechanical
@@ -6083,7 +6087,7 @@ concern. (Christer, 2026-08-29/30.)
   markdown, lists, links or embeds, say when you used a tool — for the
   life of the conversation, so the system prompt stays byte-stable and the
   prefix cache holds (§20.5). Effort pins `none` where the serving endpoint
-  declares it (§10.6). Routing is otherwise the `chat` route; a voice
+  declares it, else its lowest declared level (§10.6). Routing is otherwise the `chat` route; a voice
   conversation may carry a model override like any other.
 - **Nothing about tools changes.** The voice turn has the chat grant; the
   tiers and confirms of §11.3 apply. A `confirm` raised by a voice turn is
@@ -6182,6 +6186,18 @@ openedai-speech for Speaches leaves `voice: alloy` behind and Kokoro has no
 `alloy` — and prefilling it means submitting an untouched form writes the
 broken setting straight back (Christer, 2026-08-31) — with a **preview** button beside it
 that plays `GET /api/voice/preview?voice=<name>` (App. E): the fixed
+   **The split (normative):** a sentence end is terminal punctuation
+   (`.`, `!`, `?`, `…`), optionally followed by one closing quote or
+   bracket, then whitespace — or a line break. After every delta the
+   adapter scans the buffer for ends **in order**: the text up to the
+   first end that leaves a candidate of at least `MIN_SENTENCE_CHARS`
+   (App. A), measured with surrounding whitespace trimmed, is spoken, and scanning resumes after it. A shorter
+   candidate is not dropped and does not block: it is carried into the
+   next sentence ("Sure. Your meeting is at three. " is spoken as one
+   piece, at the second end). Looking only at the *first* end, and
+   refusing it for being short, is what held an answer that opened with
+   "Sure." until the whole run had finished. What remains at `done` is
+   spoken whatever its length.
 sentence of App. A in that voice, through the same `tts` route, traced and
 priced like any speech call. Submit writes both entries in `models.yaml`
 through the templates' one writer and reloads; cancel writes nothing.

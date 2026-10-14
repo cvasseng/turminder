@@ -115,7 +115,7 @@ describe('POST /api/voice (§33.2, App. E)', () => {
   it('leaves an stt, a chat and a tts row in the request log (§10.9)', async () => {
     await bootVoice();
     speech.script('One question.');
-    h.fake.always({ text: 'One answer. And a second sentence.' });
+    h.fake.always({ text: 'One answer to give. And a second sentence.' });
     await speak();
 
     const rows = (
@@ -131,7 +131,7 @@ describe('POST /api/voice (§33.2, App. E)', () => {
     expect(rows[0]!.audio_s).toBeCloseTo(1.5, 1);
     // One row per sentence spoken, charged by the characters that were said.
     expect(spokenRows.slice(2).map((r) => r.chars)).toEqual([
-      'One answer.'.length,
+      'One answer to give.'.length,
       'And a second sentence.'.length,
     ]);
     // Every speech row hangs off a real run, so the log can be read per turn.
@@ -331,24 +331,99 @@ describe('the voice conversation (§33.1)', () => {
     client.close();
   });
 
-  it('pins `none` only where the endpoint declares it', async () => {
+  it('pins `none` where the endpoint declares it', async () => {
     await bootVoice({ efforts: ['none', 'low'], noThink: { enable_thinking: false } });
     speech.script('Quickly now.');
     h.fake.always({ text: 'Quick.' });
     await speak();
-    const body = completions().at(-1)!.body;
+    const body = completions()[0]!.body;
     expect(body.enable_thinking).toBe(false);
     expect(body.reasoning_effort).toBeUndefined();
   });
 
-  it('sends nothing when the endpoint has not declared `none`', async () => {
+  it('pins the lowest declared level when `none` is not declared', async () => {
+    await bootVoice({ efforts: ['low', 'medium', 'xhigh'] });
+    speech.script('Quickly now.');
+    h.fake.always({ text: 'Quick.' });
+    await speak();
+    expect(completions()[0]!.body.reasoning_effort).toBe('low');
+  });
+
+  it('sends nothing when the endpoint declares no levels', async () => {
     await bootVoice();
     speech.script('Quickly now.');
     h.fake.always({ text: 'Quick.' });
     await speak();
-    const body = completions().at(-1)!.body;
-    expect(body.reasoning_effort).toBeUndefined();
-    expect(body.enable_thinking).toBeUndefined();
+    // Every call, not the last: the titling call can land after the chat one.
+    for (const { body } of completions()) {
+      expect(body.reasoning_effort).toBeUndefined();
+      expect(body.enable_thinking).toBeUndefined();
+    }
+  });
+
+  it('leaves a typed conversation without an effort parameter', async () => {
+    await bootVoice({ efforts: ['low', 'medium', 'xhigh'] });
+    h.fake.always({ text: 'Typed.' });
+    h.service.chat.send({ text: 'hello there' });
+    await h.service.queue.drain();
+    expect(completions().length).toBeGreaterThan(0);
+    // The chat call and the titling call: neither carries an effort.
+    for (const r of completions()) expect(r.body.reasoning_effort).toBeUndefined();
+  });
+
+  it('speaks "Sure." plus the next sentence while the run is still open', async () => {
+    await bootVoice();
+    speech.script('When is my meeting?');
+    h.fake.always({
+      text: 'Sure. Your meeting is at three. After that you are free for the rest of the day.',
+      chunkDelayMs: 120,
+    });
+    let settled = false;
+    const reply = speak().then((r) => {
+      settled = true;
+      return r;
+    });
+    const until = Date.now() + 5000;
+    while (speech.spoken.length === 0 && Date.now() < until)
+      await new Promise((r) => setTimeout(r, 10));
+    expect(speech.spoken).toEqual(['Sure. Your meeting is at three.']);
+    expect(settled).toBe(false);
+    await reply;
+    expect(speech.spoken).toEqual([
+      'Sure. Your meeting is at three.',
+      'After that you are free for the rest of the day.',
+    ]);
+  });
+
+  it('lets an explicit effort override win over the voice pin', async () => {
+    await bootVoice({ efforts: ['low', 'medium', 'xhigh'] });
+    speech.script('First.', 'Second.');
+    h.fake.always({ text: 'Okay then.' });
+    const first = await speak();
+    const id = first.headers.get('x-turminder-conversation')!;
+    h.service.repos.conversations.setEffortOverride(id, 'xhigh');
+    const second = await speak();
+    expect(second.headers.get('x-turminder-conversation')).toBe(id);
+    const efforts = completions().map((r) => r.body.reasoning_effort);
+    // First turn pinned `low`; the second, overridden, is `xhigh` — never `low`.
+    expect(efforts).toContain('xhigh');
+    expect(efforts.filter((e) => e === 'low')).toHaveLength(1);
+  });
+
+  it('speaks a lone short answer at done', async () => {
+    await bootVoice();
+    speech.script('Did it work?');
+    h.fake.always({ text: 'Done.' });
+    await speak();
+    expect(speech.spoken).toEqual(['Done.']);
+  });
+
+  it('does not split inside a decimal', async () => {
+    await bootVoice();
+    speech.script('How much?');
+    h.fake.always({ text: 'It costs 3.5 kr. Then it is free of charge.' });
+    await speak();
+    expect(speech.spoken).toEqual(['It costs 3.5 kr.', 'Then it is free of charge.']);
   });
 
   it('never speaks reasoning', async () => {

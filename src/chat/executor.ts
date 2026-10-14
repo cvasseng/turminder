@@ -34,6 +34,9 @@ import { suggestTitle } from './title.js';
 
 const l = log('chat');
 
+/** Cheapest first (§10.6). Local: `chat` must not import an integration (App. I). */
+const VOICE_EFFORT_ORDER: readonly ModelEffort[] = ['none', 'low', 'medium', 'high', 'xhigh'];
+
 export const ChatMessagePayload = z.object({
   conversation_id: z.string().min(1),
   text: z.string(),
@@ -419,15 +422,18 @@ export class ChatExecutor {
      * endpoint is, and the parameter must never be sent unguessed.
      */
     /**
-     * A voice conversation pins `none` where the serving endpoint declares it
-     * (§33.1, §10.6): a model that reasons for a second before its first word
-     * cannot hold a conversation out loud. Where the endpoint does not declare
-     * it, nothing is sent — slow, and honest about it in the trace, rather
-     * than pretending. An explicit `effort_override` still wins: the human
-     * choosing beats the conversation's kind.
+     * A voice conversation pins the cheapest reasoning its endpoint declares
+     * (§33.1, §10.6): `none` if declared, else the lowest declared level in
+     * `none < low < medium < high < xhigh` order — a model that reasons for
+     * seconds before its first word cannot hold a conversation out loud. An
+     * endpoint declaring no levels gets nothing sent. An explicit
+     * `effort_override` still wins: the human choosing beats the kind.
      */
-    if (voice && !conversation.effort_override && chosen.efforts?.includes('none')) {
-      selector = { ...selector, effort: 'none' };
+    if (voice && !conversation.effort_override && chosen.efforts?.length) {
+      const lowest = [...chosen.efforts].sort(
+        (a, b) => VOICE_EFFORT_ORDER.indexOf(a) - VOICE_EFFORT_ORDER.indexOf(b),
+      )[0]!;
+      selector = { ...selector, effort: lowest };
     }
 
     const effort = conversation.effort_override;
