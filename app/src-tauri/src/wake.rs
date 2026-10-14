@@ -33,6 +33,13 @@ const MFCC_SIZE: u16 = 16;
 pub const ENDPOINT_SILENCE_MS: u32 = 700;
 /// And nothing runs longer than this (App. A `voice_max_utterance_s`).
 pub const MAX_UTTERANCE_S: u32 = 30;
+/// App. A `voice_calibration_ms`: the window the noise floor is read from.
+pub const CALIBRATION_MS: u32 = 300;
+/// App. A `voice_no_speech_s`: no speech frame by then ends the turn unsent.
+pub const NO_SPEECH_S: u32 = 5;
+/// App. A `voice_preroll_ms`: how far before the first speech frame a
+/// follow-up turn's audio starts (the caller rewinds by this).
+pub const PREROLL_MS: u32 = 300;
 /// After a reply, speech starts a new turn without the wake word (App. A
 /// `voice_followup_s`).
 pub const FOLLOWUP_S: u32 = 8;
@@ -233,23 +240,38 @@ impl Drop for DetectorThread {
 /// Push-to-talk needs none of this — the release *is* the end. The wake word
 /// does: nobody says "hey Sleeper Service" and then presses a key.
 ///
-/// The floor is calibrated from the first 300 ms of the utterance rather than
-/// fixed, because the noise floor of a kitchen and of an office differ by more
-/// than any constant would survive. Speech has to clear it before silence can
-/// end anything — otherwise a detector that fired on a cough would upload
-/// 700 ms of room tone.
+/// The floor is calibrated from the first `CALIBRATION_MS` of the utterance
+/// rather than fixed, because the noise floor of a kitchen and of an office
+/// differ by more than any constant would survive — and it is **three times the
+/// 20th-percentile frame**, not three times the mean: the person may already be
+/// talking (or the chime may be ringing) in that window, and a mean of speech
+/// sets a bar speech cannot clear. Speech has to clear the floor before silence
+/// can end anything — otherwise a detector that fired on a cough would upload
+/// 700 ms of room tone — and a turn that never hears any ends as `NoSpeech`
+/// instead of uploading it at all.
 #[derive(Debug, Clone)]
 pub struct EndPointer {
     sample_rate: u32,
     calibration_samples: usize,
     silence_samples: usize,
     max_samples: usize,
+    no_speech_samples: usize,
+    /// Samples in the whole frames processed so far.
     seen: usize,
-    /// Sum of squares over the calibration window, for the floor.
-    calibration_energy: f64,
+    /// A partial frame carried to the next `push`, so a frame is always 10 ms
+    /// and a three-sample tail is never mistaken for a loud one.
+    carry: Vec<i16>,
+    /// Each calibration frame's RMS, until the floor exists.
+    calibration: Vec<f32>,
     floor: Option<f32>,
     heard_speech: bool,
+    /// The first sample of the first frame classified as speech.
+    first_speech: Option<usize>,
     silent_run: usize,
+    /// How the utterance ended, once it has. Kept so every later push says
+    /// the same thing and touches nothing — a pointer that has decided is not
+    /// a pointer that is still listening.
+    ended: Option<Ending>,
 }
 
 /// Why an utterance ended.
@@ -257,6 +279,8 @@ pub struct EndPointer {
 pub enum Ending {
     /// `voice_endpoint_silence_ms` of quiet after speech.
     Silence,
+    /// `voice_no_speech_s` with no speech frame at all: nothing is sent.
+    NoSpeech,
     /// `voice_max_utterance_s` — a microphone left open by a television.
     TooLong,
 }
@@ -265,63 +289,129 @@ impl EndPointer {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate,
-            calibration_samples: (sample_rate as usize * 300) / 1000,
+            calibration_samples: (sample_rate as usize * CALIBRATION_MS as usize) / 1000,
             silence_samples: (sample_rate as usize * ENDPOINT_SILENCE_MS as usize) / 1000,
             max_samples: sample_rate as usize * MAX_UTTERANCE_S as usize,
+            no_speech_samples: sample_rate as usize * NO_SPEECH_S as usize,
             seen: 0,
-            calibration_energy: 0.0,
+            carry: Vec::new(),
+            calibration: Vec::new(),
             floor: None,
             heard_speech: false,
+            first_speech: None,
             silent_run: 0,
+            ended: None,
         }
     }
 
-    /// Feed the newest samples; `Some` when the utterance is over.
+    /// Feed the newest samples; `Some` when the utterance is over — and the
+    /// same `Some` for every push after that, with the samples left alone.
     pub fn push(&mut self, samples: &[i16]) -> Option<Ending> {
-        for chunk in samples.chunks(160) {
+        if self.ended.is_some() {
+            return self.ended;
+        }
+        self.ended = self.consume(samples);
+        self.ended
+    }
+
+    fn consume(&mut self, samples: &[i16]) -> Option<Ending> {
+        self.carry.extend_from_slice(samples);
+        let whole = self.carry.len() / FRAME * FRAME;
+        let frames: Vec<i16> = self.carry.drain(..whole).collect();
+        for chunk in frames.chunks(FRAME) {
             // 10 ms at 16 kHz: fine enough that 700 ms of silence is not
             // rounded to half a second, coarse enough that RMS means something.
-            let rms = rms(chunk);
+            let level = rms(chunk);
+            let start = self.seen;
             self.seen += chunk.len();
 
-            if self.floor.is_none() {
-                self.calibration_energy += (rms as f64) * (rms as f64) * chunk.len() as f64;
+            let Some(floor) = self.floor else {
+                self.calibration.push(level);
                 if self.seen >= self.calibration_samples {
-                    let mean = self.calibration_energy / self.seen.max(1) as f64;
-                    // Three times the room, and never below a floor of its own:
-                    // a perfectly silent input would otherwise make every
-                    // sample "speech".
-                    self.floor = Some(((mean.sqrt() as f32) * 3.0).max(0.01));
+                    let floor = calibrated_floor(&self.calibration);
+                    self.floor = Some(floor);
+                    // The window's own frames are judged against the floor
+                    // they made: someone who started talking inside it has
+                    // already begun, and `first_speech_sample` must say so.
+                    let judged = std::mem::take(&mut self.calibration);
+                    for (i, level) in judged.iter().enumerate() {
+                        if let Some(end) = self.classify(*level, floor, i * FRAME, FRAME) {
+                            return Some(end);
+                        }
+                    }
+                    if let Some(end) = self.limits() {
+                        return Some(end);
+                    }
                 }
                 continue;
+            };
+            if let Some(end) = self.classify(level, floor, start, chunk.len()) {
+                return Some(end);
             }
-            let floor = self.floor.unwrap_or(0.01);
-            if rms > floor {
-                self.heard_speech = true;
-                self.silent_run = 0;
-            } else if self.heard_speech {
-                self.silent_run += chunk.len();
-                if self.silent_run >= self.silence_samples {
-                    return Some(Ending::Silence);
-                }
-            }
-            if self.seen >= self.max_samples {
-                return Some(Ending::TooLong);
+            if let Some(end) = self.limits() {
+                return Some(end);
             }
         }
         None
     }
 
+    /// One frame against the floor: speech, or a step towards `Silence`.
+    fn classify(&mut self, level: f32, floor: f32, start: usize, len: usize) -> Option<Ending> {
+        if level > floor {
+            self.heard_speech = true;
+            self.first_speech.get_or_insert(start);
+            self.silent_run = 0;
+        } else if self.heard_speech {
+            self.silent_run += len;
+            if self.silent_run >= self.silence_samples {
+                return Some(Ending::Silence);
+            }
+        }
+        None
+    }
+
+    /// The two clocks: nobody spoke at all, and somebody never stopped.
+    fn limits(&self) -> Option<Ending> {
+        if !self.heard_speech && self.seen >= self.no_speech_samples {
+            return Some(Ending::NoSpeech);
+        }
+        if self.seen >= self.max_samples {
+            return Some(Ending::TooLong);
+        }
+        None
+    }
+
     /// Did anything above the floor ever arrive? A `false` here means the
-    /// upload would be room tone, and the shell answers with a soft tone
-    /// instead of a `422` round trip.
+    /// upload would be room tone — which `NoSpeech` now ends before it exists.
     pub fn heard_speech(&self) -> bool {
         self.heard_speech
+    }
+
+    /// The 16 kHz sample index, counted from the pointer's first sample, of the
+    /// first frame classified as speech — what a follow-up rewinds from.
+    pub fn first_speech_sample(&self) -> Option<usize> {
+        self.first_speech
     }
 
     pub fn seconds(&self) -> f32 {
         self.seen as f32 / self.sample_rate as f32
     }
+}
+
+/// 10 ms of 16 kHz audio.
+const FRAME: usize = 160;
+
+/// Three times the room, and never below a floor of its own: a perfectly
+/// silent input would otherwise make every sample "speech". The room is the
+/// value at index `floor(0.2 × (n − 1))` of the sorted frame levels.
+fn calibrated_floor(levels: &[f32]) -> f32 {
+    if levels.is_empty() {
+        return 0.01;
+    }
+    let mut sorted = levels.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p20 = sorted[(0.2 * (sorted.len() - 1) as f32).floor() as usize];
+    (p20 * 3.0).max(0.01)
 }
 
 fn rms(samples: &[i16]) -> f32 {
@@ -373,6 +463,138 @@ mod tests {
 
     fn quiet(ms: usize) -> Vec<i16> {
         vec![0i16; CAPTURE_RATE as usize * ms / 1000]
+    }
+
+    /// Room tone at a small, steady level (not digital silence).
+    fn room(ms: usize) -> Vec<i16> {
+        speech(ms, 300)
+    }
+
+    #[test]
+    fn a_percentile_floor_survives_speech_inside_the_calibration_window() {
+        // 200 ms of loud speech, then 100 ms of room: the mean of that window
+        // is a bar speech cannot clear; the 20th percentile is the room.
+        let mut pointer = EndPointer::new(CAPTURE_RATE);
+        let mut window = speech(200, 9_000);
+        window.extend(room(100));
+        assert_eq!(pointer.push(&window), None);
+        assert!(pointer.heard_speech(), "the window's own speech counts");
+        // Quiet speech later is still heard against the room's floor.
+        let mut fresh = EndPointer::new(CAPTURE_RATE);
+        let mut window = speech(200, 9_000);
+        window.extend(room(100));
+        fresh.push(&window);
+        fresh.push(&speech(300, 2_000));
+        assert_eq!(fresh.push(&quiet(700)), Some(Ending::Silence));
+    }
+
+    #[test]
+    fn a_chime_inside_the_calibration_window_does_not_lift_the_floor() {
+        // 160 ms of chime-level tone, 140 ms of room: 16 loud frames of 30,
+        // and the 20th percentile is still the room.
+        let mut levels: Vec<f32> = vec![0.0092; 14];
+        levels.extend(vec![0.18; 16]);
+        let floor = calibrated_floor(&levels);
+        assert!(floor <= 0.0092 * 3.0 + 1e-6, "{floor}");
+        // And through the pointer: speech after the window still clears it.
+        let mut pointer = EndPointer::new(CAPTURE_RATE);
+        let mut window = room(140);
+        window.extend(speech(160, 5_800));
+        pointer.push(&window);
+        pointer.push(&speech(400, 9_000));
+        assert!(pointer.heard_speech());
+    }
+
+    #[test]
+    fn the_floor_is_the_value_at_the_documented_percentile_index() {
+        // n = 30 → index floor(0.2 × 29) = 5.
+        let levels: Vec<f32> = (0..30).map(|i| 0.01 * (i + 1) as f32).collect();
+        assert!((calibrated_floor(&levels) - 0.06 * 3.0).abs() < 1e-6);
+        assert_eq!(calibrated_floor(&[0.0; 30]), 0.01);
+    }
+
+    #[test]
+    fn no_speech_fires_at_five_seconds_of_quiet_and_not_before() {
+        let mut pointer = EndPointer::new(CAPTURE_RATE);
+        assert_eq!(pointer.push(&room(4_900)), None);
+        assert_eq!(pointer.push(&room(100)), Some(Ending::NoSpeech));
+        assert!(!pointer.heard_speech());
+    }
+
+    #[test]
+    fn an_ending_is_final_and_later_pushes_touch_nothing() {
+        // It used to keep consuming: after `NoSpeech` each push processed one
+        // frame, said `NoSpeech` again and dropped the rest — a pointer that
+        // was neither listening nor honestly finished.
+        let mut pointer = EndPointer::new(CAPTURE_RATE);
+        assert_eq!(pointer.push(&room(5_000)), Some(Ending::NoSpeech));
+        let seen = pointer.seconds();
+        // Loud speech afterwards changes neither the answer nor the count.
+        assert_eq!(pointer.push(&speech(1_000, 9_000)), Some(Ending::NoSpeech));
+        assert_eq!(pointer.seconds(), seen, "nothing consumed after the end");
+        assert!(!pointer.heard_speech());
+        assert_eq!(pointer.first_speech_sample(), None);
+        // The same for `Silence`.
+        let mut talked = EndPointer::new(CAPTURE_RATE);
+        talked.push(&room(300));
+        talked.push(&speech(400, 9_000));
+        assert_eq!(talked.push(&quiet(800)), Some(Ending::Silence));
+        assert_eq!(talked.push(&speech(400, 9_000)), Some(Ending::Silence));
+    }
+
+    #[test]
+    fn speech_from_the_first_frame_ends_on_its_trailing_silence() {
+        // Not TooLong: the old pointer never classified its calibration window.
+        // Syllables, not a held note: a tone with no dips has no 20th
+        // percentile below itself, and nobody talks like that.
+        let mut pointer = EndPointer::new(CAPTURE_RATE);
+        let mut turn: Vec<i16> = Vec::new();
+        for _ in 0..15 {
+            turn.extend(speech(70, 9_000));
+            turn.extend(room(30));
+        }
+        turn.extend(quiet(800));
+        assert_eq!(pointer.push(&turn), Some(Ending::Silence));
+        assert_eq!(pointer.first_speech_sample(), Some(0));
+    }
+
+    #[test]
+    fn room_tone_for_thirty_seconds_ends_as_no_speech_after_five() {
+        let mut pointer = EndPointer::new(CAPTURE_RATE);
+        let mut ended = None;
+        for _ in 0..30 {
+            if let Some(end) = pointer.push(&room(1_000)) {
+                ended = Some(end);
+                break;
+            }
+        }
+        assert_eq!(ended, Some(Ending::NoSpeech));
+        assert!(pointer.seconds() < 5.1);
+    }
+
+    #[test]
+    fn the_first_speech_sample_is_where_speech_began() {
+        let mut pointer = EndPointer::new(CAPTURE_RATE);
+        pointer.push(&room(1_000));
+        assert_eq!(pointer.first_speech_sample(), None);
+        pointer.push(&speech(400, 9_000));
+        let at = pointer.first_speech_sample().expect("speech was heard");
+        let expected = CAPTURE_RATE as usize; // one second of room first
+        assert!(at.abs_diff(expected) <= 160, "{at} vs {expected}");
+    }
+
+    #[test]
+    fn a_partial_frame_waits_for_the_rest_of_it() {
+        // Pushed in odd pieces, the pointer sees the same 10 ms frames.
+        let mut whole = EndPointer::new(CAPTURE_RATE);
+        let mut pieces = EndPointer::new(CAPTURE_RATE);
+        let mut audio = room(300);
+        audio.extend(speech(500, 9_000));
+        whole.push(&audio);
+        for piece in audio.chunks(37) {
+            pieces.push(piece);
+        }
+        assert_eq!(whole.first_speech_sample(), pieces.first_speech_sample());
     }
 
     #[test]

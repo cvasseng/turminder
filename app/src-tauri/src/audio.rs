@@ -37,12 +37,38 @@ fn device_name(device: &cpal::Device) -> Option<String> {
 /// entries all described "HDA Intel PCH, ALC256 Analog" on the reference box —
 /// and a menu with four identical rows is a menu that cannot be used. The name
 /// is a preference anyway: `candidates` tries every device that answers to it.
+///
+/// **Cached** (§28.6 *Keeping the tray cheap*): enumerating probes every ALSA
+/// PCM and can take most of a second, so it happens in `rescan_devices` — at
+/// startup, when voice is switched on, and on the tray's *Rescan devices* —
+/// and everything else reads the lists it left.
 pub fn list_inputs() -> Vec<String> {
-    device_names(true)
+    cached_names(true)
 }
 
 pub fn list_outputs() -> Vec<String> {
-    device_names(false)
+    cached_names(false)
+}
+
+/// Enumerate inputs and outputs once and keep the deduplicated names.
+pub fn rescan_devices() {
+    let found = (device_names(true), device_names(false));
+    *DEVICES.lock().expect("device cache poisoned") = Some(found);
+}
+
+/// (inputs, outputs), `None` until the first scan.
+static DEVICES: Mutex<Option<(Vec<String>, Vec<String>)>> = Mutex::new(None);
+
+fn cached_names(input: bool) -> Vec<String> {
+    let filled = DEVICES.lock().expect("device cache poisoned").is_some();
+    if !filled {
+        rescan_devices();
+    }
+    let cache = DEVICES.lock().expect("device cache poisoned");
+    match cache.as_ref() {
+        Some((inputs, outputs)) => (if input { inputs } else { outputs }).clone(),
+        None => Vec::new(),
+    }
 }
 
 fn device_names(input: bool) -> Vec<String> {
@@ -63,18 +89,49 @@ fn device_names(input: bool) -> Vec<String> {
     seen
 }
 
-/// Devices worth trying, best first (§28.6).
+/// Devices worth trying, best first (§28.6), **lazily** — enumerating ALSA
+/// probes every PCM, and a key press must not wait on that to open a device
+/// that was never in doubt.
 ///
 /// cpal enumerates ALSA PCMs it cannot open — on the reference box the list
 /// contains a *second* "Default Audio Device" whose config call fails outright,
 /// sitting beside the working one, and four separate entries all described
 /// "HDA Intel PCH, ALC256 Analog". So a name is a preference, not an address,
 /// and the only honest test of a device is opening it. Order: everything
-/// matching the remembered name, then the host default, then the rest.
+/// matching the remembered name, then the host default, then the rest — except
+/// that with no preference the host default is the whole list, and when the
+/// default *is* the remembered name it goes first and the enumeration happens
+/// only if opening it fails.
 ///
 /// The `bool` is "this is the device that was asked for", which is what decides
 /// whether the tray says it fell back.
-fn candidates(input: bool, wanted: Option<&str>) -> Vec<(cpal::Device, bool)> {
+fn candidates(input: bool, wanted: Option<&str>) -> Box<dyn Iterator<Item = (cpal::Device, bool)>> {
+    let host = cpal::default_host();
+    let default = if input {
+        host.default_input_device()
+    } else {
+        host.default_output_device()
+    };
+    let Some(name) = wanted else {
+        return Box::new(default.into_iter().map(|d| (d, true)));
+    };
+    let name = name.to_string();
+    if let Some(device) = default.as_ref() {
+        if device_name(device).as_deref() == Some(name.as_str()) {
+            let first = default.clone().into_iter().map(|d| (d, true));
+            let rest = std::iter::once(()).flat_map(move |_| enumerated(input, &name, None));
+            return Box::new(first.chain(rest));
+        }
+    }
+    Box::new(std::iter::once(()).flat_map(move |_| enumerated(input, &name, default.clone())))
+}
+
+/// The full §28.6 order, enumerating: named matches, the default, the rest.
+fn enumerated(
+    input: bool,
+    wanted: &str,
+    default: Option<cpal::Device>,
+) -> std::vec::IntoIter<(cpal::Device, bool)> {
     let host = cpal::default_host();
     let all: Vec<cpal::Device> = if input {
         host.input_devices()
@@ -86,25 +143,18 @@ fn candidates(input: bool, wanted: Option<&str>) -> Vec<(cpal::Device, bool)> {
             .unwrap_or_default()
     };
     let mut out: Vec<(cpal::Device, bool)> = Vec::new();
-    if let Some(name) = wanted {
-        for device in &all {
-            if device_name(device).as_deref() == Some(name) {
-                out.push((device.clone(), true));
-            }
+    for device in &all {
+        if device_name(device).as_deref() == Some(wanted) {
+            out.push((device.clone(), true));
         }
     }
-    let fallback = if input {
-        host.default_input_device()
-    } else {
-        host.default_output_device()
-    };
-    if let Some(device) = fallback {
-        out.push((device, wanted.is_none()));
+    if let Some(device) = default {
+        out.push((device, false));
     }
     for device in all {
         out.push((device, false));
     }
-    out
+    out.into_iter()
 }
 
 /// How much audio the ring keeps. Longer than the longest utterance, so a
@@ -158,6 +208,11 @@ impl Ring {
 
     fn position(&self) -> usize {
         self.dropped + self.samples.len()
+    }
+
+    /// The absolute position of the oldest sample still held.
+    fn oldest(&self) -> usize {
+        self.dropped
     }
 }
 
@@ -276,6 +331,12 @@ impl Capture {
     /// turn takes when it starts, so it can ask for its own audio later.
     pub fn position(&self) -> usize {
         self.ring.lock().expect("capture ring poisoned").position()
+    }
+
+    /// Raw samples per millisecond — what `position`'s units are worth in time,
+    /// so a caller can turn `voice_preroll_ms` into a rewind.
+    pub fn raw_per_ms(&self) -> f64 {
+        self.source_rate as f64 * self.source_channels.max(1) as f64 / 1000.0
     }
 
     /// Everything from `mark` to now, as 16 kHz mono 16-bit PCM.
@@ -476,6 +537,9 @@ pub struct Lease {
     cursor: usize,
     /// Where this lease started, for asking "everything I heard".
     start: usize,
+    /// Where the lease first existed — a rewind never goes earlier, because
+    /// audio from before the claim is audio nobody was listening to.
+    origin: usize,
     /// The device that actually opened, and whether it is the one asked for.
     pub opened: String,
     pub fell_back: bool,
@@ -497,6 +561,7 @@ pub fn listen(device_name: Option<&str>) -> Result<Lease, String> {
     Ok(Lease {
         cursor: open.capture.position(),
         start: open.capture.position(),
+        origin: open.capture.position(),
         opened: open.capture.opened.clone(),
         fell_back: open.capture.fell_back,
     })
@@ -532,6 +597,46 @@ impl Lease {
     }
 }
 
+impl Lease {
+    /// The microphone's current absolute position, in raw source samples (not
+    /// 16 kHz) — the units `rewind_to` takes.
+    pub fn position(&self) -> usize {
+        let slot = MIC.lock().expect("microphone poisoned");
+        match slot.as_ref() {
+            Some(open) => open.capture.position(),
+            None => self.cursor,
+        }
+    }
+
+    /// Move the lease's start (and cursor) back — or forward — to `position`,
+    /// so `wav()` and the next `since()` begin there: the follow-up window's
+    /// handover (§28.6), and the turn that starts its audio after the chime.
+    /// Clamped to what the ring still holds and to the lease's own origin,
+    /// then aligned down to a whole source frame: positions count
+    /// interleaved samples, and a start in the middle of a stereo frame swaps
+    /// left and right for everything after it — so no caller gets to choose
+    /// one.
+    pub fn rewind_to(&mut self, position: usize) {
+        let slot = MIC.lock().expect("microphone poisoned");
+        let Some(open) = slot.as_ref() else { return };
+        let (oldest, now) = {
+            let ring = open.capture.ring.lock().expect("capture ring poisoned");
+            (ring.oldest(), ring.position())
+        };
+        let floor = oldest.max(self.origin);
+        let at = position.max(floor).min(now);
+        let frame = open.capture.source_channels.max(1) as usize;
+        let mut aligned = at - at % frame;
+        // The bounds are ring positions, which whole-frame pushes keep on
+        // frame boundaries; this only guards that assumption.
+        if aligned < floor {
+            aligned += frame;
+        }
+        self.start = aligned;
+        self.cursor = aligned;
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut slot = MIC.lock().expect("microphone poisoned");
@@ -552,6 +657,36 @@ pub fn listeners() -> usize {
         .as_ref()
         .map(|open| open.users)
         .unwrap_or(0)
+}
+
+/// Raw samples per millisecond of the open microphone (`rate × channels /
+/// 1000`), or `None` when nothing holds it — the conversion a `Lease`'s raw
+/// positions need to talk in milliseconds.
+pub fn raw_per_ms() -> Option<f64> {
+    MIC.lock()
+        .expect("microphone poisoned")
+        .as_ref()
+        .map(|open| open.capture.raw_per_ms())
+}
+
+/// How loud a slice is on the overlay's 0..1 scale (§28.6, the microphone
+/// hearing): RMS in dBFS, −60 at the bottom and 0 at the top.
+pub fn level(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = samples
+        .iter()
+        .map(|s| {
+            let v = *s as f64 / i16::MAX as f64;
+            v * v
+        })
+        .sum();
+    let rms = (sum / samples.len() as f64).sqrt();
+    if rms <= 0.0 {
+        return 0.0;
+    }
+    (((20.0 * rms.log10() + 60.0) / 60.0) as f32).clamp(0.0, 1.0)
 }
 
 /* ── WAV ─────────────────────────────────────────────────────────────────── */
@@ -732,7 +867,16 @@ impl Speaker {
 /// because a single beep is indistinguishable from every other notification
 /// sound on a desktop.
 pub fn chime() -> Vec<u8> {
-    tone(&[(880.0, 70), (1320.0, 90)], CAPTURE_RATE)
+    tone(CHIME, CAPTURE_RATE)
+}
+
+/// The chime's two tones, (Hz, ms) — one list so `chime_ms` cannot drift.
+const CHIME: &[(f32, u32)] = &[(880.0, 70), (1320.0, 90)];
+
+/// How long the chime plays, so a turn can start its audio after it (§28.6
+/// *The chime means "speak now"*).
+pub fn chime_ms() -> u32 {
+    CHIME.iter().map(|(_, ms)| ms).sum()
 }
 
 /// A short falling one: "I heard nothing" — the `422` answer (§28.6).
@@ -866,6 +1010,10 @@ mod tests {
         assert!(folded_peak < 3_000, "alias got through at {folded_peak}");
     }
 
+    /// Tests that stand a device in the `MIC` static take this first: the
+    /// static is one, and the test threads are many.
+    static MIC_TESTS: Mutex<()> = Mutex::new(());
+
     /// A `Capture` with no device behind it — the format arithmetic is what
     /// these tests are about, and a unit test has no sound card.
     fn silent(channels: u16) -> Capture {
@@ -929,6 +1077,7 @@ mod tests {
     /// bookkeeping through the same static it guards.
     #[test]
     fn the_microphone_has_one_owner_and_many_readers() {
+        let _serial = MIC_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut slot = MIC.lock().expect("microphone poisoned");
         assert!(slot.is_none(), "nothing should be holding it");
         // Stand a device in, since a test has none.
@@ -945,6 +1094,7 @@ mod tests {
             Lease {
                 cursor: open.capture.position(),
                 start: open.capture.position(),
+                origin: open.capture.position(),
                 opened: open.capture.opened.clone(),
                 fell_back: false,
             }
@@ -1016,5 +1166,154 @@ mod tests {
             assert!(samples[0].abs() < 0.01);
             assert!(samples.last().unwrap().abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn level_maps_dbfs_onto_zero_to_one() {
+        assert_eq!(level(&[]), 0.0);
+        assert_eq!(level(&[0; 160]), 0.0, "silence is the bottom");
+        assert!(
+            (level(&[i16::MAX; 160]) - 1.0).abs() < 1e-3,
+            "full scale is the top"
+        );
+        // A square wave at −30 dBFS: amplitude 10^(−30/20) of full scale.
+        let amp = (i16::MAX as f64 * 10f64.powf(-30.0 / 20.0)) as i16;
+        assert!((level(&[amp; 160]) - 0.5).abs() < 0.02);
+        assert_eq!(level(&[1; 160]), 0.0, "below −60 dBFS clamps to zero");
+    }
+
+    #[test]
+    fn the_chime_length_is_the_length_of_its_wav() {
+        let info = read_wav_header(&chime()).expect("a WAV");
+        let samples = wav_samples(&chime(), &info).len() as u32;
+        assert_eq!(chime_ms(), 160);
+        assert_eq!(samples, CAPTURE_RATE * chime_ms() / 1000);
+    }
+
+    #[test]
+    fn a_rewound_lease_never_reaches_before_the_ring_or_before_itself() {
+        let _serial = MIC_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let capture = silent(1);
+        feed(&capture, &(1..=100).collect::<Vec<i16>>());
+        *MIC.lock().unwrap() = Some(Open { capture, users: 1 });
+        let feed_more = |samples: &[i16], capacity: usize| {
+            let slot = MIC.lock().unwrap();
+            let open = slot.as_ref().unwrap();
+            open.capture
+                .ring
+                .lock()
+                .unwrap()
+                .push(samples.iter().copied(), capacity);
+        };
+        // A lease that began at sample 100, as `listen` would make it.
+        let mut lease = Lease {
+            cursor: 100,
+            start: 100,
+            origin: 100,
+            opened: "test".into(),
+            fell_back: false,
+        };
+        feed_more(&(101..=200).collect::<Vec<i16>>(), usize::MAX);
+        assert_eq!(lease.position(), 200);
+        assert_eq!(lease.since().len(), 100);
+
+        // Earlier than the lease itself: clamped to where it began.
+        lease.rewind_to(10);
+        assert_eq!(
+            lease.wav(),
+            wav(&(101..=200).collect::<Vec<i16>>(), CAPTURE_RATE)
+        );
+        // Into the middle: honoured, and the cursor follows.
+        lease.rewind_to(150);
+        assert_eq!(lease.since(), (151..=200).collect::<Vec<i16>>());
+        // Past now: clamped to now.
+        lease.rewind_to(9_999);
+        assert!(lease.wav().len() == wav(&[], CAPTURE_RATE).len());
+
+        // A ring that has evicted the lease's origin: clamped to the oldest.
+        let capacity = 120;
+        feed_more(&[7; 100], capacity); // drops everything before 180
+        let oldest = {
+            let slot = MIC.lock().unwrap();
+            let ring = slot.as_ref().unwrap().capture.ring.lock().unwrap();
+            ring.oldest()
+        };
+        assert!(oldest > 100, "the origin is gone from the ring: {oldest}");
+        lease.rewind_to(0);
+        let held = {
+            let slot = MIC.lock().unwrap();
+            let n = slot.as_ref().unwrap().capture.from(oldest).len();
+            n
+        };
+        assert_eq!(
+            lease.since().len(),
+            held,
+            "starts at the oldest sample held"
+        );
+
+        // Release by hand: the lease owns no claim in this test.
+        std::mem::forget(lease);
+        *MIC.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn a_rewind_never_splits_a_stereo_frame() {
+        let _serial = MIC_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let capture = silent(2);
+        // Fifty stereo frames, frame k = [10k, 10k]: aligned, mono is 10k; a
+        // start one sample late would pair 10k with 10(k+1) and read 10k + 5.
+        let frames: Vec<i16> = (0..50).flat_map(|k| [10 * k, 10 * k]).collect();
+        feed(&capture, &frames);
+        *MIC.lock().unwrap() = Some(Open { capture, users: 1 });
+        let mut lease = Lease {
+            cursor: 0,
+            start: 0,
+            origin: 0,
+            opened: "test".into(),
+            fell_back: false,
+        };
+        // An odd target lands on the even position before it.
+        lease.rewind_to(51);
+        assert_eq!(lease.start, 50);
+        assert_eq!(lease.cursor, 50);
+        // And reads whole frames from there: frame 25, not a right sample
+        // paired with the next frame's left.
+        let fresh = lease.since();
+        assert_eq!(fresh.len(), 25, "25 whole frames, at 16 kHz mono");
+        assert_eq!(fresh[0], 250);
+        assert_eq!(fresh[24], 490);
+        std::mem::forget(lease);
+        *MIC.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn raw_positions_are_worth_their_rate_times_channels() {
+        let _serial = MIC_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(silent(2).raw_per_ms(), 32.0);
+        *MIC.lock().unwrap() = Some(Open {
+            capture: silent(1),
+            users: 0,
+        });
+        assert_eq!(raw_per_ms(), Some(16.0));
+        *MIC.lock().unwrap() = None;
+        assert_eq!(raw_per_ms(), None);
+    }
+
+    #[test]
+    fn with_no_preference_the_host_default_is_the_only_candidate() {
+        // Skipped (returns early) on a machine with no default input — CI
+        // without a sound card has nothing to enumerate or open.
+        if cpal::default_host().default_input_device().is_none() {
+            return;
+        }
+        assert_eq!(candidates(true, None).count(), 1);
+    }
+
+    #[test]
+    fn the_device_lists_come_from_one_scan() {
+        *DEVICES.lock().unwrap() = Some((vec!["a".into()], vec!["b".into(), "c".into()]));
+        assert_eq!(list_inputs(), vec!["a".to_string()]);
+        assert_eq!(list_outputs(), vec!["b".to_string(), "c".to_string()]);
+        *DEVICES.lock().unwrap() = None;
     }
 }

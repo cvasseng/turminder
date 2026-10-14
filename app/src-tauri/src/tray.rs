@@ -6,13 +6,15 @@
 //! machine. So the tray is the whole control surface, and it has to be
 //! complete.
 
+use std::sync::Mutex;
+
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, Submenu};
 use tauri::tray::TrayIconId;
+use tauri::Manager;
 
-use crate::audio;
 use crate::voice::State;
-use crate::voice_settings::{self, VoiceSettings};
+use crate::voice_settings::VoiceSettings;
 
 pub const TRAY_ID: &str = "turminder";
 
@@ -29,23 +31,83 @@ pub const ID_CONNECT: &str = "connect-other";
 pub const ID_RESET: &str = "reset-setup";
 pub const ID_SHOW: &str = "show";
 pub const ID_QUIT: &str = "quit";
+/// The last item of each device submenu (§28.6 *Keeping the tray cheap*): the
+/// lists are enumerated once and cached, so a device plugged in later needs a
+/// way in that is not restarting the shell.
+pub const ID_RESCAN_INPUTS: &str = "rescan-inputs";
+pub const ID_RESCAN_OUTPUTS: &str = "rescan-outputs";
 pub const INPUT_PREFIX: &str = "input:";
 pub const OUTPUT_PREFIX: &str = "output:";
 /// The first entry of both device submenus: whatever the system says.
 pub const SYSTEM_DEFAULT: &str = "System default";
 
-/// Build the whole menu against the settings as they are now.
+/// Everything the menu is drawn from — and, deliberately, not the voice
+/// state (§28.6 *Keeping the tray cheap*).
 ///
-/// Rebuilt rather than mutated on every change: a checkbox, a device list and
-/// a greyed-out item all have to agree with one file, and rebuilding is the
-/// only way that cannot drift. The lists are short and this runs on a click.
+/// A rebuilt menu is a menu that closes under the person reading it, and a
+/// turn changes state four times in as many seconds; so the state reaches the
+/// menu only through the *Talk to it* item's handle, and these inputs are the
+/// whole list of reasons to rebuild.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuInputs {
+    pub settings: VoiceSettings,
+    pub connected: bool,
+    pub has_mode: bool,
+    /// A trained wake-word template exists on disk.
+    pub enrolled: bool,
+    /// The cached device lists (`audio::list_inputs` / `list_outputs`).
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
+/// What a refresh does to the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    /// Something the menu is drawn from changed: draw it again.
+    Rebuild,
+    /// Only the state moved: the icon, the tooltip and *Talk to it*'s text,
+    /// through the handles, and the open menu stays open.
+    InPlace,
+}
+
+/// The rule, as a function: a rebuild only when the inputs differ, or when
+/// there is no menu yet.
+pub fn refresh_kind(previous: Option<&MenuInputs>, next: &MenuInputs) -> Refresh {
+    match previous {
+        Some(previous) if previous == next => Refresh::InPlace,
+        _ => Refresh::Rebuild,
+    }
+}
+
+/// *Talk to it*, read for the state it is in (§28.6): the way into a turn,
+/// the way out of listening, and the way to stop a reply.
+pub fn talk_label(state: State) -> &'static str {
+    match state {
+        State::Idle => "Talk to it",
+        State::Listening => "Stop listening",
+        State::Uploading | State::Speaking => "Stop",
+    }
+}
+
+/// The menu on the screen now: what it was drawn from, and the one item a
+/// state change touches. Managed state, so a refresh from any thread finds it.
+#[derive(Default)]
+pub struct Live(Mutex<Option<(MenuInputs, MenuItem<tauri::Wry>)>>);
+
+/// Build the whole menu against the inputs as they are now, returning it with
+/// the *Talk to it* item's handle.
+///
+/// A rebuild rather than a mutation when the inputs change: a checkbox, a
+/// device list and a greyed-out item all have to agree with one file, and
+/// rebuilding is the only way that cannot drift. It never runs for a state
+/// change — that is `refresh`'s in-place path.
 pub fn build(
     app: &tauri::AppHandle,
-    settings: &VoiceSettings,
+    inputs: &MenuInputs,
     state: State,
-    connected: bool,
-    has_mode: bool,
-) -> tauri::Result<Menu<tauri::Wry>> {
+) -> tauri::Result<(Menu<tauri::Wry>, MenuItem<tauri::Wry>)> {
+    let settings = &inputs.settings;
+    let connected = inputs.connected;
     // Heads the menu, above *Talk to it* (§28.7): a box that accepts text it
     // cannot send would lose that text, so it is greyed rather than opened
     // whenever this shell has nothing to send it to — the tray tooltip says
@@ -54,36 +116,36 @@ pub fn build(
     // Under *Quick note…*, in both modes (§28.8): `~/Turminder` when connected
     // elsewhere, the store itself when it is on this disk. Greyed only before
     // a mode is chosen, when there is no folder to name.
-    let files = MenuItem::with_id(app, ID_FILES, "Open files folder", has_mode, None::<&str>)?;
+    let files = MenuItem::with_id(
+        app,
+        ID_FILES,
+        "Open files folder",
+        inputs.has_mode,
+        None::<&str>,
+    )?;
     let voice =
         CheckMenuItem::with_id(app, ID_VOICE, "Voice", true, settings.enabled, None::<&str>)?;
     // Straight into a turn, no key and no name (§28.6) — and the way out of
     // one, because a menu click has no release to let go of and nothing else
-    // on screen says the microphone is open. One item, two jobs, because they
-    // are the same button in every state.
-    let talking = state == State::Listening;
+    // on screen says the microphone is open; and *Stop* while a reply is on
+    // its way. One item, three jobs, because they are the same button in
+    // every state.
     let talk = MenuItem::with_id(
         app,
         ID_TALK,
-        if talking {
-            "Stop listening"
-        } else {
-            "Talk to it"
-        },
+        talk_label(state),
         // Greyed rather than silently switching the microphone on: turning
         // voice on is the checkbox directly above, and a menu item that
         // started listening from off would be doing two things, one of which
         // nobody asked for.
-        settings.enabled && (talking || state == State::Idle),
+        settings.enabled,
         None::<&str>,
     )?;
 
     // Enrolment is what makes the wake word available (§28.6, V7); until then
     // the checkbox is grey and the submenu says why rather than simply not
     // working.
-    let enrolled = voice_settings::wakeword_path(app)
-        .map(|p| p.exists())
-        .unwrap_or(false);
+    let enrolled = inputs.enrolled;
     let wake = Submenu::with_id(app, "wake-menu", "Wake word", true)?;
     let listen_label = match (&settings.wake_phrase, enrolled) {
         (Some(phrase), true) => format!("Listen for \"{phrase}\""),
@@ -114,21 +176,22 @@ pub fn build(
         None::<&str>,
     )?;
 
-    let inputs = device_submenu(
+    let input_menu = device_submenu(
         app,
         "Input device",
         INPUT_PREFIX,
-        &audio::list_inputs(),
+        &inputs.inputs,
         settings.input_device.as_deref(),
+        ID_RESCAN_INPUTS,
     )?;
-    let outputs = device_submenu(
+    let output_menu = device_submenu(
         app,
         "Output device",
         OUTPUT_PREFIX,
-        &audio::list_outputs(),
+        &inputs.outputs,
         settings.output_device.as_deref(),
+        ID_RESCAN_OUTPUTS,
     )?;
-
     let connect = MenuItem::with_id(
         app,
         ID_CONNECT,
@@ -151,7 +214,7 @@ pub fn build(
     let show = MenuItem::with_id(app, ID_SHOW, "Show Turminder", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, ID_QUIT, "Quit", true, None::<&str>)?;
 
-    Menu::with_items(
+    let menu = Menu::with_items(
         app,
         &[
             &quick_note,
@@ -160,14 +223,15 @@ pub fn build(
             &talk,
             &wake,
             &quiet,
-            &inputs,
-            &outputs,
+            &input_menu,
+            &output_menu,
             &connect,
             &reset,
             &show,
             &quit,
         ],
-    )
+    )?;
+    Ok((menu, talk))
 }
 
 /// One submenu per direction: the system default, then what cpal enumerated,
@@ -178,6 +242,7 @@ fn device_submenu(
     prefix: &str,
     devices: &[String],
     chosen: Option<&str>,
+    rescan: &str,
 ) -> tauri::Result<Submenu<tauri::Wry>> {
     let submenu = Submenu::with_id(app, format!("{prefix}menu"), label, true)?;
     let default = CheckMenuItem::with_id(
@@ -211,6 +276,13 @@ fn device_submenu(
         )?;
         submenu.append(&none)?;
     }
+    submenu.append(&MenuItem::with_id(
+        app,
+        rescan,
+        "Rescan devices",
+        true,
+        None::<&str>,
+    )?)?;
     Ok(submenu)
 }
 
@@ -228,26 +300,78 @@ pub fn device_choice(id: &str, prefix: &str) -> Option<Option<String>> {
     })
 }
 
-/// Re-render the tray: the menu, the icon, and the tooltip that says what the
-/// shell is doing and which microphone it would use.
-pub fn refresh(
-    app: &tauri::AppHandle,
-    state: State,
-    settings: &VoiceSettings,
-    connected: bool,
-    has_mode: bool,
-    note: Option<&str>,
-) {
+/// Re-render the tray against `inputs`: the menu only if they changed, then
+/// the state through the handles, the icon and the tooltip.
+pub fn refresh(app: &tauri::AppHandle, state: State, inputs: MenuInputs, note: Option<&str>) {
     let Some(tray) = app.tray_by_id(&TrayIconId::new(TRAY_ID)) else {
         return;
     };
-    if let Ok(menu) = build(app, settings, state, connected, has_mode) {
-        let _ = tray.set_menu(Some(menu));
+    let live = app.state::<Live>();
+    // Read and released before any tray call: those run on the main thread,
+    // and a worker waiting on it while holding this lock would be waiting on
+    // a main thread that is waiting on the lock.
+    let previous = live.0.lock().expect("tray menu poisoned").clone();
+    match refresh_kind(previous.as_ref().map(|(i, _)| i), &inputs) {
+        Refresh::Rebuild => {
+            if let Ok((menu, talk)) = build(app, &inputs, state) {
+                let _ = tray.set_menu(Some(menu));
+                *live.0.lock().expect("tray menu poisoned") = Some((inputs.clone(), talk));
+            }
+        }
+        Refresh::InPlace => {
+            if let Some((_, talk)) = previous.as_ref() {
+                let _ = talk.set_text(talk_label(state));
+                let _ = talk.set_enabled(inputs.settings.enabled);
+            }
+        }
     }
-    if let Some(icon) = state_icon(app, state, settings.quiet) {
+    show(app, &tray, state, &inputs, note);
+}
+
+/// A state change: the icon, the tooltip and *Talk to it*, in place, against
+/// the inputs the menu was last drawn from. Never a rebuild, and never a
+/// settings read or a connection check — this runs between a key press and
+/// an open microphone.
+pub fn show_state(app: &tauri::AppHandle, state: State, note: Option<&str>) {
+    let Some(tray) = app.tray_by_id(&TrayIconId::new(TRAY_ID)) else {
+        return;
+    };
+    let current = app
+        .state::<Live>()
+        .0
+        .lock()
+        .expect("tray menu poisoned")
+        .clone();
+    let Some((inputs, talk)) = current else {
+        return;
+    };
+    let _ = talk.set_text(talk_label(state));
+    let _ = talk.set_enabled(inputs.settings.enabled);
+    show(app, &tray, state, &inputs, note);
+}
+
+fn show(
+    app: &tauri::AppHandle,
+    tray: &tauri::tray::TrayIcon,
+    state: State,
+    inputs: &MenuInputs,
+    note: Option<&str>,
+) {
+    if let Some(icon) = state_icon(app, state, inputs.settings.quiet) {
         let _ = tray.set_icon(Some(icon));
     }
-    let _ = tray.set_tooltip(Some(tooltip(state, settings, connected, note)));
+    let _ = tray.set_tooltip(Some(tooltip(
+        state,
+        &inputs.settings,
+        inputs.connected,
+        note,
+    )));
+}
+
+/// Remember the menu `setup` built, so the first refresh can tell whether it
+/// has to build another.
+pub fn remember(app: &tauri::AppHandle, inputs: MenuInputs, talk: MenuItem<tauri::Wry>) {
+    *app.state::<Live>().0.lock().expect("tray menu poisoned") = Some((inputs, talk));
 }
 
 fn tooltip(state: State, settings: &VoiceSettings, connected: bool, note: Option<&str>) -> String {
@@ -370,6 +494,73 @@ mod tests {
             device_choice(&id, OUTPUT_PREFIX),
             Some(Some("alsa_output.pci-0000_00:1f.3".to_string()))
         );
+    }
+
+    fn inputs() -> MenuInputs {
+        MenuInputs {
+            settings: VoiceSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            connected: true,
+            has_mode: true,
+            enrolled: false,
+            inputs: vec!["Yeti Nano".into()],
+            outputs: vec!["Speakers".into()],
+        }
+    }
+
+    #[test]
+    fn a_state_change_never_rebuilds_the_menu() {
+        // §28.6 *Keeping the tray cheap*: the state is not an input, so the
+        // same inputs are an in-place update whatever the state did.
+        let now = inputs();
+        assert_eq!(refresh_kind(Some(&now), &now.clone()), Refresh::InPlace);
+        // No menu yet is a build.
+        assert_eq!(refresh_kind(None, &now), Refresh::Rebuild);
+    }
+
+    #[test]
+    fn settings_connection_enrolment_and_devices_each_rebuild() {
+        let before = inputs();
+        type Change = fn(&mut MenuInputs);
+        let changes: Vec<(&str, Change)> = vec![
+            ("quiet", |i| i.settings.quiet = true),
+            ("voice off", |i| i.settings.enabled = false),
+            ("input chosen", |i| {
+                i.settings.input_device = Some("Yeti Nano".into())
+            }),
+            ("connection", |i| i.connected = false),
+            ("mode", |i| i.has_mode = false),
+            ("enrolment", |i| i.enrolled = true),
+            ("inputs rescanned", |i| i.inputs.push("USB Mic".into())),
+            ("outputs rescanned", |i| i.outputs.clear()),
+        ];
+        for (what, change) in changes {
+            let mut after = before.clone();
+            change(&mut after);
+            assert_eq!(
+                refresh_kind(Some(&before), &after),
+                Refresh::Rebuild,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn talk_to_it_reads_for_the_state_it_is_in() {
+        assert_eq!(talk_label(State::Idle), "Talk to it");
+        assert_eq!(talk_label(State::Listening), "Stop listening");
+        assert_eq!(talk_label(State::Uploading), "Stop");
+        assert_eq!(talk_label(State::Speaking), "Stop");
+    }
+
+    #[test]
+    fn rescan_is_not_a_device() {
+        // Its own ids, outside the device prefixes, so clicking it can never
+        // be read as choosing a device called "Rescan devices".
+        assert_eq!(device_choice(ID_RESCAN_INPUTS, INPUT_PREFIX), None);
+        assert_eq!(device_choice(ID_RESCAN_OUTPUTS, OUTPUT_PREFIX), None);
     }
 
     #[test]

@@ -88,7 +88,12 @@ pub struct Body<'a> {
 
 /// Where a streamed response body goes, piece by piece as it arrives. Named
 /// because the type spelled out at three call sites is unreadable.
-pub type Sink<'a> = &'a mut dyn FnMut(&[u8]);
+///
+/// Returns whether to keep reading. `false` ends the read there: the request
+/// returns what it has and the connection closes, which the server sees as a
+/// client hang-up — how a stopped spoken reply stops costing the server
+/// speech nobody will hear (§28.6 *Stopping a reply*, §33.2).
+pub type Sink<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
 
 /// Told the status and headers the moment they land, before a byte of body.
 ///
@@ -218,14 +223,15 @@ fn request(
 
     // A sink is for audio, and audio only comes back on success.
     let streaming = sink.is_some() && (200..300).contains(&response.status);
-    let mut collect = |bytes: &[u8], response: &mut Response| {
+    let mut collect = |bytes: &[u8], response: &mut Response| -> bool {
         if streaming {
             if let Some(sink) = sink.as_mut() {
-                sink(bytes);
+                return sink(bytes);
             }
         } else {
             response.body.extend_from_slice(bytes);
         }
+        true
     };
 
     if chunked {
@@ -233,6 +239,8 @@ fn request(
     } else {
         read_to_end(&mut reader, length, |bytes| collect(bytes, &mut response))?;
     }
+    // Returning drops `stream`: a sink that asked to stop has its connection
+    // closed with the rest of the body unread.
     Ok(response)
 }
 
@@ -293,7 +301,7 @@ fn read_head(reader: &mut BufReader<&TcpStream>) -> Result<Response, String> {
 /// the server's, not the audio's, and a player handed them hears a click.
 fn read_chunked(
     reader: &mut BufReader<&TcpStream>,
-    mut emit: impl FnMut(&[u8]),
+    mut emit: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), String> {
     loop {
         let mut size_line = String::new();
@@ -317,7 +325,9 @@ fn read_chunked(
         }
         let mut chunk = vec![0u8; size];
         reader.read_exact(&mut chunk).map_err(|e| e.to_string())?;
-        emit(&chunk);
+        if !emit(&chunk) {
+            return Ok(()); // the sink has heard enough
+        }
         // The CRLF that terminates the chunk.
         let mut crlf = [0u8; 2];
         let _ = reader.read_exact(&mut crlf);
@@ -329,7 +339,7 @@ fn read_chunked(
 fn read_to_end(
     reader: &mut BufReader<&TcpStream>,
     length: Option<usize>,
-    mut emit: impl FnMut(&[u8]),
+    mut emit: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), String> {
     let mut buffer = [0u8; 8192];
     let mut seen = 0usize;
@@ -346,7 +356,9 @@ fn read_to_end(
             Err(e) => return Err(e.to_string()),
         };
         seen += read;
-        emit(&buffer[..read]);
+        if !emit(&buffer[..read]) {
+            return Ok(()); // the sink has heard enough
+        }
     }
 }
 
@@ -489,7 +501,10 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nTransfer-Encoding: chunked\r\n\r\n              4\r\nRIFF\r\n6\r\nWAVEfm\r\n0\r\n\r\n",
         );
         let mut pieces: Vec<Vec<u8>> = Vec::new();
-        let mut sink = |bytes: &[u8]| pieces.push(bytes.to_vec());
+        let mut sink = |bytes: &[u8]| {
+            pieces.push(bytes.to_vec());
+            true
+        };
         let response = post(
             &format!("http://127.0.0.1:{port}/api/voice"),
             None,
@@ -524,6 +539,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(format!("body {}", bytes.len()));
+                true
             };
             let head_log = order.clone();
             let mut head = |r: &Response| {
@@ -552,6 +568,60 @@ mod tests {
     }
 
     #[test]
+    fn a_sink_that_says_stop_hangs_up_on_the_server() {
+        // A stopped spoken reply (§28.6): the shell reads one piece, says
+        // stop, and the server — still writing sentences — finds the
+        // connection gone long before it has written them all.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        const CHUNKS: usize = 500;
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf); // the request; one read is plenty here
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .unwrap();
+            // How many chunks went out before a write failed.
+            for written in 0..CHUNKS {
+                if socket.write_all(b"4\r\nRIFF\r\n").is_err() {
+                    return written;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            CHUNKS
+        });
+        let mut pieces = 0usize;
+        let mut sink = |_: &[u8]| {
+            pieces += 1;
+            false
+        };
+        let started = std::time::Instant::now();
+        let response = post(
+            &format!("http://127.0.0.1:{port}/api/voice"),
+            None,
+            Body {
+                content_type: "audio/wav",
+                bytes: b"x",
+            },
+            Duration::from_secs(10),
+            Some(&mut sink),
+        )
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(pieces, 1, "nothing is handed over after the sink said stop");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the read ended early rather than waiting the stream out"
+        );
+        let written = server.join().unwrap();
+        assert!(
+            written < CHUNKS,
+            "the server should see the hang-up before it has written everything"
+        );
+    }
+
+    #[test]
     fn buffers_an_error_body_even_when_a_sink_was_offered() {
         // A `422 nothing_heard` is JSON and small, and the caller has to read
         // it rather than play it (§33.2).
@@ -559,7 +629,10 @@ mod tests {
             b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\n              Content-Length: 28\r\n\r\n{\"error\":\"nothing_heard\"}",
         );
         let mut played = 0usize;
-        let mut sink = |bytes: &[u8]| played += bytes.len();
+        let mut sink = |bytes: &[u8]| {
+            played += bytes.len();
+            true
+        };
         let response = post(
             &format!("http://127.0.0.1:{port}/api/voice"),
             None,

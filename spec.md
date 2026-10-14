@@ -1845,6 +1845,18 @@ under their own grants.
   out too: those are indexed, not committed. (§18.6, §28.8)
 - **Forms on the daemon channel** (native dialog rendering); v1 forms render
   only in the chat UI. (§19.1)
+- **The reply's text on the voice overlay.** The overlay shows what was
+  heard, not what was answered; the answer is one click away in the
+  conversation. Showing it needs the shell's device socket to receive one
+  conversation's `chat.delta`s, and the only capability that carries them
+  today is `chat`, which also makes a device a `token.reveal` target and a
+  sender of messages — far more than an overlay should hold. The shape,
+  when built, is a narrow receive-only capability scoped to the device's
+  own voice conversation (App. D). (§28.6)
+- **Pairing from the desktop shell.** The shell's connect form takes a
+  `#connect=` link (§28.1); it has no gate and so cannot ask to pair
+  (§24.4) or walk through the first-device door (§24.5). On a headless
+  install the first device is therefore a browser. (§24.5, §28.1)
 - **Conversation compaction** (rolling distillation of turns older than the
   recent window into a summary block on the conversation row). Explicitly
   deferred: the §20 measures land first, and the chat context window (App. A)
@@ -5035,6 +5047,42 @@ history and prefix-cache cost of a chat it has nothing to do with. The shape
 already exists: the extension's capture (§29.3) is a typed human sentence,
 posted as an event with the device's token and handled by a shipped
 handler. A quick note is that capture with no page attached.
+- **The chime means "speak now", so it plays after the microphone is
+  open (normative).** Every trigger opens (or claims) the microphone
+  first and chimes once the claim exists; a chime that races the device
+  open promises a microphone that is not there yet, and the first
+  syllable said on cue is lost. The chime is not part of the utterance:
+  the turn's audio, the end-pointer's input and the uploaded WAV all start
+  at the sample after the chime ends (its length is known — it is the
+  shell's own WAV). The hotkey chimes the same way, after the open.
+- **End-pointing (normative).** The end-pointer works on 10 ms frames of
+  16 kHz mono. Its noise floor is calibrated from the first
+  `voice_calibration_ms` (App. A) of the turn's audio as **three times the
+  20th-percentile frame RMS**, never below 0.01 — a percentile, not a
+  mean, because the person may already be talking and a mean of speech
+  sets a bar speech cannot clear. A frame above the floor is speech —
+  including the calibration window's own frames, judged once the floor
+  exists, so a person already talking has an onset at their first word.
+  Frames are 10 ms whatever size the reads arrive in.
+  The turn ends with:
+  - `Silence` — `voice_endpoint_silence_ms` of consecutive non-speech
+    frames after at least one speech frame: the utterance is sent;
+  - `NoSpeech` — `voice_no_speech_s` (App. A) with no speech frame at
+    all: **nothing is sent**, the soft tone plays, and the overlay says
+    "Didn't catch anything" for its problem dwell. A summoned turn nobody
+    spoke into is a mis-click, not thirty seconds of room tone for a
+    transcriber to invent a sentence from;
+  - `TooLong` — `voice_max_utterance_s`: the utterance is sent.
+  Push-to-talk uses none of this; the release ends it.
+- **The follow-up window hands its audio to the turn (normative).** The
+  window holds a microphone claim and an end-pointer. When it hears
+  speech, that claim **becomes the turn's capture**, rewound to
+  `voice_preroll_ms` (App. A) before the first speech frame (clamped to
+  the claim's own start) — no new claim, no chime, and the words that
+  opened the window are in the utterance. Re-claiming at the moment of
+  detection drops exactly the words that were detected. While a window
+  is open the shell counts as busy: a spoken delivery waits for it to
+  close, because the shell's own voice would otherwise open a turn.
 
 - **The tray item.** *Quick note…* heads the tray menu, above *Talk to it*,
   in both modes (§28.1). It is **greyed** while the shell has no working
@@ -5045,6 +5093,44 @@ handler. A quick note is that capture with no page attached.
   always on top, absent from the taskbar, and built hidden the first time
   it is needed. It holds a single text field that grows to four lines,
   and nothing else. Nothing is fetched from the service, so the window
+- **Keeping the tray cheap (normative).** Listing ALSA devices probes
+  each PCM and can take most of a second; it must never sit between a key
+  press and an open microphone. So:
+  - the device lists are **enumerated once** — at startup, when voice is
+    switched on, and on *Rescan devices*, the last item of both device
+    submenus — and the menu is built from that cache;
+  - a **state change** (idle ↔ listening ↔ thinking ↔ speaking) updates
+    the icon, the tooltip and the *Talk to it* item's text **in place**,
+    through the item handle; it never rebuilds the menu. The menu is
+    rebuilt only when settings, the connection, enrolment or the cached
+    device lists change;
+  - with no device preference, the microphone and the speaker open the
+    **host default directly**, without enumerating; enumeration happens
+    only to find a remembered name, and only if the default is not it;
+  - **no trigger blocks the thread it arrives on.** The hotkey and the
+    tray deliver events on the main thread; the transition happens there
+    (it is a pure function), and everything that touches a device or the
+    network — the open, the chime, the upload — runs on a worker. A
+    key-up that arrives while the open is still in progress is held and
+    applied when it completes: the release still ends the utterance.
+- **Stopping a reply (normative).** Not barge-in (§16): nothing new starts.
+  While a turn is *thinking* or *speaking*, the hotkey press, *Talk to
+  it* (which reads *Stop* then) and a click on the overlay each **stop
+  it**: playback is cut, the response is dropped mid-read (which the
+  server sees as a client hang-up, §33.2 — at the next body chunk, so
+  during silent thinking time it lands when the first audio arrives), the follow-up window does not
+  open, and the shell is idle. The run itself finishes on the server —
+  the conversation records what was said. The machine's transitions:
+  `(thinking | speaking, HotkeyDown | Cancelled) → idle` with action
+  `StopReply`; the matching key-up then arrives in idle and is ignored.
+  Quiet mode switched on stops a delivery being read aloud the same way.
+- **Re-enrolling replaces the live template.** Enrolment stops the
+  detector when it opens (it already does) and does **not** restart it
+  until the enrolment window closes — not after training, because the
+  check that follows is the user saying the name, and a live detector
+  would answer it with a real turn. On close, `sync_wake_word` starts a
+  detector that loads the file as it is now; a running detector is
+  restarted whenever the template file has changed since it loaded.
   opens instantly and works the same in both modes.
 - **Placement: under the tray icon, or as close as the platform says.**
   macOS and Windows report the tray icon's rectangle on click, and the
@@ -5059,6 +5145,66 @@ handler. A quick note is that capture with no page attached.
 - **Keys.** Enter sends. Shift+Enter adds a new line. Esc hides the window.
   Losing focus also hides it. Hiding **keeps the draft** in memory for the
   life of the process: text typed and then clicked away from is still
+- **The overlay's phases follow the turn, not the request (normative).**
+  The shell's state and the overlay's `phase` move together:
+
+  | phase | from | to | label | heard line |
+  |---|---|---|---|---|
+  | `listening` | the microphone claim exists | the utterance ends | Listening | "Go ahead…" (dimmed) |
+  | `thinking` | the utterance ends | the **first reply audio is played** | Working on it | "…" until the transcript header, then the transcript |
+  | `speaking` | first reply audio queued to the speaker | playback finished | Answering | the transcript |
+  | `followup` | playback finished, a follow-up window opened | speech heard (→ `listening`) or the window closed (→ hidden) | Still listening | the transcript |
+  | `idle` | the turn ended any other way | hidden after the dwell | Heard | the transcript, or the problem |
+
+  The transcript arriving does **not** change the phase: a turn calling
+  tools is seconds of *Working on it* with the transcript already shown,
+  and "answering" over silence is the overlay lying. The machine's
+  `ReplyStarted` fires on the first playable piece of the response body,
+  not on the upload. A turn whose response carried no audio ends in
+  `idle` from `thinking`. Dwell: 4 s, or 9 s with a problem.
+- **The overlay's shape (normative).** 420 × 112 logical pixels,
+  undecorated, always on top, out of the taskbar, never focused, and **not
+  transparent**: the card *is* the window, edge to edge, with no margin
+  and no rounded corners of its own — a transparent window is a platform
+  feature that WebKitGTK and macOS each grant differently, and without it
+  the margin around a rounded card renders as a box. It is placed every
+  time it is shown at the **bottom centre of the work area of the monitor
+  under the cursor**, 48 px above the work area's bottom edge. The heard
+  line is at most two lines and ends in an ellipsis past that. It is built
+  hidden when voice is switched on (or at startup with voice on), not on
+  the first turn, so the first turn does not wait for a webview.
+- **The overlay shows the microphone hearing.** In `listening` and
+  `followup` a level bar beside the label follows the input: the shell
+  emits `voice://level {level}` at `voice_level_hz` (App. A) from the
+  claim it is reading, with `level = clamp((20·log10(rms) + 60) / 60, 0,
+  1)` over the frames since the last emit. The breathing dot says the
+  shell is listening; the bar says the microphone is — a wrong input
+  device is a flat bar, visible in a second.
+- **The overlay can be clicked**, and what a click does is said on it in
+  a right-aligned hint: in `listening` for an end-pointed turn, *click
+  when done* — the utterance ends and is sent now (the same `HotkeyUp`);
+  in `listening` for a held key, no hint and no effect; in `thinking` and
+  `speaking`, *click to stop* — the reply stops as above; in `followup`
+  and `idle`, *open* — the overlay hides and the main window is shown.
+  The click is a Tauri command `voice_overlay_click`, and the shell
+  decides from its own state; the page sends no state of its own.
+- **In `followup`**, a 2 px bar along the bottom edge drains over
+  `voice_followup_s` — the microphone is open and the person should be
+  able to see that, and see when it closes.
+- **A trigger with nowhere to send** — no connection when the utterance
+  ends — returns the machine to idle, plays the soft tone and shows the
+  problem *this shell is not connected to a service*. A connection that
+  exists but fails before any response arrives (refused, unreachable,
+  timed out) is the same case with the problem *couldn't reach the service
+  — is it running?*. Neither ever leaves the machine in `thinking`, and
+  neither opens a follow-up window.
+- **Switching voice off ends the turn in flight**: a listening turn is
+  discarded (nothing is sent), a reply is stopped as above, the follow-up
+  window closes (and the overlay with it), and the microphone claim is
+  released; switching off **retires the current turn** even from idle, so
+  no worker that started before the switch can open a window, post an
+  utterance or redraw the tray afterwards. Audio heard while voice was on
+  is never sent after it was switched off.
   there when the item is opened again. A successful send clears it.
 - **The token never enters the page.** The page invokes a core command,
   `quicknote_send {text}`. The Rust core posts with the vault-held token
@@ -6508,6 +6654,11 @@ table is its normative source. It declares exactly two:
 `page.captured → user_fields: ["note"]` (§29.3) and
 `note.captured → user_fields: ["text"]` (§28.7). A field earns this only
 when a device-token-authenticated human typed it into trusted UI — never
+| `voice_calibration_ms` | 300ms | §28.6 — the end-pointer's noise-floor window: 3 × the 20th-percentile 10 ms frame RMS, floor 0.01 (shell state, not G.1) |
+| `voice_no_speech_s` | 5s | §28.6 — an end-pointed turn with no speech frame by then sends nothing (shell state, not G.1) |
+| `voice_preroll_ms` | 300ms | §28.6 — how far before the first speech frame a follow-up turn's audio starts (shell state, not G.1) |
+| `voice_level_hz` | 15 | §28.6 — `voice://level` emits per second while listening (shell state, not G.1) |
+| Voice sentence minimum (`MIN_SENTENCE_CHARS`) | 12 chars | §33.2 — a candidate sentence shorter than this joins the next one rather than being spoken alone |
 because a payload claims it. Idempotency keys:
 `email.received` uses RFC 5322 Message-ID; `timer.fired` uses
 `<schedule_id>:<fire_at>`; `watch.due` uses `<watch_id>:<fire_at>`;

@@ -35,6 +35,7 @@ pub mod voice;
 pub mod voice_settings;
 pub mod wake;
 
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use tauri::{
@@ -328,39 +329,99 @@ fn current_connection(app: &tauri::AppHandle) -> Option<Connection> {
     }
 }
 
+/// Is there a trained wake-word template on disk?
+fn enrolled(app: &tauri::AppHandle) -> bool {
+    voice_settings::wakeword_path(app)
+        .map(|p| p.exists())
+        .unwrap_or(false)
+}
+
+/// What the tray menu is drawn from, as it is now. Every one of these is a
+/// file read, a vault lookup or a lock — which is why a state change does not
+/// come through here (§28.6 *Keeping the tray cheap*). The device lists are
+/// the cache; nothing here enumerates.
+fn menu_inputs(app: &tauri::AppHandle) -> tray::MenuInputs {
+    tray::MenuInputs {
+        settings: voice_settings::load(app),
+        connected: current_connection(app).is_some(),
+        has_mode: mode::load(app).is_some(),
+        enrolled: enrolled(app),
+        inputs: audio::list_inputs(),
+        outputs: audio::list_outputs(),
+    }
+}
+
 /// Redraw the tray and tell the window what the shell is doing.
 ///
 /// Also the one place that decides whether *Quick note…* is clickable
 /// (§28.7): every voice switch already funnels through here to redraw the
 /// tray, so this is where a connection change joins it rather than a second
-/// redraw path with its own chance to drift from the first.
+/// redraw path with its own chance to drift from the first. The menu itself
+/// is rebuilt only if what it is drawn from changed.
+///
+/// The inputs are gathered here (file reads, the vault), the drawing happens
+/// on the main thread with the state read there, for the reason
+/// `show_voice_state` gives.
 fn announce_voice(app: &tauri::AppHandle, note: Option<&str>) {
-    let settings = voice_settings::load(app);
-    let connected = current_connection(app).is_some();
-    let state = app
-        .state::<Voice>()
+    let inputs = menu_inputs(app);
+    let quiet = inputs.settings.quiet;
+    let handle = app.clone();
+    let note = note.map(str::to_string);
+    let _ = app.run_on_main_thread(move || {
+        let (state, _) = machine_view(&handle);
+        tray::refresh(&handle, state, inputs, note.as_deref());
+        emit_state(&handle, state, quiet);
+    });
+}
+
+/// A state change, told cheaply: the icon, the tooltip and *Talk to it* in
+/// place, and the window. This sits between a key press and an open
+/// microphone, so it reads nothing from disk (§28.6).
+///
+/// The state is read **on the main thread**, when the redraw runs, not when
+/// it was asked for: workers and the main thread both ask, and a worker's
+/// queued "Stop listening" landing after the main thread drew "Talk to it"
+/// would leave the tray describing a turn that is over. Read at draw time,
+/// the last redraw always says what is true.
+fn show_voice_state(app: &tauri::AppHandle, note: Option<&str>) {
+    let handle = app.clone();
+    let note = note.map(str::to_string);
+    let _ = app.run_on_main_thread(move || {
+        let (state, quiet) = machine_view(&handle);
+        tray::show_state(&handle, state, note.as_deref());
+        emit_state(&handle, state, quiet);
+    });
+}
+
+fn machine_view(app: &tauri::AppHandle) -> (voice::State, bool) {
+    app.state::<Voice>()
         .machine
         .lock()
         .expect("voice machine poisoned")
         .as_ref()
-        .map(|m| m.state())
-        .unwrap_or(voice::State::Idle);
-    tray::refresh(
-        app,
-        state,
-        &settings,
-        connected,
-        mode::load(app).is_some(),
-        note,
-    );
+        .map(|m| (m.state(), m.quiet))
+        .unwrap_or((voice::State::Idle, false))
+}
+
+fn emit_state(app: &tauri::AppHandle, state: voice::State, quiet: bool) {
     let _ = app.emit(
         voice::STATE_EVENT,
-        serde_json::json!({ "state": format!("{state:?}").to_lowercase(), "quiet": settings.quiet }),
+        serde_json::json!({ "state": format!("{state:?}").to_lowercase(), "quiet": quiet }),
     );
 }
 
-/// Make a sound on the chosen speaker without waiting for it (§28.6): a chime
-/// that blocks the hotkey is a chime that costs the first word.
+/// Enumerate the audio devices again, off the main thread, and redraw the
+/// menu from the new lists (§28.6: at startup, when voice is switched on, and
+/// on *Rescan devices* — never between a key press and a microphone).
+fn rescan_devices(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        audio::rescan_devices();
+        announce_voice(&handle, None);
+    });
+}
+
+/// Make a sound on the chosen speaker without waiting for it (§28.6).
 fn play_cue(app: &tauri::AppHandle, wav: Vec<u8>) {
     let settings = voice_settings::load(app);
     if !settings.may_chime() {
@@ -376,135 +437,392 @@ fn play_cue(app: &tauri::AppHandle, wav: Vec<u8>) {
 }
 
 /// One trigger, whichever edge or detector produced it.
+///
+/// The transition happens here, on whatever thread the trigger arrived on —
+/// it is a pure function — and everything that touches a device or the
+/// network goes to a worker (§28.6 *no trigger blocks the thread it arrives
+/// on*): the hotkey and the tray deliver on the main thread, and a main
+/// thread opening an ALSA device is a menu that will not close.
 fn on_voice_event(app: &tauri::AppHandle, event: VoiceEvent) {
     let settings = voice_settings::load(app);
     if !settings.enabled {
         return;
     }
-    let voice = app.state::<Voice>();
-    let mut machine = voice.machine_for(&settings);
-    let action = machine.handle(event);
-    voice.put(machine);
-    announce_voice(app, None);
+    dispatch(app, &settings, event, None);
+}
 
-    match action {
+/// Move the machine and the turn as one step, then carry out the action.
+///
+/// `guard` is the turn a worker speaks for; a worker whose turn was stopped,
+/// discarded or replaced moves nothing. Returns whether the machine's state
+/// actually changed — a worker's `Finished` that changed nothing is a worker
+/// with no turn left to finish.
+fn dispatch(
+    app: &tauri::AppHandle,
+    settings: &voice_settings::VoiceSettings,
+    event: VoiceEvent,
+    guard: Option<u64>,
+) -> bool {
+    let voice = app.state::<Voice>();
+    let Some(done) = voice.transition(settings, event, guard, None) else {
+        return false;
+    };
+    carry_out(app, done)
+}
+
+/// Do what a transition said: the device and network work on a worker, the
+/// sound stopped, the overlay and the tray told. Returns whether it moved.
+fn carry_out(app: &tauri::AppHandle, done: voice::Transition<audio::Lease>) -> bool {
+    let voice = app.state::<Voice>();
+    show_voice_state(app, None);
+    let released = done.released;
+    if !released.is_empty() {
+        // The last claim out closes the device; not on the main thread.
+        tauri::async_runtime::spawn_blocking(move || drop(released));
+    }
+    let id = done.id;
+    match done.action {
         Action::StartListening => {
-            // A hotkey turn ends when the key comes up; one with no key to let
-            // go of has to be end-pointed (§28.6). The trigger decides, and it
-            // decides here because this is the only place that knows which one
-            // it was.
-            let end_point = matches!(event, VoiceEvent::WakeWord | VoiceEvent::Summoned);
-            play_cue(app, audio::chime());
-            // A claim on the one open microphone, not a second capture: the
-            // detector may already be holding it and two opens on one ALSA
-            // device is an argument nobody wins (§28.6).
-            match audio::listen(settings.input_device.as_deref()) {
-                Ok(lease) => {
-                    let note = lease.fell_back.then(|| {
-                        format!(
-                            "{} is not available — listening on {} instead",
-                            settings.input_device.as_deref().unwrap_or("that device"),
-                            lease.opened
-                        )
-                    });
-                    *voice.capture.lock().expect("capture slot poisoned") = Some(lease);
-                    announce_voice(app, note.as_deref());
-                    // Up the moment the microphone is, not at the end: the
-                    // whole job of this window is telling somebody the machine
-                    // is listening to them right now (§28.6).
-                    overlay(app, |state| {
-                        state.phase = "listening".into();
-                        state.transcript = None;
-                        state.problem = note.clone();
-                    });
-                    if end_point {
-                        listen_until_done(app);
-                    }
-                }
-                Err(message) => {
-                    // Back to idle rather than stuck listening to a microphone
-                    // that never opened — and said out loud, because the tray
-                    // tooltip is not somewhere anybody looks (Christer,
-                    // 2026-08-30: "listening is not working").
-                    let mut machine = voice.machine_for(&settings);
-                    machine.handle(VoiceEvent::Finished);
-                    voice.put(machine);
-                    announce_voice(app, Some(&message));
-                    tell(app, &message);
-                }
-            }
+            let handle = app.clone();
+            let end_pointed = done.end_pointed;
+            tauri::async_runtime::spawn_blocking(move || open_turn(&handle, id, end_pointed));
         }
         Action::SendUtterance => {
-            let Some(lease) = voice.capture.lock().expect("capture slot poisoned").take() else {
-                return;
-            };
-            // Read before the lease drops; dropping it is what closes the
-            // microphone when nothing else is listening.
-            let wav = lease.wav();
-            drop(lease);
-            let Some(connection) = current_connection(app) else {
-                announce_voice(app, Some("this shell is not connected to a service"));
-                return;
-            };
-            let handle = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let settings = voice_settings::load(&handle);
-                let voice = handle.state::<Voice>();
-                let mut machine = voice.machine_for(&settings);
-                machine.handle(VoiceEvent::ReplyStarted);
-                voice.put(machine);
-                announce_voice(&handle, None);
-                overlay(&handle, |state| state.phase = "thinking".into());
-
-                let heard_handle = handle.clone();
-                let mut heard = |text: &str| {
-                    // The transcript lands about a fifth of a second in, and
-                    // the answer takes seconds: this is the "I heard you" that
-                    // makes the wait bearable (Christer, 2026-08-30).
-                    let text = text.to_string();
-                    overlay(&heard_handle, |state| {
-                        state.transcript = Some(text);
-                        state.phase = "speaking".into();
-                    });
-                };
-                let outcome = voice::run_utterance(&connection, &settings, wav, &mut heard);
-                let quiet_answer = outcome.spoken_bytes == 0
-                    && outcome.problem.as_deref().is_some_and(str::is_empty);
-                if quiet_answer {
-                    // `422 nothing_heard`: a soft tone and nothing to read.
-                    play_cue(&handle, audio::soft_tone());
-                }
-                overlay(&handle, |state| {
-                    state.phase = "idle".into();
-                    state.problem = outcome.problem.clone().filter(|p| !p.is_empty());
-                    if outcome.transcript.is_some() {
-                        state.transcript = outcome.transcript.clone();
-                    }
-                });
-                let voice = handle.state::<Voice>();
-                let mut machine = voice.machine_for(&settings);
-                machine.handle(VoiceEvent::Finished);
-                voice.put(machine);
-                announce_voice(&handle, None);
-                // The follow-up window, then the detector back on its feet
-                // (§28.6). Both are no-ops unless the wake word is in use.
-                after_reply(&handle);
-            });
+            if let Some(lease) = done.send {
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || send_turn(&handle, id, lease));
+            }
+            // Still opening: the open sends when it lands (`release_pending`).
         }
+        // The microphone closes with the claim; nothing is sent and nothing
+        // is written. The detector comes back, because this turn is over as
+        // surely as a completed one is.
         Action::Discard => {
-            // The microphone closes with the capture; nothing is sent and
-            // nothing is written. The detector comes back, because this turn
-            // is over as surely as a completed one is.
-            voice.capture.lock().expect("capture slot poisoned").take();
-            overlay(app, |state| {
-                state.phase = "idle".into();
+            overlay_for(app, id, |state| {
+                state.phase = voice::Phase::Idle;
                 state.transcript = None;
                 state.problem = None;
             });
-            announce_voice(app, None);
+            sync_wake_word(app);
+        }
+        // §28.6 *Stopping a reply*: the stop flag is already set and the turn
+        // retired (in the same step as the transition); what is left is the
+        // sound itself, and saying so.
+        Action::StopReply => {
+            if let Some(speaker) = voice.speaker.lock().expect("speaker slot poisoned").take() {
+                speaker.stop();
+            }
+            overlay_for(app, id, |state| {
+                state.phase = voice::Phase::Idle;
+                state.problem = None;
+            });
             sync_wake_word(app);
         }
         Action::Ignore => {}
+    }
+    done.moved
+}
+
+/// Voice switched off (§28.6 *Switching voice off ends the turn in flight*):
+/// a listening turn discarded, a reply stopped, the follow-up window closed,
+/// the claim released, and the overlay gone. The machine is told voice is
+/// off in the same step, so nothing new can start while this runs.
+fn end_turn_for_voice_off(app: &tauri::AppHandle) {
+    let settings = voice_settings::load(app);
+    // Discard or stop, retire the turn even from idle, close the window —
+    // one step (`voice::switch_off`).
+    let done = app.state::<Voice>().switch_off(&settings);
+    carry_out(app, done);
+    // And the overlay with it: a follow-up window's *Still listening* is
+    // never timed by the page, so nobody else would take it down.
+    hide_overlay(app, None);
+}
+
+/// What arrived on turn `id`'s claim since it last asked; `None` once the
+/// turn has no claim — sent, cancelled, or replaced.
+fn read_turn(app: &tauri::AppHandle, id: u64) -> Option<Vec<i16>> {
+    let voice = app.state::<Voice>();
+    let mut turn = voice.turn.lock().expect("turn poisoned");
+    if turn.id != id {
+        return None;
+    }
+    turn.lease.as_mut().map(|lease| lease.since())
+}
+
+/// How often the listening loops read the claim: `voice_level_hz` (App. A),
+/// so each read is exactly one `voice://level` emit.
+fn level_interval() -> std::time::Duration {
+    std::time::Duration::from_millis(1000 / voice::LEVEL_HZ as u64)
+}
+
+/// The microphone hearing, for the overlay's bar (§28.6), from the samples
+/// the loop just read — "the frames since the last emit".
+fn emit_level(app: &tauri::AppHandle, samples: &[i16]) {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.emit(
+            voice::LEVEL_EVENT,
+            serde_json::json!({ "level": audio::level(samples) }),
+        );
+    }
+}
+
+/// The worker half of a start: claim the microphone, chime, then listen.
+fn open_turn(app: &tauri::AppHandle, id: u64, end_pointed: bool) {
+    let settings = voice_settings::load(app);
+    // A claim on the one open microphone, not a second capture: the detector
+    // may already be holding it and two opens on one ALSA device is an
+    // argument nobody wins (§28.6).
+    let mut lease = match audio::listen(settings.input_device.as_deref()) {
+        Ok(lease) => lease,
+        Err(message) => {
+            // Back to idle rather than stuck listening to a microphone that
+            // never opened — and said out loud, because the tray tooltip is
+            // not somewhere anybody looks (Christer, 2026-08-30: "listening
+            // is not working").
+            if dispatch(app, &settings, VoiceEvent::Finished, Some(id)) {
+                show_voice_state(app, Some(&message));
+                overlay_for(app, id, |state| {
+                    state.phase = voice::Phase::Idle;
+                    state.problem = Some(message.clone());
+                });
+            }
+            return;
+        }
+    };
+    let note = lease.fell_back.then(|| {
+        format!(
+            "{} is not available — listening on {} instead",
+            settings.input_device.as_deref().unwrap_or("that device"),
+            lease.opened
+        )
+    });
+    // Up the moment the claim exists, not at the end: the whole job of this
+    // window is telling somebody the machine is listening to them right now.
+    // And only if this is still the turn — cancelled while the device opened,
+    // the claim simply drops here.
+    let current = overlay_for(app, id, |state| {
+        state.phase = voice::Phase::Listening;
+        state.transcript = None;
+        state.problem = note.clone();
+    });
+    if !current {
+        return;
+    }
+    show_voice_state(app, note.as_deref());
+    if settings.may_chime() {
+        chime_then_skip(&settings, &mut lease);
+    }
+    // The claim joins the turn — unless the key came up while it opened, in
+    // which case the release still ends the utterance, now.
+    let held = {
+        let voice = app.state::<Voice>();
+        let mut turn = voice.turn.lock().expect("turn poisoned");
+        if turn.id != id {
+            Err(lease)
+        } else if turn.release_pending {
+            Ok(Some(lease))
+        } else {
+            turn.lease = Some(lease);
+            Ok(None)
+        }
+    };
+    match held {
+        Err(stale) => drop(stale),
+        Ok(Some(lease)) => send_turn(app, id, lease),
+        Ok(None) if end_pointed => end_point(app, id),
+        Ok(None) => meter(app, id),
+    }
+}
+
+/// The chime, played once the claim exists, and the turn's audio moved to
+/// the sample after it (§28.6 *The chime means "speak now"*).
+///
+/// The mark is taken as the chime is queued, not when the claim was taken: a
+/// speaker that took a moment to open would otherwise leave the chime's tail
+/// in the utterance, and the chime is not part of what was said.
+fn chime_then_skip(settings: &voice_settings::VoiceSettings, lease: &mut audio::Lease) {
+    let Ok(speaker) = audio::Speaker::open(settings.output_device.as_deref()) else {
+        return;
+    };
+    let mark = lease.position();
+    if speaker.play_wav(&audio::chime()).is_err() {
+        return;
+    }
+    speaker.wait();
+    if let Some(per_ms) = audio::raw_per_ms() {
+        lease.rewind_to(mark + (audio::chime_ms() as f64 * per_ms).ceil() as usize);
+    }
+}
+
+/// Listen until the speaker stops, then send it (§28.6 *End-pointing*).
+///
+/// The wake word's half of push-to-talk: nobody says the assistant's name and
+/// then presses a key, so something has to decide the sentence ended. Runs on
+/// the turn's worker and finishes by feeding the machine the same `HotkeyUp` a
+/// released key would — or, when nobody spoke at all, by sending nothing.
+fn end_point(app: &tauri::AppHandle, id: u64) {
+    let mut pointer = wake::EndPointer::new(audio::CAPTURE_RATE);
+    loop {
+        std::thread::sleep(level_interval());
+        let Some(fresh) = read_turn(app, id) else {
+            return; // sent by a click, cancelled, or stopped
+        };
+        if fresh.is_empty() {
+            continue;
+        }
+        emit_level(app, &fresh);
+        match pointer.push(&fresh) {
+            None => {}
+            Some(wake::Ending::NoSpeech) => {
+                nothing_caught(app, id);
+                return;
+            }
+            Some(wake::Ending::Silence | wake::Ending::TooLong) => {
+                let settings = voice_settings::load(app);
+                dispatch(app, &settings, VoiceEvent::HotkeyUp, Some(id));
+                return;
+            }
+        }
+    }
+}
+
+/// `NoSpeech` (§28.6): a summoned turn nobody spoke into is a mis-click, not
+/// thirty seconds of room tone for a transcriber to invent a sentence from.
+/// Nothing is sent; a soft tone and a problem say so.
+fn nothing_caught(app: &tauri::AppHandle, id: u64) {
+    let settings = voice_settings::load(app);
+    // Taken and finished in one step, and only if the claim is still there
+    // (`voice::abandon`); dropping it is what releases the microphone.
+    let Some(lease) = app.state::<Voice>().abandon(&settings, id) else {
+        return;
+    };
+    drop(lease);
+    show_voice_state(app, None);
+    play_cue(app, audio::soft_tone());
+    overlay_for(app, id, |state| {
+        state.phase = voice::Phase::Idle;
+        state.problem = Some(voice::NOTHING_CAUGHT.into());
+    });
+    sync_wake_word(app);
+}
+
+/// A held key's turn has no end-pointer, but the overlay's bar still wants
+/// the microphone (§28.6): a reader that only measures, until the key-up
+/// takes the claim.
+fn meter(app: &tauri::AppHandle, id: u64) {
+    while let Some(fresh) = read_turn(app, id) {
+        if !fresh.is_empty() {
+            emit_level(app, &fresh);
+        }
+        std::thread::sleep(level_interval());
+    }
+}
+
+/// End turn `id` without a reply to play: idle, and the problem if there is
+/// one; the soft tone when `tone`. Never a follow-up window (§28.6).
+fn end_quietly(app: &tauri::AppHandle, id: u64, problem: Option<String>, tone: bool) {
+    let settings = voice_settings::load(app);
+    if !dispatch(app, &settings, VoiceEvent::Finished, Some(id)) {
+        return;
+    }
+    if tone {
+        play_cue(app, audio::soft_tone());
+    }
+    overlay_for(app, id, |state| {
+        state.phase = voice::Phase::Idle;
+        state.problem = problem;
+    });
+    sync_wake_word(app);
+}
+
+/// One utterance sent and answered, on a worker (§28.6, §33.2).
+fn send_turn(app: &tauri::AppHandle, id: u64, lease: audio::Lease) {
+    // *Working on it* from the end of the utterance, through the transcript
+    // and any tools, until there is something to hear (§28.6) — said before
+    // the WAV is cut, and only for a turn that is still this one.
+    if !overlay_for(app, id, |state| state.phase = voice::Phase::Thinking) {
+        return;
+    }
+    // Read before the lease drops; dropping it is what closes the microphone
+    // when nothing else is listening.
+    let wav = lease.wav();
+    drop(lease);
+
+    let Some(connection) = current_connection(app) else {
+        // A trigger with nowhere to send (§28.6): idle, a soft tone, and the
+        // reason — never left thinking.
+        end_quietly(app, id, Some(voice::NOT_CONNECTED.into()), true);
+        return;
+    };
+    let stop = {
+        let voice = app.state::<Voice>();
+        let turn = voice.turn.lock().expect("turn poisoned");
+        if turn.id != id {
+            return;
+        }
+        turn.stop.clone()
+    };
+
+    let settings = voice_settings::load(app);
+    let voice = app.state::<Voice>();
+    let played = std::cell::Cell::new(false);
+    let mut heard = |text: &str| {
+        // The transcript lands about a fifth of a second in, and the answer
+        // takes seconds: this is the "I heard you" that makes the wait
+        // bearable (Christer, 2026-08-30). It fills the heard line and moves
+        // nothing — a turn calling tools is still *working on it*.
+        let text = text.to_string();
+        overlay_for(app, id, |state| state.transcript = Some(text));
+    };
+    let mut started = || {
+        played.set(true);
+        if dispatch(app, &settings, VoiceEvent::ReplyStarted, Some(id)) {
+            overlay_for(app, id, |state| state.phase = voice::Phase::Speaking);
+        }
+    };
+    let outcome = voice::run_utterance(
+        &connection,
+        &settings,
+        wav,
+        voice::ReplyHooks {
+            stop: &stop,
+            playing: &voice.speaker,
+            heard: &mut heard,
+            started: &mut started,
+        },
+    );
+    // Stopped: the shell went idle the moment it was asked to, and there is
+    // nothing left for this worker to say.
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    if outcome.transcript.is_some() {
+        overlay_for(app, id, |state| {
+            state.transcript = outcome.transcript.clone()
+        });
+    }
+    match outcome.problem {
+        // Nothing answered (§28.6): the same as nowhere to send.
+        Some(problem) if outcome.unreachable => end_quietly(app, id, Some(problem), true),
+        // `422 nothing_heard` is the empty problem: a soft tone, nothing to read.
+        Some(problem) => {
+            let nothing_heard = problem.is_empty() && outcome.spoken_bytes == 0;
+            end_quietly(
+                app,
+                id,
+                Some(problem).filter(|p| !p.is_empty()),
+                nothing_heard,
+            )
+        }
+        // A reply with no audio in it ends idle from *thinking* (§28.6) —
+        // there was nothing to follow up on.
+        None if !played.get() => end_quietly(app, id, None, false),
+        None => {
+            if dispatch(app, &settings, VoiceEvent::Finished, Some(id)) {
+                // The follow-up window, then the detector back on its feet.
+                after_reply(app, id);
+            }
+        }
     }
 }
 
@@ -539,15 +857,7 @@ fn drain_spoken(app: &tauri::AppHandle) {
                 voice.spoken.clear();
                 break;
             }
-            // A turn in flight owns the speaker. Wait it out rather than
-            // interleaving two voices (§28.6).
-            let busy = voice
-                .machine
-                .lock()
-                .expect("voice machine poisoned")
-                .as_ref()
-                .is_some_and(|m| m.state() != voice::State::Idle);
-            if busy {
+            if voice_busy(&voice) {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 continue;
             }
@@ -573,10 +883,33 @@ fn drain_spoken(app: &tauri::AppHandle) {
                 // 404 and 410 are ordinary — the delivery was reaped or its
                 // moment passed while it sat in the queue (App. E).
                 Ok(r) if (200..300).contains(&r.status) => {
+                    // The fetch can take a while, and a turn may have started
+                    // — or a follow-up window opened — while it did: busy is
+                    // asked again right before the speaker, not only before
+                    // the request.
+                    while voice_busy(&voice) {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    if !voice_settings::load(&handle).may_chime() {
+                        continue; // quiet arrived while it waited; the loop clears
+                    }
                     if let Ok(speaker) = audio::Speaker::open(settings.output_device.as_deref()) {
+                        // Held where quiet mode can reach it: switched on
+                        // mid-sentence, it stops this the way a press stops
+                        // a reply (§28.6).
+                        let speaker = std::sync::Arc::new(speaker);
+                        *voice
+                            .delivery_speaker
+                            .lock()
+                            .expect("speaker slot poisoned") = Some(speaker.clone());
                         if speaker.play_wav(&r.body).is_ok() {
                             speaker.wait();
                         }
+                        voice
+                            .delivery_speaker
+                            .lock()
+                            .expect("speaker slot poisoned")
+                            .take();
                     }
                 }
                 Ok(r) => eprintln!(
@@ -590,6 +923,18 @@ fn drain_spoken(app: &tauri::AppHandle) {
     });
 }
 
+/// A turn in flight owns the speaker, and so does an open follow-up window:
+/// the shell's own voice in it would open a turn (§28.6). A spoken delivery
+/// waits both out rather than interleaving two voices.
+fn voice_busy(voice: &Voice) -> bool {
+    voice.state() != voice::State::Idle
+        || voice
+            .follow_up
+            .lock()
+            .expect("follow-up poisoned")
+            .is_some()
+}
+
 /// Stop the detector thread, if one is running. Returns whether there was one.
 fn stop_detector(app: &tauri::AppHandle) -> bool {
     let voice = app.state::<Voice>();
@@ -599,8 +944,8 @@ fn stop_detector(app: &tauri::AppHandle) -> bool {
         .expect("detector slot poisoned")
         .take();
     match taken {
-        Some(thread) => {
-            thread.stop();
+        Some(live) => {
+            live.thread.stop();
             true
         }
         None => false,
@@ -608,71 +953,126 @@ fn stop_detector(app: &tauri::AppHandle) -> bool {
 }
 
 /// The window after a reply in which speech starts a new turn without the wake
-/// word (§28.6, `voice_followup_s`).
+/// word (§28.6, `voice_followup_s`). Runs on the finished turn's worker.
 ///
 /// Only for wake-word installs: a push-to-talk user has a key, and a shell that
 /// listened for eight seconds after every answer would be listening most of the
 /// time — which is the thing §28.6's containment paragraph exists to bound.
-fn after_reply(app: &tauri::AppHandle) {
+fn after_reply(app: &tauri::AppHandle, id: u64) {
     let settings = voice_settings::load(app);
-    let enrolled = voice_settings::wakeword_path(app)
-        .map(|p| p.exists())
-        .unwrap_or(false);
-    if !(settings.enabled && settings.wake_word && enrolled) || settings.quiet {
+    if !(settings.enabled && settings.wake_word && enrolled(app)) || settings.quiet {
+        overlay_for(app, id, |state| state.phase = voice::Phase::Idle);
         sync_wake_word(app);
         return;
     }
-    let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let window = wake::FollowUp::opening_now();
-        *handle
-            .state::<Voice>()
-            .follow_up
-            .lock()
-            .expect("follow-up poisoned") = Some(window);
-        let spoke = listen_for_speech(&handle, &settings, &window);
-        handle
-            .state::<Voice>()
-            .follow_up
-            .lock()
-            .expect("follow-up poisoned")
-            .take();
-        if spoke {
-            // Straight into a turn, no chime and no name: the point of the
-            // window is that the second question needs neither.
-            on_voice_event(&handle, VoiceEvent::WakeWord);
-        } else {
-            sync_wake_word(&handle);
-        }
+    let window = wake::FollowUp::opening_now();
+    let voice = app.state::<Voice>();
+    // Only over the turn that just ended: a press that already started the
+    // next one owns the shell, and the window does not open under it.
+    if !voice.open_follow_up(id, window) {
+        return;
+    }
+    overlay_for(app, id, |state| {
+        state.phase = voice::Phase::Followup;
+        state.problem = None;
     });
+    let heard = listen_for_speech(app, &settings, &window);
+    // Still ours only if nothing closed it from outside — a press, *Talk to
+    // it* or *open* on the overlay — and whoever did owns the overlay now.
+    let ours = voice
+        .follow_up
+        .lock()
+        .expect("follow-up poisoned")
+        .take()
+        .is_some();
+    match (ours, heard) {
+        (true, Some(lease)) => follow_up_turn(app, id, lease),
+        (true, None) => {
+            hide_overlay(app, Some(id));
+            sync_wake_word(app);
+        }
+        (false, _) => {}
+    }
 }
 
-/// Watch the microphone for the length of the window; `true` if somebody spoke.
+/// Watch the microphone for the length of the window. On speech, the claim
+/// that heard it comes back rewound to `voice_preroll_ms` before the first
+/// speech frame (§28.6 *The follow-up window hands its audio to the turn*):
+/// re-claiming at the moment of detection would drop exactly the words that
+/// were detected.
 fn listen_for_speech(
     app: &tauri::AppHandle,
     settings: &voice_settings::VoiceSettings,
     window: &wake::FollowUp,
-) -> bool {
-    let Ok(mut lease) = audio::listen(settings.input_device.as_deref()) else {
-        return false;
-    };
+) -> Option<audio::Lease> {
+    let mut lease = audio::listen(settings.input_device.as_deref()).ok()?;
+    let origin = lease.position();
     let mut pointer = wake::EndPointer::new(audio::CAPTURE_RATE);
-    while window.open() {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    // 16 kHz samples handed to pointers before this one. The window outlasts
+    // `voice_no_speech_s`, and a pointer that has said `NoSpeech` has finished
+    // for good — it will not hear speech that comes after — so it is
+    // replaced, and its successor's onset counted from where it began.
+    let mut fed = 0usize;
+    let mut before = 0usize;
+    let voice = app.state::<Voice>();
+    while window.open()
+        && voice
+            .follow_up
+            .lock()
+            .expect("follow-up poisoned")
+            .is_some()
+    {
+        std::thread::sleep(level_interval());
         let fresh = lease.since();
         if fresh.is_empty() {
             continue;
         }
-        pointer.push(&fresh);
-        if pointer.heard_speech() {
-            let _ = app;
-            return true;
+        emit_level(app, &fresh);
+        fed += fresh.len();
+        let ending = pointer.push(&fresh);
+        if let Some(onset) = pointer.first_speech_sample() {
+            let per_ms = audio::raw_per_ms()?;
+            let per_16k = per_ms / (audio::CAPTURE_RATE as f64 / 1000.0);
+            let onset_raw = origin + ((before + onset) as f64 * per_16k) as usize;
+            let preroll = (wake::PREROLL_MS as f64 * per_ms) as usize;
+            lease.rewind_to(onset_raw.saturating_sub(preroll));
+            return Some(lease);
+        }
+        if ending.is_some() {
+            pointer = wake::EndPointer::new(audio::CAPTURE_RATE);
+            before = fed;
         }
     }
-    false
+    None
 }
 
-/// What the overlay is showing (§28.6).
+/// The follow-up's claim becomes the turn's: `Idle → Listening` with no
+/// chime and no new claim, and end-pointing carries on from the preroll, so
+/// the words that opened the window are in the utterance (§28.6).
+fn follow_up_turn(app: &tauri::AppHandle, finished: u64, lease: audio::Lease) {
+    let settings = voice_settings::load(app);
+    let voice = app.state::<Voice>();
+    // The claim is installed by the same step that starts the turn, guarded
+    // by the turn that opened the window.
+    let started = voice.transition(&settings, VoiceEvent::WakeWord, Some(finished), Some(lease));
+    let Some(done) = started.filter(|d| d.action == Action::StartListening) else {
+        // Something else got there first, or voice or the wake word was
+        // switched off mid-window; an unused claim drops with `released`.
+        sync_wake_word(app);
+        return;
+    };
+    let id = done.id;
+    drop(done.released);
+    show_voice_state(app, None);
+    overlay_for(app, id, |state| {
+        state.phase = voice::Phase::Listening;
+        state.transcript = None;
+        state.problem = None;
+    });
+    end_point(app, id);
+}
+
+/// What the overlay is showing (§28.6) — the `voice://utterance` payload.
 ///
 /// Held in state as well as pushed, because a window that is created and
 /// emitted to in the same breath has no page yet to hear it — the exact race
@@ -680,11 +1080,14 @@ fn listen_for_speech(
 /// "…" forever (Christer, 2026-08-30).
 #[derive(Default, Clone, serde::Serialize)]
 pub struct OverlayState {
-    /// `listening` | `thinking` | `speaking` | `idle`.
-    phase: String,
+    phase: voice::Phase,
     /// What was heard, as soon as the service says so — long before the reply.
     transcript: Option<String>,
     problem: Option<String>,
+    /// What a click does, derived from the phase and the trigger.
+    hint: Option<voice::Hint>,
+    /// `voice_followup_s` in `followup`, for the draining bar; else `None`.
+    followup_s: Option<u32>,
 }
 
 #[derive(Default)]
@@ -701,29 +1104,159 @@ fn overlay_state(app: tauri::AppHandle) -> OverlayState {
         .clone()
 }
 
-/// Update what the overlay shows, and make sure it is up.
+/// A click anywhere on the overlay (§28.6 *The overlay can be clicked*). The
+/// page sends nothing of its own; the shell decides from its own state, by
+/// the same table the hint was drawn from.
+#[tauri::command]
+fn voice_overlay_click(app: tauri::AppHandle) {
+    let phase = app
+        .state::<Overlay>()
+        .0
+        .lock()
+        .expect("overlay poisoned")
+        .phase;
+    let end_pointed = app.state::<Voice>().end_pointed();
+    match voice::hint(phase, end_pointed) {
+        Some(voice::Hint::Done) => on_voice_event(&app, VoiceEvent::HotkeyUp),
+        Some(voice::Hint::Stop) => on_voice_event(&app, VoiceEvent::Cancelled),
+        Some(voice::Hint::Open) => {
+            // An open follow-up window closes with the overlay: a microphone
+            // listening behind a hidden overlay is the one thing the
+            // draining bar exists to show.
+            app.state::<Voice>()
+                .follow_up
+                .lock()
+                .expect("follow-up poisoned")
+                .take();
+            hide_overlay(&app, None);
+            show_main_window(&app);
+        }
+        None => {}
+    }
+}
+
+/// Update what the overlay shows, and make sure it is up. For the main
+/// thread's own transitions and the shell's own messages; a worker speaking
+/// for a turn uses `overlay_for`.
 fn overlay(app: &tauri::AppHandle, change: impl FnOnce(&mut OverlayState)) {
-    let next = {
-        let state = app.state::<Overlay>();
-        let mut held = state.0.lock().expect("overlay poisoned");
-        change(&mut held);
-        held.clone()
-    };
-    let hide = next.phase == "idle" && next.problem.is_none();
     ensure_overlay(app);
+    if publish(app, change) {
+        reveal(app);
+    }
+}
+
+/// `overlay`, on behalf of turn `id` — and only while it is the turn in
+/// flight, checked under the turn lock and published before it is let go.
+/// A worker that lost its turn (stopped, discarded, replaced) must not put
+/// *Working on it · click to stop* back over an idle shell, or over the next
+/// turn's *Listening*. Returns whether it was still current.
+fn overlay_for(app: &tauri::AppHandle, id: u64, change: impl FnOnce(&mut OverlayState)) -> bool {
+    // Built before the lock: building a window waits on the main thread, and
+    // the main thread may be waiting on this lock.
+    ensure_overlay(app);
+    let shown = {
+        let voice = app.state::<Voice>();
+        let turn = voice.turn.lock().expect("turn poisoned");
+        if turn.id != id {
+            return false;
+        }
+        publish(app, change)
+    };
+    if shown {
+        reveal(app);
+    }
+    true
+}
+
+/// Change the held state and emit it, in one critical section so emits
+/// reach the page in the order the state changed. An emit is a message to
+/// the event loop, not a wait on it, so it is safe under a lock. Returns
+/// whether the window should be up.
+fn publish(app: &tauri::AppHandle, change: impl FnOnce(&mut OverlayState)) -> bool {
+    let end_pointed = app.state::<Voice>().end_pointed();
+    let state = app.state::<Overlay>();
+    let mut held = state.0.lock().expect("overlay poisoned");
+    change(&mut held);
+    held.hint = voice::hint(held.phase, end_pointed);
+    held.followup_s = (held.phase == voice::Phase::Followup).then_some(wake::FOLLOWUP_S);
     if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.emit(voice::UTTERANCE_EVENT, &next);
-        if hide {
-            // Nothing to say and nothing went wrong: the page hides itself
-            // after a beat so the last thing said stays readable.
-        } else {
+        let _ = window.emit(voice::UTTERANCE_EVENT, &*held);
+    }
+    // Idle with nothing to say: the page hides itself after a beat so the
+    // last thing said stays readable.
+    !(held.phase == voice::Phase::Idle && held.problem.is_none())
+}
+
+/// Show the overlay where it belongs, if it is not up already. Outside every
+/// lock: asking a window whether it is visible waits on the main thread.
+fn reveal(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("overlay") {
+        if !window.is_visible().unwrap_or(false) {
+            place_overlay(app, &window);
             let _ = window.show();
         }
     }
 }
 
+/// The overlay goes now, not after the idle dwell: the follow-up window
+/// closed unheard and there was nothing new to read, or *open* put the main
+/// window up instead (§28.6). With a `guard`, only while that turn is still
+/// the one in flight.
+fn hide_overlay(app: &tauri::AppHandle, guard: Option<u64>) {
+    let idle = |state: &mut OverlayState| {
+        state.phase = voice::Phase::Idle;
+        state.problem = None;
+    };
+    let current = match guard {
+        Some(id) => overlay_for(app, id, idle),
+        None => {
+            overlay(app, idle);
+            true
+        }
+    };
+    if current {
+        if let Some(window) = app.get_webview_window("overlay") {
+            let _ = window.hide();
+        }
+    }
+}
+
+/// Bottom centre of the work area of the monitor under the cursor, every time
+/// it is shown (§28.6 *The overlay's shape*) — the screen being looked at,
+/// found the way `open_quicknote` finds it. Left where it was if there is no
+/// monitor to be found.
+fn place_overlay(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let Ok(cursor) = app.cursor_position() else {
+        return;
+    };
+    let Some(monitor) = app.monitor_from_point(cursor.x, cursor.y).ok().flatten() else {
+        return;
+    };
+    let area = monitor.work_area();
+    let point = voice::overlay_position(
+        quicknote::Rect {
+            x: area.position.x as f64,
+            y: area.position.y as f64,
+            width: area.size.width as f64,
+            height: area.size.height as f64,
+        },
+        monitor.scale_factor(),
+        voice::OVERLAY_SIZE,
+    );
+    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
+        x: point.x as i32,
+        y: point.y as i32,
+    }));
+}
+
 /// Create the overlay window if it is not there. Hidden until something shows
-/// it, so building it costs nothing visible.
+/// it, so building it costs nothing visible — and built when voice is
+/// switched on, not on the first turn, so that turn does not wait for a
+/// webview (§28.6).
+///
+/// Not transparent: the card is the window, edge to edge. A transparent
+/// window is a platform feature WebKitGTK and macOS each grant differently,
+/// and without it the margin around a rounded card renders as a box.
 fn ensure_overlay(app: &tauri::AppHandle) {
     if app.get_webview_window("overlay").is_some() {
         return;
@@ -734,7 +1267,7 @@ fn ensure_overlay(app: &tauri::AppHandle) {
         tauri::WebviewUrl::App("overlay.html".into()),
     )
     .title("Turminder")
-    .inner_size(460.0, 172.0)
+    .inner_size(voice::OVERLAY_SIZE.0, voice::OVERLAY_SIZE.1)
     .resizable(false)
     .decorations(false)
     .always_on_top(true)
@@ -841,18 +1374,6 @@ fn quicknote_send(app: tauri::AppHandle, text: String) -> Result<(), String> {
     result
 }
 
-/// Say something to whoever is at the machine (§28.6).
-///
-/// The tray tooltip is not somewhere anybody looks, and stderr is somewhere
-/// only a developer looks — a microphone that will not open has to say so on
-/// the screen, which is what the overlay is for.
-fn tell(app: &tauri::AppHandle, problem: &str) {
-    overlay(app, |state| {
-        state.phase = "idle".into();
-        state.problem = Some(problem.to_string());
-    });
-}
-
 /// Boot the bundled service, then join the window and the socket to it.
 ///
 /// Blocking work on a blocking thread: `sidecar::start` mints a token with one
@@ -937,36 +1458,25 @@ fn on_tray_click(app: &tauri::AppHandle, id: &str) {
         // somewhere to send the note.
         tray::ID_QUICKNOTE => open_quicknote(app),
         tray::ID_FILES => open_files_folder(app),
-        tray::ID_SHOW => {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }
+        tray::ID_SHOW => show_main_window(app),
         // Quit is the one exit that stops the service too: a sidecar outliving
         // its shell is an orphan holding the data dir's lock (§28.2).
         tray::ID_QUIT => {
             stop_sidecar(app);
             app.exit(0);
         }
-        // Straight into a turn, or straight out of one (§28.6). Which of the
-        // two is decided by the machine's state, not by the label that was
-        // drawn — a menu left open across a state change would otherwise send
-        // the wrong one.
+        // Straight into a turn, or straight out of one — out of listening,
+        // or *Stop* on a reply (§28.6). Which is decided by the machine's
+        // state, not by the label that was drawn: a menu left open across a
+        // state change would otherwise send the wrong one.
         tray::ID_TALK => {
-            let listening = app
-                .state::<Voice>()
-                .machine
-                .lock()
-                .expect("voice machine poisoned")
-                .as_ref()
-                .is_some_and(|m| m.state() == voice::State::Listening);
+            let idle = app.state::<Voice>().state() == voice::State::Idle;
             on_voice_event(
                 app,
-                if listening {
-                    VoiceEvent::Cancelled
-                } else {
+                if idle {
                     VoiceEvent::Summoned
+                } else {
+                    VoiceEvent::Cancelled
                 },
             );
         }
@@ -979,19 +1489,27 @@ fn on_tray_click(app: &tauri::AppHandle, id: &str) {
             let _ = forget(app.clone());
         }
         tray::ID_ENROL => open_enrolment(app),
+        // The device lists are a cache (§28.6 *Keeping the tray cheap*);
+        // these are how a device plugged in since gets into it.
+        tray::ID_RESCAN_INPUTS => rescan_devices(app),
+        tray::ID_RESCAN_OUTPUTS => rescan_devices(app),
         tray::ID_VOICE => {
             let Ok(settings) = voice_settings::update(app, |s| s.enabled = !s.enabled) else {
                 return;
             };
+            // The machine first, so nothing new can start while what is in
+            // flight is ended (§28.6 *Switching voice off ends the turn*).
+            voice::sync_settings(&app.state::<Voice>(), &settings);
             if settings.enabled {
                 register_hotkey(app, &settings.hotkey);
+                voice_switched_on(app);
             } else {
                 unregister_hotkey(app, &settings.hotkey);
+                end_turn_for_voice_off(app);
             }
             // The `voice` hello capability follows the switch, so the socket
             // is rebuilt rather than left claiming the old answer (§28.6).
             reconnect_device(app);
-            voice::sync_settings(&app.state::<Voice>(), &settings);
             sync_wake_word(app);
             announce_voice(app, None);
         }
@@ -1009,7 +1527,19 @@ fn on_tray_click(app: &tauri::AppHandle, id: &str) {
             };
             voice::sync_settings(&app.state::<Voice>(), &settings);
             if settings.quiet {
-                app.state::<Voice>().spoken.clear();
+                let voice = app.state::<Voice>();
+                voice.spoken.clear();
+                // A delivery being read aloud stops mid-sentence (§28.6); a
+                // reply somebody asked for does not — quiet silences what
+                // comes next, not what was just requested.
+                let playing = voice
+                    .delivery_speaker
+                    .lock()
+                    .expect("speaker slot poisoned")
+                    .take();
+                if let Some(speaker) = playing {
+                    speaker.stop();
+                }
             }
             // Leaving quiet mode releases everything that was held (§28.6).
             if !settings.quiet {
@@ -1036,6 +1566,21 @@ fn on_tray_click(app: &tauri::AppHandle, id: &str) {
             announce_voice(app, None);
         }
     }
+}
+
+/// *Show Turminder*, and the overlay's *open*.
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Voice switched on: the device lists enumerated afresh and the overlay
+/// built hidden, both now rather than on the first turn (§28.6).
+fn voice_switched_on(app: &tauri::AppHandle) {
+    rescan_devices(app);
+    ensure_overlay(app);
 }
 
 /// *Open files folder* (§28.8): `~/Turminder` in connect mode — created if it is
@@ -1148,13 +1693,15 @@ fn voice_status(app: tauri::AppHandle) -> voice_settings::VoiceSettings {
 #[tauri::command]
 fn set_voice_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     let settings = voice_settings::update(&app, |s| s.enabled = enabled)?;
+    voice::sync_settings(&app.state::<Voice>(), &settings);
     if settings.enabled {
         register_hotkey(&app, &settings.hotkey);
+        voice_switched_on(&app);
     } else {
         unregister_hotkey(&app, &settings.hotkey);
+        end_turn_for_voice_off(&app);
     }
     reconnect_device(&app);
-    voice::sync_settings(&app.state::<Voice>(), &settings);
     sync_wake_word(&app);
     announce_voice(&app, None);
     Ok(())
@@ -1169,24 +1716,37 @@ fn set_voice_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String>
 /// detector nobody remembered to stop is exactly what §28.6's containment
 /// paragraph promises cannot happen.
 fn sync_wake_word(app: &tauri::AppHandle) {
+    let enrolling = app
+        .get_webview_window("enroll")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    match_wake_word(app, enrolling);
+}
+
+/// `sync_wake_word`, told whether the enrolment window is open. While it is,
+/// no detector runs (§28.6 *Re-enrolling replaces the live template*): the
+/// check that follows training is the person saying the name, and a live
+/// detector would answer it with a real turn.
+fn match_wake_word(app: &tauri::AppHandle, enrolling: bool) {
     let settings = voice_settings::load(app);
-    let enrolled = voice_settings::wakeword_path(app)
-        .map(|p| p.exists())
-        .unwrap_or(false);
-    let want = settings.enabled && settings.wake_word && enrolled;
+    let path = voice_settings::wakeword_path(app).ok();
+    let enrolled = path.as_ref().is_some_and(|p| p.exists());
+    let template = path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    let want = settings.enabled && settings.wake_word && enrolled && !enrolling;
     let voice = app.state::<Voice>();
     let mut slot = voice.detector.lock().expect("detector slot poisoned");
 
-    if !want {
-        if let Some(thread) = slot.take() {
-            thread.stop();
-        }
+    // Running with the template as it is now: nothing to do. Running with
+    // one that has since been re-trained is as wrong as not running at all.
+    if want && slot.as_ref().is_some_and(|live| live.loaded == template) {
         return;
     }
-    if slot.is_some() {
-        return;
+    if let Some(live) = slot.take() {
+        live.thread.stop();
     }
-    let Ok(path) = voice_settings::wakeword_path(app) else {
+    let Some(path) = path.filter(|_| want) else {
         return;
     };
     let handle = app.clone();
@@ -1194,54 +1754,24 @@ fn sync_wake_word(app: &tauri::AppHandle) {
         path.to_string_lossy().into_owned(),
         settings.sensitivity,
         settings.input_device.clone(),
-        move || on_voice_event(&handle, VoiceEvent::WakeWord),
+        // Handed off rather than run on the detector's own thread: a turn
+        // start redraws the tray, which waits on the main thread — and the
+        // main thread may be here, joining this very detector.
+        move || {
+            let handle = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                on_voice_event(&handle, VoiceEvent::WakeWord)
+            });
+        },
     ) {
-        Ok(thread) => *slot = Some(thread),
+        Ok(thread) => {
+            *slot = Some(voice::LiveDetector {
+                thread,
+                loaded: template,
+            })
+        }
         Err(message) => eprintln!("wake word off: {message}"),
     }
-}
-
-/// Listen until the speaker stops, then send it (§28.6).
-///
-/// The wake word's half of push-to-talk: nobody says the assistant's name and
-/// then presses a key, so something has to decide the sentence ended. Runs on
-/// a blocking thread and finishes by feeding the machine the same `HotkeyUp`
-/// a released key would.
-fn listen_until_done(app: &tauri::AppHandle) {
-    let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut pointer = wake::EndPointer::new(audio::CAPTURE_RATE);
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let voice = handle.state::<Voice>();
-            let fresh = {
-                let mut slot = voice.capture.lock().expect("capture slot poisoned");
-                let Some(lease) = slot.as_mut() else {
-                    return; // the turn was cancelled, or taken over
-                };
-                lease.since()
-            };
-            if fresh.is_empty() {
-                continue;
-            }
-            if let Some(ending) = pointer.push(&fresh) {
-                if ending == wake::Ending::Silence && !pointer.heard_speech() {
-                    // Room tone: drop the turn without a round trip. Taking the
-                    // lease out is what releases the microphone.
-                    let settings = voice_settings::load(&handle);
-                    let voice = handle.state::<Voice>();
-                    voice.capture.lock().expect("capture slot poisoned").take();
-                    let mut machine = voice.machine_for(&settings);
-                    machine.handle(VoiceEvent::Finished);
-                    voice.put(machine);
-                    announce_voice(&handle, None);
-                    return;
-                }
-                on_voice_event(&handle, VoiceEvent::HotkeyUp);
-                return;
-            }
-        }
-    });
 }
 
 /// Enrolment state: the takes, held in memory until they are trained (§28.6).
@@ -1310,11 +1840,16 @@ fn enrol_train(app: tauri::AppHandle) -> Result<(), String> {
     // Trained is not the same as on: the tray's checkbox is the switch, and
     // enrolling is what makes it clickable. The phrase is remembered so the
     // tray can say what it is listening for (§28.6, V7.4).
-    voice_settings::update(&app, |s| {
+    let settings = voice_settings::update(&app, |s| {
         s.wake_word = true;
         s.wake_phrase = Some(name.clone());
     })?;
-    sync_wake_word(&app);
+    // The machine has to hear it too, or the detector the window's close
+    // starts would fire into an `(Idle, WakeWord)` it still thinks is off.
+    voice::sync_settings(&app.state::<Voice>(), &settings);
+    // No detector yet: the verify take comes next, and it is the person
+    // saying the name — a live detector would answer it with a real turn.
+    // Closing the enrolment window starts one, on this template (§28.6).
     announce_voice(&app, None);
     Ok(())
 }
@@ -1371,6 +1906,7 @@ pub fn run() {
         .manage(HomeUrl::default())
         .manage(Overlay::default())
         .manage(LastTrayRect::default())
+        .manage(tray::Live::default())
         .manage(quicknote::Pending::default())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
@@ -1408,6 +1944,7 @@ pub fn run() {
             enrol_verify,
             enrol_reset,
             overlay_state,
+            voice_overlay_click,
             quicknote_send
         ])
         .setup(|app| {
@@ -1422,15 +1959,13 @@ pub fn run() {
             // Tray first: closing the window must leave something to come back
             // to, and a shell with no tray and no window is a process nobody
             // can reach (§28.2).
-            let settings = voice_settings::load(&handle);
-            let connected = current_connection(&handle).is_some();
-            let menu = tray::build(
-                &handle,
-                &settings,
-                voice::State::Idle,
-                connected,
-                mode::load(&handle).is_some(),
-            )?;
+            // The one enumeration a launch costs (§28.6): everything after
+            // reads the cache, and only voice switched on or *Rescan devices*
+            // pays for another.
+            audio::rescan_devices();
+            let inputs = menu_inputs(&handle);
+            let settings = inputs.settings.clone();
+            let (menu, talk) = tray::build(&handle, &inputs, voice::State::Idle)?;
             TrayIconBuilder::with_id(tray::TRAY_ID)
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("Turminder")
@@ -1469,10 +2004,12 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+            tray::remember(&handle, inputs, talk);
             // Registered only when voice is on: a global hotkey an install is
             // not using is a chord stolen from whatever else wanted it.
             if settings.enabled {
                 register_hotkey(&handle, &settings.hotkey);
+                ensure_overlay(&handle);
             }
             sync_wake_word(&handle);
 
@@ -1504,6 +2041,12 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                // The enrolment window going is when the wake word comes
+                // back, on whatever template is on disk now (§28.6
+                // *Re-enrolling replaces the live template*).
+                if window.label() == "enroll" {
+                    match_wake_word(window.app_handle(), false);
+                }
             }
         })
         .build(tauri::generate_context!())
