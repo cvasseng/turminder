@@ -111,6 +111,12 @@ export interface ServiceOptions {
    * every model endpoint — and an unreachable one holds that for its timeout.
    */
   observeContextOnStart?: boolean;
+  /**
+   * `TURMINDER_PAIR_FIRST_DEVICE=1` (§12.1), read once by the serving process
+   * at startup and handed in: the first-device door of §24.5. Off by default,
+   * so a CLI command that builds a Service for one job never opens it.
+   */
+  pairFirstDevice?: boolean;
 }
 
 /**
@@ -189,6 +195,8 @@ export class Service {
   private bundled: BundledDaemon | null = null;
   private sourceStack: SourceStack | null = null;
   private listeningOrigin: string | null = null;
+  /** Drops the first-device door's shut-on-authenticate hook (§24.5) at stop. */
+  private readonly unsubscribeDoor: () => void;
   readonly reaper: EmbedReaper;
   readonly scheduler: SchedulerLoop;
 
@@ -219,7 +227,16 @@ export class Service {
     this.confirm = new ConfirmBroker(this.outbox, app.config);
     this.forms = new FormBroker(app.home, app.config);
     this.grants = new GrantStore(app.home, app.config);
-    this.pairing = new PairingBroker(app.tokens);
+    this.pairing = new PairingBroker(app.tokens, undefined, {
+      enabled: opts.pairFirstDevice === true,
+      meta: this.repos.meta,
+    });
+    // Any device token authenticating anywhere shuts the first-device door
+    // (§24.5): once somebody holds a working token, there is a device to
+    // approve the next one. A no-op when the door was never open.
+    this.unsubscribeDoor = app.tokens.onAuthenticated(() =>
+      this.pairing.shutDoor('a device authenticated'),
+    );
     this.files = createFileStore(app, (rel, content, change) =>
       this.onFileWrite(rel, content, change),
     );
@@ -316,8 +333,10 @@ export class Service {
    * never waits on a human to get its code.
    */
   requestPairing(kind?: PairKind): PairRequest {
-    const asked = this.pairing.request();
-    if (!('error' in asked)) {
+    const asked = this.pairing.request(kind);
+    // The first-device door (§24.5) approves on the spot, and an approved
+    // request has nobody left to ask — so no dialog for it.
+    if (!('error' in asked) && this.pairing.awaitingApproval(asked.code)) {
       this.background.run('pairing approval', () => this.offerPairing(asked.code, kind));
     }
     return asked;
@@ -354,7 +373,7 @@ export class Service {
             label: 'Call this device',
             type: 'text',
             required: true,
-            value: this.freeDeviceName(kind),
+            value: this.pairing.freeDeviceName(kind),
           },
         ],
       });
@@ -373,20 +392,6 @@ export class Service {
           ? `There is already a device called ${device}.`
           : approved.message;
     }
-  }
-
-  /**
-   * The name the dialog offers: the word for what asked, or the first free
-   * `<word>-N` after it. A prefill, not a rule — the person answering is the
-   * one who decides, and the broker validates whatever they decide on.
-   */
-  private freeDeviceName(kind?: PairKind): string {
-    const base = kind ?? 'device';
-    if (!this.app.tokens.has(base)) return base;
-    for (let n = 2; n < 100; n++) {
-      if (!this.app.tokens.has(`${base}-${n}`)) return `${base}-${n}`;
-    }
-    return '';
   }
 
   /**
@@ -812,6 +817,9 @@ export class Service {
   }
 
   async stop(): Promise<void> {
+    // `app.tokens` outlives this Service; a stopped one must not keep writing
+    // through it.
+    this.unsubscribeDoor();
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
     this.reaper.stop();

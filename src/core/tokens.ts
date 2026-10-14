@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import YAML from 'yaml';
+import { errMessage } from './errors.js';
 import { log } from './logger.js';
 import { nowIso } from './time.js';
 import { randomToken } from './ids.js';
@@ -76,6 +77,7 @@ export type CreateResult =
 
 export class DeviceTokens {
   private readonly listeners = new Set<() => void>();
+  private readonly authListeners = new Set<(device: string) => void>();
 
   constructor(
     private readonly home: DataHome,
@@ -92,6 +94,18 @@ export class DeviceTokens {
   onChanged(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /**
+   * Fires on every successful `authenticate` — the one place a presented token
+   * is verified, for bearer `/api/*` calls and `/ws` upgrades alike. The
+   * first-device door (§24.5) listens here, because "a device authenticated"
+   * has to mean any route or socket, and one hook cannot miss one the way a
+   * hook per route would. Told the device, never the token.
+   */
+  onAuthenticated(listener: (device: string) => void): () => void {
+    this.authListeners.add(listener);
+    return () => this.authListeners.delete(listener);
   }
 
   /** Devices and their metadata. Never a value — there is none to return. */
@@ -138,7 +152,20 @@ export class DeviceTokens {
     // told apart from a genuinely revoked one. Say how many devices were loaded
     // when it happened: zero, with devices on disk, is a broken read rather than
     // a bad token. Never the token, never its hash.
-    if (device === null) l.warn({ devices_loaded: rows.length }, 'token not recognised');
+    if (device === null) {
+      l.warn({ devices_loaded: rows.length }, 'token not recognised');
+      return null;
+    }
+    // Hooks never fail an authentication (§24.5): a valid token refused — a
+    // 500, or a throw out of the synchronous ws upgrade — because some
+    // bookkeeping write failed is the worse outcome.
+    for (const listener of this.authListeners) {
+      try {
+        listener(device);
+      } catch (e) {
+        l.warn({ device, err: errMessage(e) }, 'authentication hook failed');
+      }
+    }
     return device;
   }
 

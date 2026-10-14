@@ -49,8 +49,13 @@ export function registerServeCommand(program: Command): void {
         }
       }
       // The serving process, and only it, asks each endpoint for its real
-      // window at startup (§10.7, §20.11).
-      const service = new Service(app, { observeContextOnStart: true });
+      // window at startup (§10.7, §20.11) — and only it can open the
+      // first-device door (§24.5). The variable is read here, once, and only
+      // exactly `1` opens it: `true` and `0` are closed (§12.1).
+      const service = new Service(app, {
+        observeContextOnStart: true,
+        pairFirstDevice: process.env.TURMINDER_PAIR_FIRST_DEVICE === '1',
+      });
       await service.start();
       const http = new HttpServer(service);
       const { host, port } = await http.listen();

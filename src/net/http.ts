@@ -242,6 +242,9 @@ export class HttpServer {
             // QR, one without has nobody to ask and gets the CLI. A boolean is
             // the whole answer — never how many, never which.
             linked: this.service.app.tokens.list().length > 0,
+            // The first-device door (§24.5): present, as `true`, only while it
+            // is open — the gate pairs at once when it sees it.
+            ...(this.service.pairing.doorOpen ? { pair_open: true } : {}),
           });
 
         case 'GET /':

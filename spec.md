@@ -1573,6 +1573,9 @@ editing config that belongs to the scaffold: `--bind host:port` flag →
 `127.0.0.1:7787`. An override outranks the file even when there is no
 file yet, which is what a bundled sidecar's first run looks like (§28.1).
 Port `0` means "any free port", as it always has.
+`TURMINDER_PAIR_FIRST_DEVICE=1` opens the first-device door of §24.5 — an
+environment variable only, with no flag and no config key, because it is a
+decision about this one start of the process, not about the data dir.
 
 ```
 data/
@@ -1842,13 +1845,6 @@ under their own grants.
   corpus); v1 stores binaries but never reads them. (§18.2)
 - **Richer file UI** (side-by-side editing, media preview); v1 is list +
   rendered markdown + plaintext edit. (§18.5)
-- **Desktop sync choices** — a user-chosen folder instead of `~/Turminder`,
-  syncing a subfolder only, sync status in the tray, and empty directories;
-  v1 syncs the whole store into one fixed folder with zero settings.
-  Committing edits other programs make directly on the server's disk stays
-  out too: those are indexed, not committed. (§18.6, §28.8)
-- **Forms on the daemon channel** (native dialog rendering); v1 forms render
-  only in the chat UI. (§19.1)
 - **The reply's text on the voice overlay.** The overlay shows what was
   heard, not what was answered; the answer is one click away in the
   conversation. Showing it needs the shell's device socket to receive one
@@ -1861,6 +1857,13 @@ under their own grants.
   `#connect=` link (§28.1); it has no gate and so cannot ask to pair
   (§24.4) or walk through the first-device door (§24.5). On a headless
   install the first device is therefore a browser. (§24.5, §28.1)
+- **Desktop sync choices** — a user-chosen folder instead of `~/Turminder`,
+  syncing a subfolder only, sync status in the tray, and empty directories;
+  v1 syncs the whole store into one fixed folder with zero settings.
+  Committing edits other programs make directly on the server's disk stays
+  out too: those are indexed, not committed. (§18.6, §28.8)
+- **Forms on the daemon channel** (native dialog rendering); v1 forms render
+  only in the chat UI. (§19.1)
 - **Conversation compaction** (rolling distillation of turns older than the
   recent window into a summary block on the conversation row). Explicitly
   deferred: the §20 measures land first, and the chat context window (App. A)
@@ -4255,8 +4258,9 @@ argument fences the rest:
   `pair_ttl_s` to be approved. An install where no device token exists at
   all refuses outright (`{error: "nothing_linked"}`) — there is nobody
   there to approve, and it is the same install whose gate points at the
-  CLI. Filling the pending table denies the attacker's neighbour a pairing
-  and nothing else; it is not a path to a credential, because every path
+  CLI — unless the first-device door of §24.5 is open. Filling the
+  pending table denies the attacker's neighbour a pairing and nothing
+  else; it is not a path to a credential, because every path
   to one runs through a human reading six characters off a screen.
 - **The gate polls** `/api/pair/claim` every `pair_poll_interval_s`. It is
   the one surface with no WS session — having no token is the entire reason
@@ -4290,6 +4294,71 @@ argument fences the rest:
   `http://<hostname>:7787` are two browsers as far as pairing is concerned.
   `gateway.public_url` (G.1) is what makes the QR link and the bookmark
   the same origin.
+
+### 24.5 The first device on a headless install (opt-in)
+
+A service installed on a VM or a box with no screen prints its `ui` token
+once, at scaffold, into a terminal or a journal nobody is watching; the
+browser that later arrives at the gate finds a token exists (`linked`), so
+it is offered pairing, and there is no linked device to approve it. The
+way out is digging the token out of a log. (Christer, 2026-10-14.)
+
+So the operator can open a **first-device door**: with
+`TURMINDER_PAIR_FIRST_DEVICE=1` in the service's environment, the next
+pairing request is **approved without a human**, and the door then shuts
+for good. It is trust on first use, chosen by the person who started the
+process — the same person who could have read the token off the terminal.
+
+- **When it is open (normative).** All three hold: the environment variable
+  is exactly `1`; the `meta` row `first_device_door` (App. C) is absent;
+  and this process has not yet closed it. Anything else — unset, `0`,
+  `true` — is closed. The variable is read once, at startup.
+- **What shuts it, permanently.** Whichever comes first: the door
+  approving a request, or **any device token authenticating** on any
+  route or socket (a bearer `/api/*` call, a `/ws` upgrade). Either writes
+  `meta.first_device_door = <ISO time>`, and that row keeps it shut across
+  restarts even with the variable still set. The second rule is what makes
+  it safe to leave the variable in a unit file: once anybody holds a
+  working token — the browser that finished first-run setup with the
+  scaffold's `ui_token` (App. E), a shell connected by QR — there is a
+  device to approve the next one, and the ordinary path is the right one.
+- **What the door does.** `PairingBroker.request(kind)` on an open door
+  does not refuse with `nothing_linked`, raises **no** approval form, and
+  approves the request on the spot: it mints through the same
+  `DeviceTokens.create` (§24.1), naming the device exactly as the dialog's prefill
+  would (`<kind>` when free, else the first free `<kind>-N` from 2), with the label
+  `first device`, parks the value against the ticket, shuts the door, and
+  returns the ordinary `{code, ticket, expires_in_s}`. The gate's first
+  `/api/pair/claim` then reads `approved`. Everything else in §24.4 holds:
+  nothing at rest, the value goes only to the ticket holder, and the
+  §24.2 sentinel covers the path. Two requests racing for one door: the
+  first approval shuts it, and the second request is an ordinary pending
+  one (or `nothing_linked`, if nothing is linked).
+- **The gate goes through it without a click.** `GET /healthz` reports
+  `pair_open: true` while the door is open (App. E). A gate that reads it
+  starts pairing at once, as if *connect this device* had been tapped,
+  and shows "Connecting this device — this server lets the first device
+  in without approval." `pair_open` is only ever present as `true`; absent
+  means closed.
+- **Hooks never fail an authentication.** The door's shut-on-authenticate
+  hook runs inside token verification; if it throws (the `meta` write
+  failing), the error is logged at `warn` and the authentication still
+  succeeds — a valid token refused because of a bookkeeping write is the
+  worse outcome.
+- **Said loudly.** While open, the service logs at `warn` at startup:
+  `first-device pairing is open (TURMINDER_PAIR_FIRST_DEVICE=1) — the next
+  device to ask is let in without approval`; shutting it logs `info`
+  `first-device door closed` with the reason (`approved <device>` or
+  `a device authenticated`). With the variable set and the door already
+  shut, startup logs `info` that it is ignored, and why.
+- **Not a weakening of §24.4's refusal.** Without the variable nothing
+  changes. With it, the exposure is bounded by the operator's own
+  choice: the window lasts from startup until the first device, and
+  anyone who can reach the port in that window can be that device — so
+  the README tells the operator to set it, connect, and remove it, and
+  to keep the bind on a network they trust while it is set. The desktop
+  shell's connect form takes a QR link, not a pairing, so on a headless
+  install the first device is a browser (§16 holds shell-side pairing).
 
 ---
 
@@ -4979,78 +5048,6 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
   `voice_endpoint_silence_ms` of silence or `voice_max_utterance_s`
   (App. A). A **follow-up window** of `voice_followup_s` after a reply
   listens again without the wake word.
-- **The tray menu** gains *Voice* (the opt-in itself — there is nowhere else
-  for it, since shell settings are deliberately unreachable from chat, §33.5),
-  *Talk to it* (the trigger above; *Stop listening* while it is, and greyed
-  when voice is off — a menu item that switched the microphone on and started
-  listening would be doing two things, one of which nobody asked for),
-  *Wake word ▸* (its own switch — off leaves push-to-talk working — plus
-  *Enrol…*, which is also how it is re-trained), *Quiet mode* (on/off),
-  *Input device ▸*, *Output device ▸*, and
-  *Connect to another instance…* (§28.1). The tray icon shows the state:
-  idle, listening, thinking, speaking, quiet.
-- **The overlay is the voice interface**, not a receipt. A small always-on-top
-  window that comes up with the microphone and says what is happening —
-  *listening*, then what was heard, then *working on it*, then *answering* —
-  and goes away when the turn does. A reply you only hear is a reply you cannot
-  check, and the transcript is the thing that says *understood right*: it is
-  shown **the moment the service reports it**, about a fifth of a second in,
-  against seconds for the whole reply. That is the same argument §33.2 makes
-  for putting it in a response header, and the header is only useful if the
-  client reads it when it arrives rather than when the body ends.
-  The window **asks for its state as well as listening for it** — it is created
-  and pushed to in the same breath, so the first event of the first turn is
-  emitted before there is a page to hear it. That race is why it once sat on
-  "…" forever (Christer, 2026-08-30); it is the same one `sidecar::LastState`
-  exists for, and it wants the same answer.
-- **Quiet mode** is do-not-disturb for the whole shell: no spoken replies to
-  deliveries, no native notifications, no chime. The hotkey still works —
-  the user pressing it is the opposite of being disturbed. Deliveries that
-  arrive while quiet are **held, not acked** (§7.1: a delivery nobody could
-  see stays unacked) and are rendered — and spoken, if voice is on — when
-  quiet mode ends, unless they have expired by then. Nothing is lost and
-  nothing is faked.
-- **The format the device offers is the format taken**, and converted here.
-  Asking ALSA for 16 kHz mono because that is what the transcriber wants is
-  asking a plugin to honour a range it advertises and will not deliver; a
-  refused stream is a dead microphone, where a resample is arithmetic this
-  tier already does and tests. Down-conversion low-passes first — folded alias
-  is a metallic buzz a transcriber hears as words.
-- **Containment**, in the spirit of §28.3 and §14.3: audio lives in a ring
-  buffer in memory and is written nowhere; before a trigger fires nothing
-  leaves the machine — the detector runs locally and the stream is
-  discarded; after it, exactly one utterance goes to `POST /api/voice`
-  over the shell's ordinary bearer connection. The OS microphone indicator
-  is never suppressed; the macOS bundle carries
-  `NSMicrophoneUsageDescription`. The shell has no execute capability and
-  voice adds none: listening is input, like a keyboard.
-- **Spoken deliveries** (§33.3): with voice on and quiet off, a `delivery`
-  frame is rendered natively as today *and* fetched as speech via
-  `POST /api/speak` and played; the ack is sent once, after display, as
-  today. The shell says `voice` in its `hello` capabilities when voice is on.
-- **Both modes.** Voice works identically in bundled and connect mode; the
-  routes are the service's and the token is the shell's. Connect mode is
-  what puts the model on the box with the GPU and the microphone on the desk.
-- **Dependencies** are app-tier (App. J): `cpal`, `rodio`, `rustpotter`,
-  `tauri-plugin-global-shortcut`, pinned in `app/Cargo.lock`. Linux first,
-  as §28 says — PipeWire and PulseAudio through `cpal`. Barge-in, voice
-  approval of confirms, and detectors beyond rustpotter are §16.
-
-### 28.7 Quick note from the tray (normative)
-
-A line typed at the tray and then left alone: "add to todo: renew the
-passport", "remind me Friday to call the garage", "remember the router
-password is on the back of the box". The person does not want a
-conversation and is not waiting for an answer. They want the line to reach
-the assistant and be dealt with. (Christer, 2026-09-23.)
-
-**It is an event, not a chat turn.** Opening a conversation per note would
-fill the sidebar with one-line chats that archive themselves a week later
-(§9). Holding one "notes" conversation would give every note the prompt,
-history and prefix-cache cost of a chat it has nothing to do with. The shape
-already exists: the extension's capture (§29.3) is a typed human sentence,
-posted as an event with the device's token and handled by a shipped
-handler. A quick note is that capture with no page attached.
 - **The chime means "speak now", so it plays after the microphone is
   open (normative).** Every trigger opens (or claims) the microphone
   first and chimes once the claim exists; a chime that races the device
@@ -5087,16 +5084,16 @@ handler. A quick note is that capture with no page attached.
   detection drops exactly the words that were detected. While a window
   is open the shell counts as busy: a spoken delivery waits for it to
   close, because the shell's own voice would otherwise open a turn.
-
-- **The tray item.** *Quick note…* heads the tray menu, above *Talk to it*,
-  in both modes (§28.1). It is **greyed** while the shell has no working
-  connection, and its tooltip says why. A box that accepts text it cannot
-  send would lose that text.
-- **The window is shell chrome** (§28.2): a local page `quicknote.html`
-  in the shell bundle, built like the overlay. It is undecorated,
-  always on top, absent from the taskbar, and built hidden the first time
-  it is needed. It holds a single text field that grows to four lines,
-  and nothing else. Nothing is fetched from the service, so the window
+- **The tray menu** gains *Voice* (the opt-in itself — there is nowhere else
+  for it, since shell settings are deliberately unreachable from chat, §33.5),
+  *Talk to it* (the trigger above; *Stop listening* while it is, and greyed
+  when voice is off — a menu item that switched the microphone on and started
+  listening would be doing two things, one of which nobody asked for),
+  *Wake word ▸* (its own switch — off leaves push-to-talk working — plus
+  *Enrol…*, which is also how it is re-trained), *Quiet mode* (on/off),
+  *Input device ▸*, *Output device ▸*, and
+  *Connect to another instance…* (§28.1). The tray icon shows the state:
+  idle, listening, thinking, speaking, quiet.
 - **Keeping the tray cheap (normative).** Listing ALSA devices probes
   each PCM and can take most of a second; it must never sit between a key
   press and an open microphone. So:
@@ -5135,20 +5132,20 @@ handler. A quick note is that capture with no page attached.
   would answer it with a real turn. On close, `sync_wake_word` starts a
   detector that loads the file as it is now; a running detector is
   restarted whenever the template file has changed since it loaded.
-  opens instantly and works the same in both modes.
-- **Placement: under the tray icon, or as close as the platform says.**
-  macOS and Windows report the tray icon's rectangle on click, and the
-  shell keeps the last one it was given. The window opens just below that
-  rectangle when the tray is at the top of the screen, and just above it
-  when the tray is at the bottom. Linux trays (StatusNotifierItem) report
-  no position at all, and a menu-item click never carries one. There the
-  window opens at the **cursor position** at the moment of the click,
-  which is next to the tray, because the menu was just opened from it.
-  Both cases are clamped to the monitor's work area. This uses no
-  positioning plugin; Tauri's core gives both numbers (App. J unchanged).
-- **Keys.** Enter sends. Shift+Enter adds a new line. Esc hides the window.
-  Losing focus also hides it. Hiding **keeps the draft** in memory for the
-  life of the process: text typed and then clicked away from is still
+- **The overlay is the voice interface**, not a receipt. A small always-on-top
+  window that comes up with the microphone and says what is happening —
+  *listening*, then what was heard, then *working on it*, then *answering* —
+  and goes away when the turn does. A reply you only hear is a reply you cannot
+  check, and the transcript is the thing that says *understood right*: it is
+  shown **the moment the service reports it**, about a fifth of a second in,
+  against seconds for the whole reply. That is the same argument §33.2 makes
+  for putting it in a response header, and the header is only useful if the
+  client reads it when it arrives rather than when the body ends.
+  The window **asks for its state as well as listening for it** — it is created
+  and pushed to in the same breath, so the first event of the first turn is
+  emitted before there is a page to hear it. That race is why it once sat on
+  "…" forever (Christer, 2026-08-30); it is the same one `sidecar::LastState`
+  exists for, and it wants the same answer.
 - **The overlay's phases follow the turn, not the request (normative).**
   The shell's state and the overlay's `phase` move together:
 
@@ -5209,6 +5206,78 @@ handler. A quick note is that capture with no page attached.
   no worker that started before the switch can open a window, post an
   utterance or redraw the tray afterwards. Audio heard while voice was on
   is never sent after it was switched off.
+- **Quiet mode** is do-not-disturb for the whole shell: no spoken replies to
+  deliveries, no native notifications, no chime. The hotkey still works —
+  the user pressing it is the opposite of being disturbed. Deliveries that
+  arrive while quiet are **held, not acked** (§7.1: a delivery nobody could
+  see stays unacked) and are rendered — and spoken, if voice is on — when
+  quiet mode ends, unless they have expired by then. Nothing is lost and
+  nothing is faked.
+- **The format the device offers is the format taken**, and converted here.
+  Asking ALSA for 16 kHz mono because that is what the transcriber wants is
+  asking a plugin to honour a range it advertises and will not deliver; a
+  refused stream is a dead microphone, where a resample is arithmetic this
+  tier already does and tests. Down-conversion low-passes first — folded alias
+  is a metallic buzz a transcriber hears as words.
+- **Containment**, in the spirit of §28.3 and §14.3: audio lives in a ring
+  buffer in memory and is written nowhere; before a trigger fires nothing
+  leaves the machine — the detector runs locally and the stream is
+  discarded; after it, exactly one utterance goes to `POST /api/voice`
+  over the shell's ordinary bearer connection. The OS microphone indicator
+  is never suppressed; the macOS bundle carries
+  `NSMicrophoneUsageDescription`. The shell has no execute capability and
+  voice adds none: listening is input, like a keyboard.
+- **Spoken deliveries** (§33.3): with voice on and quiet off, a `delivery`
+  frame is rendered natively as today *and* fetched as speech via
+  `POST /api/speak` and played; the ack is sent once, after display, as
+  today. The shell says `voice` in its `hello` capabilities when voice is on.
+- **Both modes.** Voice works identically in bundled and connect mode; the
+  routes are the service's and the token is the shell's. Connect mode is
+  what puts the model on the box with the GPU and the microphone on the desk.
+- **Dependencies** are app-tier (App. J): `cpal`, `rodio`, `rustpotter`,
+  `tauri-plugin-global-shortcut`, pinned in `app/Cargo.lock`. Linux first,
+  as §28 says — PipeWire and PulseAudio through `cpal`. Barge-in, voice
+  approval of confirms, and detectors beyond rustpotter are §16.
+
+### 28.7 Quick note from the tray (normative)
+
+A line typed at the tray and then left alone: "add to todo: renew the
+passport", "remind me Friday to call the garage", "remember the router
+password is on the back of the box". The person does not want a
+conversation and is not waiting for an answer. They want the line to reach
+the assistant and be dealt with. (Christer, 2026-09-23.)
+
+**It is an event, not a chat turn.** Opening a conversation per note would
+fill the sidebar with one-line chats that archive themselves a week later
+(§9). Holding one "notes" conversation would give every note the prompt,
+history and prefix-cache cost of a chat it has nothing to do with. The shape
+already exists: the extension's capture (§29.3) is a typed human sentence,
+posted as an event with the device's token and handled by a shipped
+handler. A quick note is that capture with no page attached.
+
+- **The tray item.** *Quick note…* heads the tray menu, above *Talk to it*,
+  in both modes (§28.1). It is **greyed** while the shell has no working
+  connection, and its tooltip says why. A box that accepts text it cannot
+  send would lose that text.
+- **The window is shell chrome** (§28.2): a local page `quicknote.html`
+  in the shell bundle, built like the overlay. It is undecorated,
+  always on top, absent from the taskbar, and built hidden the first time
+  it is needed. It holds a single text field that grows to four lines,
+  and nothing else. Nothing is fetched from the service, so the window
+  opens instantly and works the same in both modes.
+- **Placement: under the tray icon, or as close as the platform says.**
+  macOS and Windows report the tray icon's rectangle on click, and the
+  shell keeps the last one it was given. The window opens just below that
+  rectangle when the tray is at the top of the screen, and just above it
+  when the tray is at the bottom. Linux trays (StatusNotifierItem) report
+  no position at all, and a menu-item click never carries one. There the
+  window opens at the **cursor position** at the moment of the click,
+  which is next to the tray, because the menu was just opened from it.
+  Both cases are clamped to the monitor's work area. This uses no
+  positioning plugin; Tauri's core gives both numbers (App. J unchanged).
+- **Keys.** Enter sends. Shift+Enter adds a new line. Esc hides the window.
+  Losing focus also hides it. Hiding **keeps the draft** in memory for the
+  life of the process: text typed and then clicked away from is still
   there when the item is opened again. A successful send clears it.
 - **The token never enters the page.** The page invokes a core command,
   `quicknote_send {text}`. The Rust core posts with the vault-held token
@@ -6118,6 +6187,18 @@ conversation id in response headers so a client can show what was heard.
    per second; speech plays at about 2.5 words per second, so after the
    first sentence the stream never starves. Reasoning is never spoken
    (§20.1); reserved markers are stripped before speech (§20.8).
+   **The split (normative):** a sentence end is terminal punctuation
+   (`.`, `!`, `?`, `…`), optionally followed by one closing quote or
+   bracket, then whitespace — or a line break. After every delta the
+   adapter scans the buffer for ends **in order**: the text up to the
+   first end that leaves a candidate of at least `MIN_SENTENCE_CHARS`
+   (App. A), measured with surrounding whitespace trimmed, is spoken, and scanning resumes after it. A shorter
+   candidate is not dropped and does not block: it is carried into the
+   next sentence ("Sure. Your meeting is at three. " is spoken as one
+   piece, at the second end). Looking only at the *first* end, and
+   refusing it for being short, is what held an answer that opened with
+   "Sure." until the whole run had finished. What remains at `done` is
+   spoken whatever its length.
 4. **A slow turn says so.** If nothing has been said by
    `voice_acknowledge_after_ms` (App. A) the adapter speaks one short
    acknowledgement — "one moment", rotated from a small set — and the reply
@@ -6186,18 +6267,6 @@ openedai-speech for Speaches leaves `voice: alloy` behind and Kokoro has no
 `alloy` — and prefilling it means submitting an untouched form writes the
 broken setting straight back (Christer, 2026-08-31) — with a **preview** button beside it
 that plays `GET /api/voice/preview?voice=<name>` (App. E): the fixed
-   **The split (normative):** a sentence end is terminal punctuation
-   (`.`, `!`, `?`, `…`), optionally followed by one closing quote or
-   bracket, then whitespace — or a line break. After every delta the
-   adapter scans the buffer for ends **in order**: the text up to the
-   first end that leaves a candidate of at least `MIN_SENTENCE_CHARS`
-   (App. A), measured with surrounding whitespace trimmed, is spoken, and scanning resumes after it. A shorter
-   candidate is not dropped and does not block: it is carried into the
-   next sentence ("Sure. Your meeting is at three. " is spoken as one
-   piece, at the second end). Looking only at the *first* end, and
-   refusing it for being short, is what held an answer that opened with
-   "Sure." until the whole run had finished. What remains at `done` is
-   spoken whatever its length.
 sentence of App. A in that voice, through the same `tts` route, traced and
 priced like any speech call. Submit writes both entries in `models.yaml`
 through the templates' one writer and reloads; cancel writes nothing.
@@ -6586,6 +6655,11 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `spoken_max_chars` | 300 chars | §33.3 — cap on `deliver.notify` `spoken` |
 | `voice_endpoint_silence_ms` | 700ms | §28.6 — shell end-pointing (shell state, not G.1) |
 | `voice_followup_s` | 8s | §28.6 — shell follow-up window (shell state, not G.1) |
+| `voice_calibration_ms` | 300ms | §28.6 — the end-pointer's noise-floor window: 3 × the 20th-percentile 10 ms frame RMS, floor 0.01 (shell state, not G.1) |
+| `voice_no_speech_s` | 5s | §28.6 — an end-pointed turn with no speech frame by then sends nothing (shell state, not G.1) |
+| `voice_preroll_ms` | 300ms | §28.6 — how far before the first speech frame a follow-up turn's audio starts (shell state, not G.1) |
+| `voice_level_hz` | 15 | §28.6 — `voice://level` emits per second while listening (shell state, not G.1) |
+| Voice sentence minimum (`MIN_SENTENCE_CHARS`) | 12 chars | §33.2 — a candidate sentence shorter than this joins the next one rather than being spoken alone |
 | Voice first-word budget | ≤ 3s on the reference box, no tools | §33.4 — an exit criterion, measured, not enforced |
 | Voice preview sentence | "Hello — I'm <instance name>. This is how I sound." | §33.5 — the only text `GET /api/voice/preview` ever speaks |
 | `print_probe_timeout_s` | 10s | §34.1 — one IPP `Get-Printer-Attributes` or eSCL `ScannerCapabilities` call |
@@ -6670,11 +6744,6 @@ table is its normative source. It declares exactly two:
 `page.captured → user_fields: ["note"]` (§29.3) and
 `note.captured → user_fields: ["text"]` (§28.7). A field earns this only
 when a device-token-authenticated human typed it into trusted UI — never
-| `voice_calibration_ms` | 300ms | §28.6 — the end-pointer's noise-floor window: 3 × the 20th-percentile 10 ms frame RMS, floor 0.01 (shell state, not G.1) |
-| `voice_no_speech_s` | 5s | §28.6 — an end-pointed turn with no speech frame by then sends nothing (shell state, not G.1) |
-| `voice_preroll_ms` | 300ms | §28.6 — how far before the first speech frame a follow-up turn's audio starts (shell state, not G.1) |
-| `voice_level_hz` | 15 | §28.6 — `voice://level` emits per second while listening (shell state, not G.1) |
-| Voice sentence minimum (`MIN_SENTENCE_CHARS`) | 12 chars | §33.2 — a candidate sentence shorter than this joins the next one rather than being spoken alone |
 because a payload claims it. Idempotency keys:
 `email.received` uses RFC 5322 Message-ID; `timer.fired` uses
 `<schedule_id>:<fire_at>`; `watch.due` uses `<watch_id>:<fire_at>`;
@@ -6698,6 +6767,7 @@ the migration runner applies numbered migrations from the service binary.
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- rows: ('db_version', '1'),
 --       ('observed_context_size:<endpoint name>', '{"size":<int>,"configured":<int|null>}')   -- §20.11, learned; dropped when G.2 context_size changes
+--       ('first_device_door', '<ISO time>')   -- §24.5, written once when the first-device door shuts; its presence keeps it shut
 
 CREATE TABLE events (
   id                TEXT PRIMARY KEY,            -- ULID
@@ -7221,13 +7291,13 @@ localStorage and uses it for `/ws`.
 | Route | Purpose |
 |---|---|
 | `GET /` | chat UI; serves the setup page instead when `models.yaml` is absent/invalid (plan-v1 §3b). A `#connect=<token>` URL fragment (the §24.3 QR payload) is consumed client-side — **by the setup page too** (scan the first-run QR before configuring and the token survives setup instead of vanishing): token stored, fragment stripped via `history.replaceState`, connect — the fragment never reaches the server |
-| `GET /healthz` | `{status:"ok", db_version, layout_version, linked}` — no auth. `linked` is whether **any** device token exists (§24): the chat UI's gate must choose what to tell someone before it holds a credential to ask with — scan the QR your assistant shows, or (nothing linked, nobody to ask) the CLI. A boolean and nothing more: never a count, never a device name |
+| `GET /healthz` | `{status:"ok", db_version, layout_version, linked}` — no auth. `linked` is whether **any** device token exists (§24): the chat UI's gate must choose what to tell someone before it holds a credential to ask with — scan the QR your assistant shows, or (nothing linked, nobody to ask) the CLI. A boolean and nothing more: never a count, never a device name. `pair_open: true` is added while the first-device door of §24.5 is open, and is absent otherwise — the gate pairs at once when it sees it |
 | `GET /oauth/callback` | **no bearer auth** — the approving browser holds no device token; gated by `state` instead (unguessable, single-use, constant-time matched against the §27 blobs) with PKCE behind it (§19.6). `?code&state` → exchanges the code, reconnects and re-lists the server (§11.6), emits `system.integration_activated` → 200; `?error=…` from the provider → 400; no code or state → 400; an unknown or already-used `state` → 403; the exchange or reconnect failing → 502. Every answer is a small `text/html` page written for a person ("you can close this tab"), `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, a `default-src 'none'` CSP; the query is never echoed or logged. The stable redirect a hand-registered OAuth app lists: `<gateway.public_url or bound origin>/oauth/callback` |
 | `POST /api/setup/probe` | `{url, api_key?, model?, kind?: "chat"="chat"\|"embedding"}` → chat: `{reachable, model_id?, models?: [string], context_size?, caps: {json: bool, tools: bool}, error?}`; `models` is every id the endpoint lists and `model_id` is the one these caps were **measured against** — absent `model`, the first it lists, which is all an endpoint serving one model can mean. The page re-probes with `model` when someone picks another, because a capability tag describes a model rather than an address (§10.2). The chat result also carries `efforts?: ["none"]` — the one reasoning level a probe can *verify* (§10.6): the same question asked twice, once with the endpoint's `no_think` fragment, tagged only when it reasoned the first time and not the second. Reported, never auto-written into G.2: a partial `efforts` list would deny the levels nobody measured. The key is presented as **both** `Authorization: Bearer` and `x-api-key`, since `/v1/models` is commonly served from a provider's native API rather than its OpenAI-compatible layer and the two disagree on how a key travels; embedding: `{reachable, model_id?, dimensions?, error?}` — a real `/v1/embeddings` (then native `/embedding`) round-trip whose vector length is `dimensions`; "answered at all" is never the question (§27.1's lesson). Only enabled while unconfigured |
 | `POST /api/setup/commit` | `{endpoints: [ModelEndpoint], embedding?: bool, embedding_url?}` (App. G.2) — `embedding: false` is a decline and writes no block; otherwise the URL defaults to the first endpoint's root and inherits that endpoint's `${secret:}` key reference when it *is* that root (§28.5) → writes `models.yaml`, git commit, 200. The embedding field is **offered on the setup page, optional, with the honest consequence stated** ("without it, semantic search runs on keyword overlap — everything works, recall is cruder"); it landed here after the block spent a day hand-edited and silently broken (2026-08-23). First run only, the response also carries `ui_token` so the page can open `/ws` without the operator copying it out of the terminal — the value comes from the scaffold's in-memory carrier, never from disk (§24: there is only a hash there), so a service that did not create this data dir omits the field |
 | `POST /api/events` | inject an event: `{type, payload, occurred_at?, idempotency_key?, serialization_key?}` → `{event_id}` — generic webhook/testing ingress; `webhook.<name>` types conventionally. **`source` is stamped server-side from the authenticated device** (matching the WS `event` frame, D.1) — a caller-supplied `source` is ignored: provenance comes from the token, identity from the type. Payload caps per App. A where the type declares them (§29.3) → `{error: "too_large"}` |
 | `GET /api/whoami` | bearer auth → `{device, label?}` — the authenticated identity probe; pairing UIs (§29.5) verify a token and show what it authenticated as |
-| `POST /api/pair/request` | no auth; `{kind?: "phone"\|"browser"\|"desktop"}` → `{code, ticket, expires_in_s}` — page-initiated pairing (§24.4): the code goes on the asking device's screen, the ticket stays in it, and the approval dialog goes to the linked devices. `kind` only picks the name that dialog offers, from that closed set — anything else, or any other key, is 400 `{error: "bad_request"}`, because an unauthenticated caller writes none of the text a person reads. Past `pair_pending_max` → `{error: "too_many_pending"}`; on an install with no device token → `{error: "nothing_linked"}` |
+| `POST /api/pair/request` | no auth; `{kind?: "phone"\|"browser"\|"desktop"}` → `{code, ticket, expires_in_s}` — page-initiated pairing (§24.4): the code goes on the asking device's screen, the ticket stays in it, and the approval dialog goes to the linked devices. `kind` only picks the name that dialog offers, from that closed set (the chat UI's gate sends `phone` when `matchMedia('(pointer: coarse)')` matches and `browser` otherwise; the desktop shell would send `desktop`) — anything else, or any other key, is 400 `{error: "bad_request"}`, because an unauthenticated caller writes none of the text a person reads. Past `pair_pending_max` → `{error: "too_many_pending"}`; on an install with no device token → `{error: "nothing_linked"}` |
 | `POST /api/pair/claim` | no auth; `{ticket}` → `{status: "pending"}` \| `{status: "approved", token, device}` \| `{status: "declined"}` \| `{status: "expired"}` — the waiting gate's poll (§24.4). Delivered exactly once, after which the pairing is gone; `declined` is a human cancelling the approval dialog, distinct from a code going stale; the ticket rides the body, never the URL |
 | `POST /v1/chat/completions` | OpenAI-compatible adapter (§9), streaming via SSE when `stream:true`; maps onto a fresh conversation per request unless the client passes header `X-Turminder-Conversation` |
 | `GET /embed/<id>?t=` | the embed's HTML plus the injected runtime and bound data, under the §22.3 CSP; `on_serve` bindings re-execute here (§23.2) |

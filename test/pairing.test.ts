@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  FIRST_DEVICE_DOOR_KEY,
   PairingBroker,
+  type DoorStore,
   PAIR_PENDING_MAX,
   PAIR_POLL_INTERVAL_S,
   PAIR_TTL_S,
@@ -12,6 +14,7 @@ import { Config } from '../src/core/config.js';
 import { openDataHome } from '../src/core/datadir.js';
 import { tmpDir } from './helpers.js';
 import { bootService, postJson, TestClient, type ServiceHarness } from './service-harness.js';
+import { Service } from '../src/service.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const read = (rel: string): string => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -410,6 +413,248 @@ describe('pairing end to end (§24.4, App. E, F.9)', () => {
     const names = h.service.tools.handles().map((t) => t.name);
     expect(names).toContain('setup.pair_approve');
     expect(names.filter((n) => /pair/.test(n))).toEqual(['setup.pair_approve']);
+  });
+});
+
+/** A `meta` table of one process's worth, for the broker on its own. */
+function memoryMeta(): DoorStore & { rows: Map<string, string> } {
+  const rows = new Map<string, string>();
+  return {
+    rows,
+    get: (key) => rows.get(key) ?? null,
+    set: (key, value) => void rows.set(key, value),
+  };
+}
+
+function doorBroker(enabled: boolean, meta: DoorStore = memoryMeta()) {
+  const t = tmpDir('turminder-door-');
+  const { home } = openDataHome(path.join(t.dir, 'home'));
+  const tokens = new DeviceTokens(home, new Config(home));
+  const clock = { ms: Date.parse('2026-10-14T12:00:00.000Z') };
+  return {
+    pairing: new PairingBroker(tokens, () => clock.ms, { enabled, meta }),
+    tokens,
+    meta,
+    cleanup: t.cleanup,
+  };
+}
+
+/**
+ * The first-device door (§24.5): with the operator's say-so, the next request
+ * is approved without a human, and then the door shuts for good — on its own
+ * approval, or on any device token authenticating, whichever is first.
+ */
+describe('the first-device door (§24.5)', () => {
+  let d: ReturnType<typeof doorBroker> | null = null;
+  afterEach(() => {
+    d?.cleanup();
+    d = null;
+  });
+
+  it('is not there without the variable: nothing_linked, then an ordinary request', () => {
+    d = doorBroker(false);
+    d.tokens.revoke('ui');
+    expect(d.pairing.doorOpen).toBe(false);
+    expect(d.pairing.request('browser')).toMatchObject({ error: 'nothing_linked' });
+
+    d.tokens.create('ui');
+    const asked = d.pairing.request('browser');
+    if ('error' in asked) throw new Error(`request refused: ${asked.error}`);
+    expect(d.pairing.claim(asked.ticket)).toEqual({ status: 'pending' });
+    expect(d.pairing.awaitingApproval(asked.code)).toBe(true);
+    expect(d.tokens.list().map((t) => t.device)).toEqual(['ui']);
+    expect(d.meta.get(FIRST_DEVICE_DOOR_KEY)).toBeNull();
+  });
+
+  it('lets the first device in, names it as the dialog would, and shuts', () => {
+    const meta = memoryMeta();
+    d = doorBroker(true, meta);
+    d.tokens.revoke('ui');
+    expect(d.pairing.doorOpen).toBe(true);
+
+    const asked = d.pairing.request('browser');
+    if ('error' in asked) throw new Error(`request refused: ${asked.error}`);
+    expect(asked.expires_in_s).toBe(PAIR_TTL_S);
+    // The name the approval dialog's prefill would have offered — the same
+    // function, not a second rule.
+    expect(d.pairing.freeDeviceName('browser')).toBe('browser-2');
+    const claim = d.pairing.claim(asked.ticket);
+    if (claim.status !== 'approved') throw new Error(`claim said ${claim.status}`);
+    expect(claim.device).toBe('browser');
+    expect(d.tokens.authenticate(claim.token)).toBe('browser');
+    expect(d.tokens.list()).toEqual([
+      expect.objectContaining({ device: 'browser', label: 'first device' }),
+    ]);
+
+    // Shut, with the time it shut — and the row is what keeps it shut.
+    expect(meta.rows.get(FIRST_DEVICE_DOOR_KEY)).toBe('2026-10-14T12:00:00.000Z');
+    expect(d.pairing.doorOpen).toBe(false);
+
+    // Negative: the second device is *not* let in. It waits for a human.
+    const second = d.pairing.request('browser');
+    if ('error' in second) throw new Error(`second request refused: ${second.error}`);
+    expect(d.pairing.awaitingApproval(second.code)).toBe(true);
+    expect(d.pairing.claim(second.ticket)).toEqual({ status: 'pending' });
+    expect(d.tokens.list().map((t) => t.device)).toEqual(['browser']);
+  });
+
+  it('shuts when any device authenticates, before anything asked', () => {
+    d = doorBroker(true);
+    // The scaffold's `ui` token exists; the door is open until it is used.
+    expect(d.pairing.doorOpen).toBe(true);
+    d.tokens.onAuthenticated(() => d!.pairing.shutDoor('a device authenticated'));
+    const ui = d.tokens.create('ui', { rotate: true });
+    if ('error' in ui) throw new Error('mint failed');
+    // A token that is not recognised authenticates nobody, and shuts nothing.
+    expect(d.tokens.authenticate('f'.repeat(64))).toBeNull();
+    expect(d.pairing.doorOpen).toBe(true);
+
+    expect(d.tokens.authenticate(ui.token)).toBe('ui');
+    expect(d.pairing.doorOpen).toBe(false);
+    expect(d.meta.get(FIRST_DEVICE_DOOR_KEY)).not.toBeNull();
+    const asked = d.pairing.request('phone');
+    if ('error' in asked) throw new Error('request refused');
+    expect(d.pairing.awaitingApproval(asked.code)).toBe(true);
+  });
+
+  it('never fails an authentication because a hook threw', () => {
+    d = doorBroker(true);
+    const ui = d.tokens.create('ui', { rotate: true });
+    if ('error' in ui) throw new Error('mint failed');
+    const seen: string[] = [];
+    d.tokens.onAuthenticated(() => {
+      throw new Error('SQLITE_BUSY: database is locked');
+    });
+    // A hook after the failing one still runs: one bad listener is not all.
+    d.tokens.onAuthenticated((device) => void seen.push(device));
+    expect(d.tokens.authenticate(ui.token)).toBe('ui');
+    expect(seen).toEqual(['ui']);
+  });
+
+  it('lets go of the token hook when the service stops', async () => {
+    const h = await bootService({ onboarded: true, pairFirstDevice: true });
+    try {
+      const shut = vi.spyOn(h.service.pairing, 'shutDoor');
+      await h.service.stop();
+      expect(h.app.tokens.authenticate(h.token)).toBe('ui');
+      expect(shut).not.toHaveBeenCalled();
+    } finally {
+      await h.http.close();
+      h.app.close();
+      await h.fake.stop();
+      fs.rmSync(path.dirname(h.dataDir), { recursive: true, force: true });
+    }
+  });
+
+  it('stays shut across a restart with the variable still set', () => {
+    const meta = memoryMeta();
+    meta.set(FIRST_DEVICE_DOOR_KEY, '2026-10-13T08:00:00.000Z');
+    d = doorBroker(true, meta);
+    d.tokens.revoke('ui');
+    expect(d.pairing.doorOpen).toBe(false);
+    expect(d.pairing.request('browser')).toMatchObject({ error: 'nothing_linked' });
+    expect(d.tokens.list()).toEqual([]);
+    // Shutting a shut door rewrites nothing.
+    d.pairing.shutDoor('a device authenticated');
+    expect(meta.rows.get(FIRST_DEVICE_DOOR_KEY)).toBe('2026-10-13T08:00:00.000Z');
+  });
+});
+
+/** The door through the routes, the socket and the service that owns both. */
+describe('the first-device door end to end (§24.5, App. E)', () => {
+  let h: ServiceHarness | null = null;
+  afterEach(async () => {
+    await h?.cleanup();
+    h = null;
+  });
+
+  const health = async (harness: ServiceHarness) =>
+    (await (await fetch(`${harness.baseUrl}/healthz`)).json()) as Record<string, unknown>;
+
+  it('says nothing about a door that was never opened', async () => {
+    h = await bootService({ onboarded: true });
+    expect(await health(h)).not.toHaveProperty('pair_open');
+    expect(h.service.pairing.doorOpen).toBe(false);
+    const asked = await postJson(`${h.baseUrl}/api/pair/request`, { kind: 'browser' });
+    expect(h.service.pairing.awaitingApproval(asked.body.code)).toBe(true);
+    expect(
+      h.app.db.prepare(`SELECT value FROM meta WHERE key = ?`).get(FIRST_DEVICE_DOOR_KEY),
+    ).toBeUndefined();
+  });
+
+  it('is open until the ui token authenticates on /ws, then shut for good', async () => {
+    h = await bootService({ onboarded: true, pairFirstDevice: true });
+    expect(await health(h)).toMatchObject({ linked: true, pair_open: true });
+
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    expect(h.service.pairing.doorOpen).toBe(false);
+    expect(await health(h)).not.toHaveProperty('pair_open');
+    expect(h.service.repos.meta.get(FIRST_DEVICE_DOOR_KEY)).not.toBeNull();
+
+    const asked = await postJson(`${h.baseUrl}/api/pair/request`, { kind: 'browser' });
+    const { code, ticket } = asked.body as { code: string; ticket: string };
+    expect(h.service.pairing.awaitingApproval(code)).toBe(true);
+    expect((await postJson(`${h.baseUrl}/api/pair/claim`, { ticket })).body).toEqual({
+      status: 'pending',
+    });
+    client.close();
+
+    // A restart with the variable still set: the row keeps it shut.
+    const again = new Service(h.app, { pairFirstDevice: true, sweepMs: 0 });
+    expect(again.pairing.doorOpen).toBe(false);
+    await again.stop();
+  });
+
+  it('is shut by a bearer call as well (GET /api/whoami)', async () => {
+    h = await bootService({ onboarded: true, pairFirstDevice: true });
+    expect(h.service.pairing.doorOpen).toBe(true);
+    const res = await fetch(`${h.baseUrl}/api/whoami`, {
+      headers: { authorization: `Bearer ${h.token}` },
+    });
+    expect(res.status).toBe(200);
+    expect(h.service.pairing.doorOpen).toBe(false);
+    expect(await health(h)).not.toHaveProperty('pair_open');
+  });
+
+  it('lets the gate in with no dialog, and the value reaches nothing else', async () => {
+    h = await bootService({ onboarded: true, pairFirstDevice: true });
+    const forms = vi.spyOn(h.service.forms, 'request');
+
+    const asked = await postJson(`${h.baseUrl}/api/pair/request`, { kind: 'phone' });
+    expect(asked.status).toBe(200);
+    const { ticket } = asked.body as { ticket: string };
+    expect(await health(h)).not.toHaveProperty('pair_open');
+
+    const claimed = await postJson(`${h.baseUrl}/api/pair/claim`, { ticket });
+    const body = claimed.body as { status: string; token: string; device: string };
+    expect(body.status).toBe('approved');
+    expect(body.device).toBe('phone');
+    // The ordinary path calls this synchronously from the request, so a
+    // dialog that was going to be raised would already show here.
+    expect(forms).not.toHaveBeenCalled();
+
+    // The new device talks, so there are LLM bodies, traces and turns to grep.
+    const paired = await TestClient.connect(h.baseUrl, body.token);
+    await paired.hello(['chat']);
+    h.fake.always(() => ({ text: 'Hello, new device.' }));
+    h.service.chat.send({ text: 'hello from the first device' });
+    await h.service.queue.drain();
+    paired.close();
+    expect(h.fake.requests.length).toBeGreaterThan(0);
+
+    // The §24.2 sentinel over the door path.
+    const value = body.token;
+    for (const req of h.fake.requests) expect(JSON.stringify(req.body)).not.toContain(value);
+    const traced = h.app.db.prepare(`SELECT data FROM trace`).all() as { data: string }[];
+    for (const row of traced) expect(row.data).not.toContain(value);
+    const turns = h.app.db.prepare(`SELECT content FROM turns`).all() as { content: string }[];
+    for (const row of turns) expect(row.content).not.toContain(value);
+    const meta = h.app.db.prepare(`SELECT value FROM meta`).all() as { value: string }[];
+    for (const row of meta) expect(row.value).not.toContain(value);
+    const configDir = path.join(h.dataDir, 'config');
+    for (const file of fs.readdirSync(configDir)) {
+      expect(fs.readFileSync(path.join(configDir, file), 'utf8')).not.toContain(value);
+    }
   });
 });
 

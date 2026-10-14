@@ -351,18 +351,23 @@ $('ask').addEventListener('click', (e) => {
  * find a terminal is telling it to give up. The one exception is an install
  * where no device holds a token at all — there is no assistant to ask there,
  * and the CLI is the only door. /healthz answers which (App. E `linked`), being
- * the one route a browser with no credential may call.
+ * the one route a browser with no credential may call. The same answer says
+ * whether the first-device door is open (§24.5, `pair_open`), so this returns
+ * `{firstRun, pairOpen}`; the name is older than the door, and
+ * test/ui-verdict.test.ts anchors the one health read to it.
  */
 async function noDeviceIsLinked() {
   try {
     const res = await fetch('/healthz', { cache: 'no-store' });
-    if (!res.ok) return false;
+    if (!res.ok) return { firstRun: false, pairOpen: false };
     const body = await res.json();
-    return body.linked === false;
+    // `pair_open` is the first-device door (§24.5): the operator let the first
+    // device in without approval, so this one pairs without a click.
+    return { firstRun: body.linked === false, pairOpen: body.pair_open === true };
   } catch {
     // Anything short of a straight "nothing is linked" keeps the scan: a hiccup
     // must never be the reason someone is sent to a terminal.
-    return false;
+    return { firstRun: false, pairOpen: false };
   }
 }
 
@@ -387,7 +392,13 @@ function openGate(message) {
   // Paint the common case now and correct it if the probe disagrees — one-way,
   // so an answer that arrives after a click never folds the box away again.
   paintGate(false);
-  void noDeviceIsLinked().then((firstRun) => {
+  void noDeviceIsLinked().then(({ firstRun, pairOpen }) => {
+    // Through the door as if *connect this device* had been tapped — unless
+    // it already was, in which case that request is the one going through.
+    if (pairOpen) {
+      void startPairing(FIRST_DEVICE_NOTE);
+      return;
+    }
     if (firstRun) paintGate(true);
   });
 }
@@ -404,36 +415,54 @@ function closeGate() {
  * is what makes this browser the only thing that can collect the token the
  * approval mints; the code on screen is for a human to read out, and on its
  * own it unlocks nothing.
+ *
+ * Set *before* the request goes out (`ticket: null` while it is in flight), so
+ * one gate makes one request: a tap racing the first-device probe would
+ * otherwise send two, one taking the door (§24.5) and the other raising a
+ * dialog — and whichever answered last would orphan the other's token.
  */
 let pairing = null;
+
+/** What the gate says while it goes through the first-device door (§24.5). */
+const FIRST_DEVICE_NOTE =
+  'Connecting this device — this server lets the first device in without approval.';
 
 function stopPairing() {
   if (pairing) clearTimeout(pairing.timer);
   pairing = null;
 }
 
-async function startPairing() {
+async function startPairing(note) {
+  if (pairing) return;
+  // `door`: the probe said the first-device door is open, so the note says so
+  // until the first claim proves otherwise.
+  const mine = { ticket: null, timer: null, door: Boolean(note) };
+  pairing = mine;
   const res = await fetch('/api/pair/request', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     // The kind is what the approval dialog names the device after (§24.4). A
     // category, not a name: the server writes the word, and whoever approves
-    // it gets the last say anyway.
-    body: JSON.stringify({ kind: 'phone' }),
+    // it gets the last say anyway. A coarse pointer is a touch screen, which
+    // is as close to "phone" as a page can honestly tell (App. E).
+    body: JSON.stringify({
+      kind: window.matchMedia('(pointer: coarse)').matches ? 'phone' : 'browser',
+    }),
   }).catch(() => null);
   const body = res && res.ok ? await res.json().catch(() => null) : null;
-  if (!body) {
-    $('gate-error').textContent = 'could not reach the assistant to ask';
+  // Cancelled, or the gate closed, while the request was out.
+  if (pairing !== mine) return;
+  if (!body || body.error) {
+    pairing = null;
+    $('gate-error').textContent = !body
+      ? 'could not reach the assistant to ask'
+      : body.message || body.error;
     return;
   }
-  if (body.error) {
-    $('gate-error').textContent = body.message || body.error;
-    return;
-  }
-  pairing = { ticket: body.ticket, timer: null };
+  mine.ticket = body.ticket;
   $('gate-error').textContent = '';
   $('gate-code').textContent = body.code;
-  $('gate-wait').textContent = 'Waiting for approval…';
+  $('gate-wait').textContent = note || 'Waiting for approval…';
   $('gate-pair-start').hidden = true;
   $('gate-pair-hint').hidden = true;
   $('gate-code-box').hidden = false;
@@ -446,7 +475,8 @@ async function startPairing() {
  * ticket — an expired pairing says so rather than spinning forever.
  */
 function pollPairing() {
-  if (!pairing) return;
+  // No ticket yet means a request is still out; its own answer starts the poll.
+  if (!pairing || !pairing.ticket) return;
   const ticket = pairing.ticket;
   pairing.timer = setTimeout(async () => {
     if (!pairing || pairing.ticket !== ticket) return;
@@ -456,8 +486,20 @@ function pollPairing() {
       body: JSON.stringify({ ticket }),
     }).catch(() => null);
     const body = res && res.ok ? await res.json().catch(() => null) : null;
+    // The gate may have moved on while the claim was out — cancelled, or a new
+    // code asked for. Only an approval outlives that: the token was minted by
+    // somebody entitled to mint it, and dropping it would orphan a live device.
+    if (!(body && body.status === 'approved') && (!pairing || pairing.ticket !== ticket))
+      return;
     // A server that blinked is not an expired pairing: keep waiting.
     if (!body) return pollPairing();
+    // The door approves at request time, so its first claim is `approved`.
+    // Pending means some other device got there first: this one waits for a
+    // human like any other, and the page says so.
+    if (body.status === 'pending' && pairing && pairing.ticket === ticket && pairing.door) {
+      pairing.door = false;
+      $('gate-wait').textContent = 'Waiting for approval…';
+    }
     if (body.status === 'approved') {
       stopPairing();
       localStorage.setItem(TOKEN_KEY, body.token);

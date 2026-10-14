@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { log } from './logger.js';
 import { randomToken } from './ids.js';
+import { toIso } from './time.js';
 import { DEVICE_NAME, DEVICE_NAME_MAX, type DeviceTokens } from './tokens.js';
 
 const l = log('pairing');
@@ -32,6 +33,28 @@ const CODE_CHARS = 6;
 export const PAIR_TTL_S = 600;
 export const PAIR_PENDING_MAX = 8;
 export const PAIR_POLL_INTERVAL_S = 2;
+
+/** App. C: the `meta` row whose presence keeps the first-device door shut (§24.5). */
+export const FIRST_DEVICE_DOOR_KEY = 'first_device_door';
+
+/**
+ * Where the door remembers that it shut. The `meta` table (App. C) in the
+ * service; structural, because `core` may not import `db` (App. I).
+ */
+export interface DoorStore {
+  get(key: string): string | null;
+  set(key: string, value: string): void;
+}
+
+/**
+ * The first-device door (§24.5). `enabled` is `TURMINDER_PAIR_FIRST_DEVICE=1`,
+ * read once at startup by whoever starts the serving process and handed in
+ * here — never read from the environment by this module.
+ */
+export interface FirstDeviceDoor {
+  enabled: boolean;
+  meta: DoorStore;
+}
 
 interface Pending {
   code: string;
@@ -99,22 +122,97 @@ function newCode(): string {
 
 export class PairingBroker {
   private readonly pending = new Map<string, Pending>();
+  /** Shut in this process — the third of §24.5's three conditions. */
+  private doorShut: boolean;
 
   constructor(
     private readonly tokens: DeviceTokens,
     private readonly now: () => number = () => Date.now(),
-  ) {}
+    private readonly door: FirstDeviceDoor | null = null,
+  ) {
+    this.doorShut = !door?.enabled;
+    if (!door?.enabled) return;
+    // Said loudly either way (§24.5): an operator who set the variable has to
+    // be able to tell from the log whether it did anything.
+    const shutAt = door.meta.get(FIRST_DEVICE_DOOR_KEY);
+    if (shutAt === null) {
+      l.warn(
+        'first-device pairing is open (TURMINDER_PAIR_FIRST_DEVICE=1) — the next device to ask is let in without approval',
+      );
+    } else {
+      this.doorShut = true;
+      l.info(
+        { closed_at: shutAt },
+        'TURMINDER_PAIR_FIRST_DEVICE=1 is ignored — the first-device door already closed, and stays closed',
+      );
+    }
+  }
 
   /**
-   * A gate asks to be let in. Nothing is minted here and nothing is written:
-   * this hands out a code for a human to read out, and a ticket that makes the
-   * asking browser the only thing that can collect the answer.
+   * Whether the next request is let in without a human (§24.5): the variable
+   * was `1`, the `meta` row is absent, and nothing in this process shut it.
+   * `GET /healthz` reports it as `pair_open`.
    */
-  request(): PairRequest {
+  get doorOpen(): boolean {
+    if (this.doorShut || !this.door) return false;
+    if (this.door.meta.get(FIRST_DEVICE_DOOR_KEY) !== null) {
+      this.doorShut = true;
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Shut the door for good — the row outlives the process, which is what makes
+   * leaving the variable in a unit file safe (§24.5). A no-op once shut, so the
+   * authentication hook can call it on every successful check for nothing.
+   */
+  shutDoor(reason: string): void {
+    if (!this.doorOpen || !this.door) return;
+    this.doorShut = true;
+    this.door.meta.set(FIRST_DEVICE_DOOR_KEY, toIso(new Date(this.now())));
+    l.info({ reason }, 'first-device door closed');
+  }
+
+  /**
+   * The name the approval dialog offers (§24.4): the word for what asked, or
+   * the first free `<word>-N` after it. A prefill, not a rule — the person
+   * answering is the one who decides, and `approve` validates whatever they
+   * decide on. The first-device door names its device with this same function,
+   * so the name it picks is exactly the one the dialog would have offered.
+   */
+  freeDeviceName(kind?: PairKind): string {
+    const base = kind ?? 'device';
+    if (!this.tokens.has(base)) return base;
+    for (let n = 2; n < 100; n++) {
+      if (!this.tokens.has(`${base}-${n}`)) return `${base}-${n}`;
+    }
+    return '';
+  }
+
+  /**
+   * Whether a request is still waiting on a human — neither approved (by the
+   * door, a form or the model) nor declined. The service asks before raising
+   * an approval dialog, so the door path never puts one on a screen.
+   */
+  awaitingApproval(code: string): boolean {
+    const found = this.byCode(code);
+    return Boolean(found && !found.approved && !found.declined);
+  }
+
+  /**
+   * A gate asks to be let in. Ordinarily nothing is minted here and nothing is
+   * written: this hands out a code for a human to read out, and a ticket that
+   * makes the asking browser the only thing that can collect the answer. The
+   * one exception is an open first-device door (§24.5), which approves on the
+   * spot — the operator who started the process chose that.
+   */
+  request(kind?: PairKind): PairRequest {
     this.sweep();
+    const door = this.doorOpen;
     // Nobody to approve it: the same install whose gate points at the CLI
     // (§24.3), and a pending request there would wait out its TTL for nothing.
-    if (this.tokens.list().length === 0) {
+    if (!door && this.tokens.list().length === 0) {
       return {
         error: 'nothing_linked',
         message:
@@ -132,9 +230,27 @@ export class PairingBroker {
     let code = newCode();
     while (this.byCode(code)) code = newCode();
     const ticket = randomToken(32);
-    this.pending.set(ticket, { code, ticket, expiresAt: this.now() + PAIR_TTL_S * 1000 });
+    const entry: Pending = { code, ticket, expiresAt: this.now() + PAIR_TTL_S * 1000 };
+    this.pending.set(ticket, entry);
     l.info({ waiting: this.pending.size }, 'device asked to pair');
+    if (door) this.letIn(entry, kind);
     return { code, ticket, expires_in_s: PAIR_TTL_S };
+  }
+
+  /**
+   * The door approving a request (§24.5): the same mint every other surface
+   * uses (§24.1), named as the dialog would have named it, parked against the
+   * ticket like any approval — the value still goes only to the ticket holder.
+   * A name the mint refuses leaves the request an ordinary pending one rather
+   * than inventing a second naming rule here.
+   */
+  private letIn(entry: Pending, kind?: PairKind): void {
+    const device = this.freeDeviceName(kind);
+    if (!DEVICE_NAME.test(device) || device.length > DEVICE_NAME_MAX) return;
+    const created = this.tokens.create(device, { label: 'first device' });
+    if ('error' in created) return;
+    entry.approved = created;
+    this.shutDoor(`approved ${device}`);
   }
 
   /**
