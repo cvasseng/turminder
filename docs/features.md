@@ -285,10 +285,18 @@ heard; "working on it" until the answer is audible. The card is the off
 switch as well — click it to finish talking, to stop an answer mid-sentence, or
 to open the conversation.
 
+Spoken turns can run on their own model and reasoning level —
+`routes.voice: { endpoint: …, effort: none }` in models.yaml, or "use the fast
+model for voice" — and the synthesiser takes a `speed`. Without either, voice
+goes where chat goes, with thinking as low as the model allows. Saying the
+assistant's name while it answers cuts it off and starts the next turn.
+
 The chat has a microphone button too. Press it, speak, press again: what it
 heard appears in the conversation and the answer is played back. Browsers only
 allow the microphone on a secure address, so the button appears on https or
-localhost and not on a plain `http://` local-network address.
+localhost and not on a plain `http://` local-network address. It is the same voice system as the desktop app: the
+answer plays from its first sentence, and pressing the button while it talks
+stops it and starts recording.
 
 ## Browser extension
 

@@ -109,8 +109,11 @@
    address on the local network can't be installed.
 
  * A microphone button in the chat: press it, speak, press again. You see what
-   it heard, hear the answer spoken, and the conversation carries on in text
-   as normal. Like installing, it needs https or localhost.
+   it heard, hear the answer spoken from its first sentence, and the
+   conversation carries on in text as normal. While it answers the button is a
+   stop square: one press cuts the answer and starts listening again — the
+   same voice system as the desktop app, behind a different button. Like
+   installing, it needs https or localhost.
 
  * Focus mode: one button hides the top bar and the sidebar, and sets the chat
    in a narrower column with larger text. Esc, or the button in the corner,
@@ -287,7 +290,9 @@
    and searchable beside the typed ones, and the speaker starts on the first
    sentence rather than waiting for the whole answer. Speaking to it is chat
    with a different mouth: the same tools, the same permissions, the same
-   record. Anything that needs your approval still asks on a screen.
+   record. Anything that needs your approval still asks on a screen. Spoken
+   answers keep to a sentence where one will do, and saying the assistant's
+   name while it talks cuts it off and listens to what you say next.
 
  * The desktop app shows what it is doing while you talk to it: a small card at
    the bottom of the screen that says it is listening, with a level bar that
@@ -357,9 +362,13 @@
    endpoint can actually hear and speak before writing anything down, and says
    what it cost. Any OpenAI-audio-compatible service works, local or hosted.
 
- * "Speak Norwegian" and "use a different voice" now work by asking. The
-   assistant opens one form with the languages it can listen for and the voices
-   it can speak with — and you can hear each voice before choosing it. It finds
+ * "Speak Norwegian", "use a different voice", "talk faster" and "use the fast
+   model for voice" now work by asking. The assistant opens one form with the
+   languages it can listen for, the voices it can speak with, the speaking
+   speed, and the model and reasoning level spoken answers use — and you can
+   hear each voice, at the chosen speed, before choosing it. The same choices
+   are `routes.voice` (with an `effort`) and a `speed` on the synthesiser in
+   models.yaml. It finds
    the voice list wherever your synthesiser keeps it, asks only about the model
    you have configured rather than everything the box happens to serve, and
    when you have switched synthesisers it stops defaulting to a voice the new
