@@ -83,6 +83,8 @@ export interface ResolvedEndpoint {
   cost?: EndpointCost;
   /** The voice a `tts` endpoint speaks with (§33.5, G.2). */
   voice?: string;
+  /** How fast a `tts` endpoint reads (§10.9, G.2); absent = the server's pace. */
+  speed?: number;
   /** The language an `stt` endpoint transcribes (§10.9, G.2); `auto` means the
    *  parameter is omitted and the transcriber detects. */
   language?: string;

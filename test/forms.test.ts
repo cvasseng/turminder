@@ -27,7 +27,12 @@ import { bootService, TestClient, type ServiceHarness } from './service-harness.
 import { FakeLlama } from './fake-llama.js';
 import { FakeSpeech } from './fake-speech.js';
 import { clearVoiceCache, normaliseEndpointUrl } from '../src/model/probe.js';
-import { OPENAI_VOICES, STT_LANGUAGES } from '../src/tools/integrations/setup/tools.js';
+import {
+  OPENAI_VOICES,
+  STT_LANGUAGES,
+  VOICE_FASTEST,
+  VOICE_SAME_AS_CHAT,
+} from '../src/tools/integrations/setup/tools.js';
 import { tmpDir, write } from './helpers.js';
 
 let h: ServiceHarness;
@@ -1914,7 +1919,17 @@ describe('setup.voice (§33.5)', () => {
 
   /** A harness whose models.yaml carries a transcriber and a synthesiser. */
   async function bootWithSpeech(
-    entries: { stt?: Record<string, unknown>; tts?: Record<string, unknown> } = {},
+    entries: {
+      stt?: Record<string, unknown>;
+      tts?: Record<string, unknown>;
+      /** Declared on the harness's own `main` chat endpoint. */
+      efforts?: string[];
+      /** Replaces `main`'s classes, to put other endpoints first in a class. */
+      mainClasses?: string[];
+      /** More chat endpoints, on the same fake server as `main`. */
+      chat?: Record<string, unknown>[];
+      routes?: Record<string, unknown>;
+    } = {},
   ): Promise<void> {
     clearVoiceCache();
     h = await bootService({ onboarded: true, watchFiles: false });
@@ -1930,6 +1945,12 @@ describe('setup.voice (§33.5)', () => {
     if (entries.tts !== undefined) {
       models.endpoints.push({ name: 'piper', url, kind: 'tts', model: 'p', ...entries.tts });
     }
+    if (entries.efforts) models.endpoints[0]!.efforts = entries.efforts;
+    if (entries.mainClasses) models.endpoints[0]!.classes = entries.mainClasses;
+    for (const extra of entries.chat ?? []) {
+      models.endpoints.push({ url: models.endpoints[0]!.url, ...extra });
+    }
+    if (entries.routes) (models as Record<string, unknown>).routes = entries.routes;
     fs.writeFileSync(file, YAML.stringify(models), 'utf8');
     h.app.config.reload();
     h.service.loadModels();
@@ -1937,6 +1958,42 @@ describe('setup.voice (§33.5)', () => {
 
   const modelsFile = () => path.join(h.dataDir, 'config', 'models.yaml');
   const modelsYaml = () => YAML.parse(fs.readFileSync(modelsFile(), 'utf8'));
+
+  /** `routes:` minus the `embedding` route the harness's legacy block heals
+   *  into on boot — what `setup.voice` chose is what is under test. */
+  const voiceRoutes = () => {
+    const { embedding: _healed, ...rest } = modelsYaml().routes ?? {};
+    return rest;
+  };
+
+  /** The model and reasoning selects at their no-route prefills (§33.5). */
+  const UNTOUCHED = { speed: '1.0', model: VOICE_SAME_AS_CHAT, reasoning: VOICE_FASTEST };
+
+  /** A second chat endpoint, for the model select to offer (§33.5). */
+  const QUICK = {
+    name: 'quick',
+    model: 'quick-model',
+    classes: ['fast'],
+    caps: ['json', 'tools'],
+    efforts: ['none', 'medium'],
+  };
+
+  /** A `best` endpoint without the `tools` cap, and a tools-capable one that
+   *  declares different levels (§33.5's tool-turn resolution). */
+  const BLIND = {
+    name: 'blind',
+    model: 'blind-model',
+    classes: ['best'],
+    caps: ['json'],
+    efforts: ['none', 'low'],
+  };
+  const TOOLED = {
+    name: 'tooled',
+    model: 'tooled-model',
+    classes: ['best'],
+    caps: ['json', 'tools'],
+    efforts: ['none', 'high'],
+  };
 
   /** Drive `setup.voice` and answer (or refuse) its form. */
   async function runVoiceForm(
@@ -2055,6 +2112,7 @@ describe('setup.voice (§33.5)', () => {
     const { result } = await runVoiceForm({
       language: 'nb — Norwegian Bokmål',
       voice: 'nova',
+      ...UNTOUCHED,
     });
     expect(result).toContain('"submitted":true');
     const after = modelsYaml();
@@ -2080,7 +2138,11 @@ describe('setup.voice (§33.5)', () => {
     // Absent means the locale, `auto` means detect (G.2) — and the file says
     // "detect" by saying nothing at all.
     await bootWithSpeech({ stt: { language: 'nb' }, tts: { voice: 'alloy' } });
-    await runVoiceForm({ language: 'auto — let the transcriber detect', voice: 'alloy' });
+    await runVoiceForm({
+      language: 'auto — let the transcriber detect',
+      voice: 'alloy',
+      ...UNTOUCHED,
+    });
     const entry = modelsYaml().endpoints.find((e: any) => e.name === 'whisper');
     expect('language' in entry).toBe(false);
   });
@@ -2100,6 +2162,371 @@ describe('setup.voice (§33.5)', () => {
     expect(result).toContain('no_speech_endpoint');
     expect(result).toContain('"kind":"tts"');
     expect(result).toContain('speech_endpoint');
+  });
+
+  it('offers the model and the reasoning level, prefilled from routes.voice', async () => {
+    await bootWithSpeech({ stt: {}, tts: {}, chat: [QUICK] });
+    const bare = await runVoiceForm('cancel');
+    const model = bare.form.fields.find((f: any) => f.name === 'model');
+    const reasoning = bare.form.fields.find((f: any) => f.name === 'reasoning');
+    expect(model).toMatchObject({ type: 'select', value: VOICE_SAME_AS_CHAT });
+    expect(model.options).toEqual([
+      VOICE_SAME_AS_CHAT,
+      'Fast models',
+      'Best models',
+      'main',
+      'quick',
+    ]);
+    expect(reasoning).toMatchObject({ type: 'select', value: VOICE_FASTEST });
+    expect(reasoning.options).toEqual([
+      VOICE_FASTEST,
+      'none',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+
+    await h.cleanup();
+    await speech.stop();
+    await bootWithSpeech({
+      stt: {},
+      tts: {},
+      chat: [QUICK],
+      routes: { voice: { endpoint: 'quick', effort: 'none' } },
+    });
+    const routed = await runVoiceForm('cancel');
+    expect(routed.form.fields.find((f: any) => f.name === 'model').value).toBe('quick');
+    expect(routed.form.fields.find((f: any) => f.name === 'reasoning').value).toBe('none');
+  });
+
+  it('writes a named model with a level, and with Fastest only the endpoint', async () => {
+    await bootWithSpeech({ stt: {}, tts: { voice: 'alloy' }, chat: [QUICK] });
+    const { result } = await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      speed: '1.0',
+      model: 'quick',
+      reasoning: 'none',
+    });
+    expect(result).toContain('"model":"quick"');
+    expect(result).toContain('"reasoning":"none"');
+    expect(voiceRoutes()).toEqual({ voice: { endpoint: 'quick', effort: 'none' } });
+    // Reloaded: the router serving spoken turns has it now.
+    expect(h.service.modelStack?.router.resolve({ purpose: 'voice' }).endpoint.name).toBe(
+      'quick',
+    );
+    expect(h.service.modelStack?.router.voiceEffort()).toBe('none');
+
+    await h.cleanup();
+    await speech.stop();
+    await bootWithSpeech({ stt: {}, tts: { voice: 'alloy' }, chat: [QUICK] });
+    const fastest = await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      speed: '1.0',
+      model: 'quick',
+      reasoning: VOICE_FASTEST,
+    });
+    expect(fastest.result).toContain('"reasoning":"fastest"');
+    expect(voiceRoutes()).toEqual({ voice: { endpoint: 'quick' } });
+  });
+
+  it('copies routes.chat for Same as chat with a level, and removes the route for Fastest', async () => {
+    await bootWithSpeech({
+      stt: {},
+      tts: { voice: 'alloy' },
+      efforts: ['low', 'medium'],
+      routes: { chat: { class: 'best' }, handler: { class: 'fast' } },
+    });
+    const { result } = await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      speed: '1.0',
+      model: VOICE_SAME_AS_CHAT,
+      reasoning: 'medium',
+    });
+    expect(result).toContain('"model":"same_as_chat"');
+    expect(voiceRoutes()).toEqual({
+      chat: { class: 'best' },
+      handler: { class: 'fast' },
+      voice: { class: 'best', effort: 'medium' },
+    });
+
+    await h.cleanup();
+    await speech.stop();
+    // No routes.chat: the `best` chat defaults to is what gets copied.
+    await bootWithSpeech({ stt: {}, tts: { voice: 'alloy' }, efforts: ['low'] });
+    await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      speed: '1.0',
+      model: VOICE_SAME_AS_CHAT,
+      reasoning: 'low',
+    });
+    expect(voiceRoutes()).toEqual({ voice: { class: 'best', effort: 'low' } });
+
+    await h.cleanup();
+    await speech.stop();
+    await bootWithSpeech({
+      stt: {},
+      tts: { voice: 'alloy' },
+      chat: [QUICK],
+      routes: { handler: { class: 'fast' }, voice: { endpoint: 'quick', effort: 'none' } },
+    });
+    const removed = await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      ...UNTOUCHED,
+    });
+    expect(removed.result).toContain('"model":"same_as_chat"');
+    expect(removed.result).toContain('"reasoning":"fastest"');
+    expect(voiceRoutes()).toEqual({ handler: { class: 'fast' } });
+  });
+
+  it('writes a class choice as a class route', async () => {
+    // `main` is first in config order with `fast` and the tools cap, so the
+    // level is checked against what it declares.
+    await bootWithSpeech({
+      stt: {},
+      tts: { voice: 'alloy' },
+      efforts: ['none', 'low'],
+      chat: [QUICK],
+    });
+    const { result } = await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      speed: '1.0',
+      model: 'Fast models',
+      reasoning: 'none',
+    });
+    expect(result).toContain('"model":"class:fast"');
+    expect(voiceRoutes()).toEqual({ voice: { class: 'fast', effort: 'none' } });
+  });
+
+  it('writes back what was there when submitted untouched, for every route shape', async () => {
+    // `main` serves both classes and declares the levels the shapes name, so
+    // every untouched level passes the re-ask check.
+    const shapes: Record<string, unknown>[] = [
+      { voice: { class: 'fast' } },
+      { chat: { class: 'fast' }, voice: { class: 'fast' } },
+      { voice: { class: 'fast', effort: 'none' } },
+      { voice: { endpoint: 'quick' } },
+      { chat: { class: 'best' }, voice: { class: 'best', effort: 'low' } },
+    ];
+    for (const routes of shapes) {
+      await bootWithSpeech({
+        stt: { language: 'en' },
+        tts: { voice: 'alloy' },
+        efforts: ['none', 'low'],
+        chat: [QUICK],
+        routes,
+      });
+      // Boot heals the legacy embedding block in; what the form sees is this.
+      const before = fs.readFileSync(modelsFile(), 'utf8');
+      const client = await TestClient.connect(h.baseUrl, h.token);
+      await client.hello(['chat', 'forms']);
+      let asked = false;
+      h.fake.always((req: any) => {
+        if (req.body.tools && !asked) {
+          asked = true;
+          return { toolCalls: [{ name: 'setup.voice', args: {} }] };
+        }
+        return { text: 'done' };
+      });
+      h.service.chat.send({ text: 'voice settings' });
+      const form = (await client.next('form.request', 15000)).payload;
+      const values = Object.fromEntries(form.fields.map((f: any) => [f.name, f.value]));
+      client.send('form.submit', { form_id: form.form_id, values });
+      await client.next('form.accepted');
+      await drain(h);
+      expect(fs.readFileSync(modelsFile(), 'utf8'), JSON.stringify(routes)).toBe(before);
+      client.close();
+      await h.cleanup();
+      await speech.stop();
+    }
+  });
+
+  it('writes the speed to the tts entry, and 1.0 removes it', async () => {
+    await bootWithSpeech({ stt: {}, tts: { voice: 'alloy' } });
+    const first = await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      ...UNTOUCHED,
+      speed: '1.25',
+    });
+    expect(first.form.fields.find((f: any) => f.name === 'speed')).toMatchObject({
+      type: 'select',
+      options: ['0.75', '1.0', '1.1', '1.25', '1.5'],
+      value: '1.0',
+    });
+    expect(first.result).toContain('"speed":1.25');
+    const tts = () => modelsYaml().endpoints.find((e: any) => e.name === 'piper');
+    expect(tts().speed).toBe(1.25);
+
+    // Prefilled from the entry now, and `1.0` takes the key out again.
+    const second = await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      ...UNTOUCHED,
+    });
+    expect(second.form.fields.find((f: any) => f.name === 'speed').value).toBe('1.25');
+    expect('speed' in tts()).toBe(false);
+  });
+
+  it('keeps a speed off the list through an untouched submit', async () => {
+    // §33.5: a speed the file already holds joins the select, so an untouched
+    // submit writes back what was there.
+    await bootWithSpeech({ stt: {}, tts: { voice: 'alloy', speed: 1.3 } });
+    const odd = await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      ...UNTOUCHED,
+      speed: '1.3',
+    });
+    expect(odd.form.fields.find((f: any) => f.name === 'speed')).toMatchObject({
+      options: ['0.75', '1.0', '1.1', '1.25', '1.5', '1.3'],
+      value: '1.3',
+    });
+    const tts = modelsYaml().endpoints.find((e: any) => e.name === 'piper');
+    expect(tts.speed).toBe(1.3);
+  });
+
+  it('reads speed 1 as the listed 1.0, not as an extra option', async () => {
+    await bootWithSpeech({ stt: {}, tts: { voice: 'alloy', speed: 1 } });
+    const plain = await runVoiceForm({
+      language: 'en — English',
+      voice: 'alloy',
+      ...UNTOUCHED,
+    });
+    expect(plain.form.fields.find((f: any) => f.name === 'speed')).toMatchObject({
+      options: ['0.75', '1.0', '1.1', '1.25', '1.5'],
+      value: '1.0',
+    });
+  });
+
+  it('asks the endpoint chat resolves for a tool-using turn, not an earlier one without the tools cap', async () => {
+    // Both `best` endpoints come before anything else in config order, and the
+    // first lacks `tools`: it would answer a plain resolve, but never a turn
+    // that uses tools — which is what spoken turns are.
+    await bootWithSpeech({
+      stt: {},
+      tts: { voice: 'alloy' },
+      mainClasses: ['fast'],
+      chat: [BLIND, TOOLED],
+      routes: { chat: { class: 'best' } },
+    });
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    await client.hello(['chat', 'forms']);
+    let asked = false;
+    h.fake.always((req: any) => {
+      if (req.body.tools && !asked) {
+        asked = true;
+        return { toolCalls: [{ name: 'setup.voice', args: {} }] };
+      }
+      return { text: 'done' };
+    });
+    const before = fs.readFileSync(modelsFile(), 'utf8');
+    h.service.chat.send({ text: 'voice settings' });
+    const form = (await client.next('form.request', 15000)).payload;
+    // `low` is declared by `blind` only; `tooled` offers none and high.
+    for (const model of ['Best models', VOICE_SAME_AS_CHAT]) {
+      client.send('form.submit', {
+        form_id: form.form_id,
+        values: {
+          language: 'en — English',
+          voice: 'alloy',
+          speed: '1.0',
+          model,
+          reasoning: 'low',
+        },
+      });
+      expect((await client.next('error')).payload.message, model).toBe(
+        'tooled does not offer low; it offers none, high',
+      );
+    }
+    expect(fs.readFileSync(modelsFile(), 'utf8')).toBe(before);
+    // A level `tooled` declares goes through.
+    client.send('form.submit', {
+      form_id: form.form_id,
+      values: {
+        language: 'en — English',
+        voice: 'alloy',
+        speed: '1.0',
+        model: 'Best models',
+        reasoning: 'high',
+      },
+    });
+    await client.next('form.accepted');
+    await drain(h);
+    expect(voiceRoutes().voice).toEqual({ class: 'best', effort: 'high' });
+    client.close();
+  });
+
+  it('re-asks on a level the model does not offer, and writes nothing on the refusal', async () => {
+    await bootWithSpeech({ stt: {}, tts: { voice: 'alloy' }, chat: [QUICK] });
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    await client.hello(['chat', 'forms']);
+    let asked = false;
+    h.fake.always((req: any) => {
+      if (req.body.tools && !asked) {
+        asked = true;
+        return { toolCalls: [{ name: 'setup.voice', args: {} }] };
+      }
+      return { text: 'done' };
+    });
+    const before = fs.readFileSync(modelsFile(), 'utf8');
+    const sent = h.service.chat.send({ text: 'use the fast model and turn thinking off' });
+    const form = (await client.next('form.request', 15000)).payload;
+
+    // `quick` offers none and medium — not xhigh.
+    client.send('form.submit', {
+      form_id: form.form_id,
+      values: {
+        language: 'en — English',
+        voice: 'alloy',
+        speed: '1.0',
+        model: 'quick',
+        reasoning: 'xhigh',
+      },
+    });
+    const refused = (await client.next('error')).payload;
+    expect(refused.message).toBe('quick does not offer xhigh; it offers none, medium');
+    // Same as chat asks the endpoint chat resolves to — `main`, which declares nothing.
+    client.send('form.submit', {
+      form_id: form.form_id,
+      values: {
+        language: 'en — English',
+        voice: 'alloy',
+        speed: '1.0',
+        model: VOICE_SAME_AS_CHAT,
+        reasoning: 'low',
+      },
+    });
+    expect((await client.next('error')).payload.message).toBe(
+      'main does not offer low; it offers no reasoning levels',
+    );
+    expect(fs.readFileSync(modelsFile(), 'utf8')).toBe(before);
+
+    // The same form is still open, and a level on offer goes through.
+    client.send('form.submit', {
+      form_id: form.form_id,
+      values: {
+        language: 'en — English',
+        voice: 'alloy',
+        speed: '1.0',
+        model: 'quick',
+        reasoning: 'medium',
+      },
+    });
+    await client.next('form.accepted');
+    await drain(h);
+    const call = h.service.repos.trace
+      .forEvent(sent.eventId)
+      .find((t) => t.kind === 'tool_call')!.data as any;
+    expect(call.result_excerpt).toContain('"submitted":true');
+    expect(voiceRoutes()).toEqual({ voice: { endpoint: 'quick', effort: 'medium' } });
+    client.close();
   });
 
   it('abandoning the run writes neither language nor voice (task 0)', async () => {
@@ -2122,7 +2549,7 @@ describe('setup.voice (§33.5)', () => {
 
     client.send('form.submit', {
       form_id: form.form_id,
-      values: { language: 'nb — Norwegian Bokmål', voice: 'alloy' },
+      values: { language: 'nb — Norwegian Bokmål', voice: 'alloy', ...UNTOUCHED },
     });
     expect((await client.next('error')).payload.code).toBe('not_found');
     await drain(h);

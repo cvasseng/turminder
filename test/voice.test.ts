@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readWavHeader } from '../src/model/wav.js';
 import { clearVoiceCache } from '../src/model/probe.js';
 import { spokenForm } from '../src/egress/spoken.js';
@@ -9,6 +9,28 @@ import { ACKNOWLEDGEMENTS, isSilenceHallucination, speakable } from '../src/voic
 import { bootService, TestClient, type ServiceHarness } from './service-harness.js';
 import { tmpDir } from './helpers.js';
 import { FakeSpeech, silenceWav } from './fake-speech.js';
+
+/**
+ * Every `warn` the service logs, by component — the §10.6 "warned once per
+ * endpoint" promise is only testable by counting them. The real logger still
+ * runs; this only listens.
+ */
+const warned = vi.hoisted(() => [] as { c: string; msg: unknown }[]);
+vi.mock('../src/core/logger.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/core/logger.js')>();
+  return {
+    ...real,
+    log: (component: string) => {
+      const child = real.log(component);
+      const warn = child.warn.bind(child);
+      child.warn = ((...args: unknown[]) => {
+        warned.push({ c: component, msg: args.find((a) => typeof a === 'string') });
+        return (warn as (...a: unknown[]) => void)(...args);
+      }) as typeof child.warn;
+      return child;
+    },
+  };
+});
 
 let h: ServiceHarness;
 let speech: FakeSpeech;
@@ -33,6 +55,11 @@ async function bootVoice(
     efforts?: string[];
     noThink?: Record<string, unknown>;
     config?: Record<string, unknown>;
+    /** More chat endpoints, on the same fake server as `main`. */
+    chat?: Record<string, unknown>[];
+    routes?: Record<string, unknown>;
+    /** `speed` on the tts entry (G.2). */
+    ttsSpeed?: number;
   } = {},
 ): Promise<void> {
   h = await bootService({
@@ -48,9 +75,20 @@ async function bootVoice(
   };
   if (opts.efforts) models.endpoints[0]!.efforts = opts.efforts;
   if (opts.noThink) models.endpoints[0]!.no_think = opts.noThink;
+  for (const extra of opts.chat ?? []) {
+    models.endpoints.push({ url: models.endpoints[0]!.url, ...extra });
+  }
+  if (opts.routes) (models as Record<string, unknown>).routes = opts.routes;
   models.endpoints.push(
     { name: 'whisper', url, kind: 'stt', model: 'fake-whisper' },
-    { name: 'piper', url, kind: 'tts', model: 'fake-piper', voice: 'alloy' },
+    {
+      name: 'piper',
+      url,
+      kind: 'tts',
+      model: 'fake-piper',
+      voice: 'alloy',
+      ...(opts.ttsSpeed !== undefined ? { speed: opts.ttsSpeed } : {}),
+    },
   );
   fs.writeFileSync(file, YAML.stringify(models), 'utf8');
   h.app.config.reload();
@@ -84,6 +122,37 @@ async function speak(ms = 1500, mime = 'audio/wav'): Promise<VoiceResponse> {
 
 /** The chat completions the fake model served, for prompt assertions. */
 const completions = () => h.fake.requests.filter((r) => r.path.endsWith('/chat/completions'));
+
+/** A second chat endpoint, for `routes.voice` to name (§10.6). */
+const QUICK = {
+  name: 'quick',
+  model: 'quick-model',
+  classes: ['fast'],
+  caps: ['json', 'tools'],
+  efforts: ['none', 'medium'],
+};
+
+/** Every `llm_call` row, oldest first. */
+function llmRows(): Record<string, any>[] {
+  return (
+    h.app.db.prepare(`SELECT data FROM trace WHERE kind = 'llm_call' ORDER BY seq`).all() as {
+      data: string;
+    }[]
+  ).map((r) => JSON.parse(r.data) as Record<string, any>);
+}
+
+/** The spoken turn's completion — it alone carries the voice fragment — and
+ *  the endpoint it was sent to, by the model name the request names. */
+function voiceCompletion(endpoint: 'main' | 'quick') {
+  const spoken = completions().filter((r) =>
+    String(r.body.messages[0].content).includes('You are being heard, not read'),
+  );
+  expect(spoken.length).toBeGreaterThan(0);
+  const last = spoken.at(-1)!;
+  if (endpoint === 'quick') expect(last.body.model).toBe('quick-model');
+  else expect(last.body.model).not.toBe('quick-model');
+  return last;
+}
 
 describe('POST /api/voice (§33.2, App. E)', () => {
   it('transcribes, answers, and streams one playable WAV of every sentence', async () => {
@@ -126,7 +195,8 @@ describe('POST /api/voice (§33.2, App. E)', () => {
     // The background titling run (§9) interleaves; the utterance's own three
     // purposes are what this is about.
     const spokenRows = rows.filter((r) => r.purpose !== 'title');
-    expect(spokenRows.map((r) => r.purpose)).toEqual(['stt', 'chat', 'tts', 'tts']);
+    // The spoken turn routes as `voice` (§10.6), not `chat`.
+    expect(spokenRows.map((r) => r.purpose)).toEqual(['stt', 'voice', 'tts', 'tts']);
     expect(rows[0]).toMatchObject({ endpoint: 'whisper', tokens_in: 0, tokens_out: 0 });
     expect(rows[0]!.audio_s).toBeCloseTo(1.5, 1);
     // One row per sentence spoken, charged by the characters that were said.
@@ -245,15 +315,21 @@ describe('POST /api/voice (§33.2, App. E)', () => {
     // The complaint this exists for: a turn that takes a while is silence in a
     // room, and silence is indistinguishable from a machine that did not hear
     // you (Christer, 2026-08-30).
-    await bootVoice({ config: { voice: { acknowledge_after_ms: 60 } } });
+    // Margins wide enough that a loaded machine cannot turn the fast turn
+    // slow: the threshold sits well above an instant answer's overhead, and
+    // the slow answer well above the threshold.
+    await bootVoice({ config: { voice: { acknowledge_after_ms: 500 } } });
     speech.script('What is the weather like?');
     // Slower than the threshold, so the wait is real.
-    h.fake.always({ text: 'Sunny.', delayMs: 250 });
+    h.fake.always({ text: 'Sunny.', delayMs: 1200 });
     await speak();
     expect(speech.spoken[0]).toBeOneOf(ACKNOWLEDGEMENTS as string[]);
     expect(speech.spoken.at(-1)).toBe('Sunny.');
 
-    // And a fast one gets no announcement in front of it.
+    // And a fast one gets no announcement in front of it — once the first
+    // turn's background work (its titling call, as slow as its answer) has
+    // left the model queue, or the fast turn waits behind it and is slow.
+    await h.service.queue.drain();
     speech.reset();
     speech.script('And now?');
     h.fake.always({ text: 'Still sunny.' });
@@ -286,15 +362,24 @@ describe('the voice conversation (§33.1)', () => {
     speech.script('Say something short.');
     h.fake.always({ text: 'Right.' });
     await speak();
-    const spokenPrompt = completions().at(-1)!.body.messages[0].content as string;
+    // The answering call, not the last one: the conversation's titling call
+    // can land after it, and it carries no tools.
+    const answering = () => completions().find((c) => c.body.tools)!;
+    const spokenPrompt = answering().body.messages[0].content as string;
     expect(spokenPrompt).toContain('You are being heard, not read');
+    // The brief-answer rules (§33.1) and the name rule (§28.6), with the
+    // plain-speech bullet still there.
+    expect(spokenPrompt).toContain('one sentence where one will do, two at most');
+    expect(spokenPrompt).toContain('do not close with an offer of more help');
+    expect(spokenPrompt).toContain('Do not say your own name aloud');
+    expect(spokenPrompt).toContain('No markdown, no headings');
 
     // A typed conversation through the ordinary path: same base prompt,
     // without the fragment — the prefix guard for §20.5.
     h.fake.requests.length = 0;
     h.service.chat.send({ text: 'and typed?' });
     await h.service.queue.drain();
-    const typedPrompt = completions().at(-1)!.body.messages[0].content as string;
+    const typedPrompt = answering().body.messages[0].content as string;
     expect(typedPrompt).not.toContain('You are being heard, not read');
     // The fragment is appended to the same base prompt, not a different one.
     expect(spokenPrompt.startsWith(typedPrompt.split('\n\n---\n\n')[0]!)).toBe(true);
@@ -408,6 +493,204 @@ describe('the voice conversation (§33.1)', () => {
     // First turn pinned `low`; the second, overridden, is `xhigh` — never `low`.
     expect(efforts).toContain('xhigh');
     expect(efforts.filter((e) => e === 'low')).toHaveLength(1);
+  });
+
+  it('goes wherever chat goes with no routes.voice, and the row says what decided', async () => {
+    await bootVoice({ efforts: ['low', 'medium', 'xhigh'] });
+    speech.script('Quickly now.');
+    h.fake.always({ text: 'Quick.' });
+    await speak();
+    const row = llmRows().find((r) => r.purpose === 'voice')!;
+    expect(row).toMatchObject({ endpoint: 'main', resolved_by: 'kind_default' });
+    // …and still carries the pin (§10.6): the lowest declared level.
+    expect(voiceCompletion('main').body.reasoning_effort).toBe('low');
+    await h.cleanup();
+    await speech.stop();
+
+    // `routes.chat` names the endpoint, so a route decided — chat's.
+    await bootVoice({
+      chat: [QUICK],
+      routes: { chat: { endpoint: 'quick' } },
+    });
+    speech.script('Quickly now.');
+    h.fake.always({ text: 'Quick.' });
+    await speak();
+    expect(llmRows().find((r) => r.purpose === 'voice')).toMatchObject({
+      endpoint: 'quick',
+      resolved_by: 'route',
+    });
+  });
+
+  it('serves a spoken turn from routes.voice at its level, and leaves typed chat alone', async () => {
+    await bootVoice({
+      efforts: ['low', 'medium', 'xhigh'],
+      chat: [QUICK],
+      routes: { voice: { endpoint: 'quick', effort: 'medium' } },
+    });
+    speech.script('Quickly now.');
+    h.fake.always({ text: 'Quick.' });
+    await speak();
+    expect(llmRows().find((r) => r.purpose === 'voice')).toMatchObject({
+      endpoint: 'quick',
+      resolved_by: 'route',
+    });
+    expect(voiceCompletion('quick').body.reasoning_effort).toBe('medium');
+
+    // Typed chat: `chat`'s model, and no effort at all (§10.6).
+    h.fake.requests.length = 0;
+    const sent = h.service.chat.send({ text: 'and typed?' });
+    await h.service.queue.drain();
+    const typed = h.service.repos.trace
+      .forEvent(sent.eventId)
+      .filter((t) => t.kind === 'llm_call')
+      .map((t) => t.data as Record<string, any>)
+      .find((r) => r.purpose === 'chat')!;
+    expect(typed.endpoint).toBe('main');
+    for (const r of completions()) expect(r.body.reasoning_effort).toBeUndefined();
+  });
+
+  it('turns thinking off when routes.voice asks for none on an endpoint that declares it', async () => {
+    await bootVoice({
+      chat: [{ ...QUICK, no_think: { enable_thinking: false } }],
+      routes: { voice: { endpoint: 'quick', effort: 'none' } },
+    });
+    speech.script('Quickly now.');
+    h.fake.always({ text: 'Quick.' });
+    await speak();
+    const body = voiceCompletion('quick').body;
+    expect(body.enable_thinking).toBe(false);
+    expect(body.reasoning_effort).toBeUndefined();
+  });
+
+  it('skips a configured level the endpoint does not declare, and warns once', async () => {
+    warned.length = 0;
+    await bootVoice({
+      efforts: ['low', 'medium', 'xhigh'],
+      routes: { voice: { class: 'best', effort: 'none' } },
+    });
+    speech.script('First.', 'Second.');
+    h.fake.always({ text: 'Okay then.' });
+    await speak();
+    await speak();
+    // Never sent unguessed: the pin rule applies instead — `low`, both turns.
+    const efforts = completions()
+      .filter((r) => r.body.messages[0].content.includes('You are being heard, not read'))
+      .map((r) => r.body.reasoning_effort);
+    expect(efforts).toEqual(['low', 'low']);
+    const skips = warned.filter((w) => String(w.msg).includes('routes.voice.effort'));
+    expect(skips).toHaveLength(1);
+  });
+
+  it('shows and checks the model selector against the voice endpoint (§10.6)', async () => {
+    await bootVoice({
+      efforts: ['low', 'medium', 'xhigh'],
+      chat: [QUICK],
+      routes: { voice: { endpoint: 'quick' } },
+    });
+    speech.script('Hello.');
+    h.fake.always({ text: 'Hi.' });
+    const id = (await speak()).headers.get('x-turminder-conversation')!;
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    await client.hello(['chat']);
+
+    client.send('models.list', { conversation_id: id });
+    const listed = (await client.next('models.list.result')).payload.endpoints as {
+      name: string;
+      serves_this_conversation: boolean;
+    }[];
+    expect(listed.filter((e) => e.serves_this_conversation).map((e) => e.name)).toEqual([
+      'quick',
+    ]);
+
+    // `quick` offers none, `main` does not: the level is checked against the
+    // model that actually answers this conversation.
+    client.send('conversation.model', { conversation_id: id, effort: 'none' });
+    expect((await client.next('conversation.model.set')).payload).toMatchObject({
+      conversation_id: id,
+    });
+    expect(h.service.repos.conversations.get(id)!.effort_override).toBe('none');
+    // …and `xhigh`, which only `main` declares, is refused rather than stored.
+    client.send('conversation.model', { conversation_id: id, effort: 'xhigh' });
+    expect((await client.next('error')).payload.message).toContain('quick');
+    expect(h.service.repos.conversations.get(id)!.effort_override).toBe('none');
+
+    // A typed conversation on the same install still reads chat's model.
+    const typed = h.service.chat.send({ text: 'typed' });
+    await h.service.queue.drain();
+    client.send('models.list', { conversation_id: typed.conversationId });
+    const typedList = (await client.next('models.list.result')).payload.endpoints as {
+      name: string;
+      serves_this_conversation: boolean;
+    }[];
+    expect(typedList.find((e) => e.serves_this_conversation)?.name).toBe('main');
+    client.close();
+  });
+
+  it('marks the endpoint that serves a tool-using turn, not an earlier one without the tools cap', async () => {
+    const BLIND = {
+      name: 'blind',
+      model: 'blind-model',
+      classes: ['best'],
+      caps: ['json'],
+      efforts: ['none', 'low'],
+    };
+    const TOOLED = {
+      name: 'tooled',
+      model: 'tooled-model',
+      classes: ['best'],
+      caps: ['json', 'tools'],
+      efforts: ['none', 'high'],
+    };
+    await bootVoice({ chat: [BLIND, TOOLED], routes: { voice: { class: 'best' } } });
+    // Take `main` out of `best`, so `blind` is the first `best` in config order.
+    const file = path.join(h.dataDir, 'config', 'models.yaml');
+    const models = YAML.parse(fs.readFileSync(file, 'utf8')) as {
+      endpoints: Record<string, unknown>[];
+    };
+    models.endpoints[0]!.classes = ['fast'];
+    fs.writeFileSync(file, YAML.stringify(models), 'utf8');
+    h.app.config.reload();
+    h.service.loadModels();
+    speech.script('Hello.');
+    h.fake.always({ text: 'Hi.' });
+    const id = (await speak()).headers.get('x-turminder-conversation')!;
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    await client.hello(['chat']);
+    client.send('models.list', { conversation_id: id });
+    const listed = (await client.next('models.list.result')).payload.endpoints as {
+      name: string;
+      serves_this_conversation: boolean;
+    }[];
+    expect(listed.filter((e) => e.serves_this_conversation).map((e) => e.name)).toEqual([
+      'tooled',
+    ]);
+    client.close();
+  });
+
+  it('lets the conversation overrides beat routes.voice', async () => {
+    await bootVoice({
+      efforts: ['low', 'medium', 'xhigh'],
+      chat: [QUICK],
+      routes: { voice: { endpoint: 'quick', effort: 'medium' } },
+    });
+    speech.script('First.', 'Second.');
+    h.fake.always({ text: 'Okay then.' });
+    const first = await speak();
+    const id = first.headers.get('x-turminder-conversation')!;
+    h.service.repos.conversations.setModelOverride(id, 'main');
+    h.service.repos.conversations.setEffortOverride(id, 'xhigh');
+    h.fake.requests.length = 0;
+    const before = llmRows().length;
+    await speak();
+    expect(
+      llmRows()
+        .slice(before)
+        .find((r) => r.purpose === 'voice'),
+    ).toMatchObject({
+      endpoint: 'main',
+      resolved_by: 'override',
+    });
+    expect(voiceCompletion('main').body.reasoning_effort).toBe('xhigh');
   });
 
   it('speaks a lone short answer at done', async () => {
@@ -665,8 +948,12 @@ function scriptDir(): string {
 }
 
 describe('GET /api/voice/preview (§33.5, App. E)', () => {
-  async function preview(voice: string | null, token = h.token): Promise<VoiceResponse> {
-    const q = voice === null ? '' : `?voice=${encodeURIComponent(voice)}`;
+  async function preview(
+    voice: string | null,
+    token = h.token,
+    extra = '',
+  ): Promise<VoiceResponse> {
+    const q = (voice === null ? '' : `?voice=${encodeURIComponent(voice)}`) + extra;
     const res = await fetch(`${h.baseUrl}/api/voice/preview${q}`, {
       headers: { authorization: `Bearer ${token}` },
     });
@@ -769,5 +1056,46 @@ describe('GET /api/voice/preview (§33.5, App. E)', () => {
     // One round of route-probing, not two.
     expect(listings.length).toBeGreaterThan(0);
     expect(listings.filter((r) => r.path.endsWith('/audio/speech/voices')).length).toBe(1);
+  });
+
+  it("sends speed only when set: the entry's, or the query's over it", async () => {
+    clearVoiceCache();
+    await bootVoice();
+    expect((await preview('nova')).status).toBe(200);
+    // Negative: no `speed` on the entry and none asked for means no field.
+    expect('speed' in speech.requests.at(-1)!.json).toBe(false);
+
+    await speech.stop();
+    await h.cleanup();
+    clearVoiceCache();
+    await bootVoice({ ttsSpeed: 1.25 });
+    expect((await preview('nova')).status).toBe(200);
+    expect(speech.requests.at(-1)!.json.speed).toBe(1.25);
+    expect((await preview('nova', h.token, '&speed=1.5')).status).toBe(200);
+    expect(speech.requests.at(-1)!.json.speed).toBe(1.5);
+  });
+
+  it('refuses a speed outside 0.25 to 4 or not a number', async () => {
+    clearVoiceCache();
+    await bootVoice();
+    for (const bad of ['9', '0.1', 'fast', '']) {
+      const before = speech.requests.length;
+      const res = await preview('nova', h.token, `&speed=${bad}`);
+      expect(res.status, bad).toBe(400);
+      expect(res.json.error).toBe('bad_request');
+      expect(speech.requests.length, bad).toBe(before);
+    }
+  });
+
+  it("speaks a spoken turn at the entry's speed, and at none without one", async () => {
+    await bootVoice({ ttsSpeed: 1.25 });
+    speech.script('Say something short.');
+    h.fake.always({ text: 'Right.' });
+    await speak();
+    const spoke = speech.requests.filter(
+      (r) => r.path.endsWith('/audio/speech') && r.json?.input,
+    );
+    expect(spoke.length).toBeGreaterThan(0);
+    expect(spoke.every((r) => r.json.speed === 1.25)).toBe(true);
   });
 });

@@ -216,6 +216,89 @@ describe('ModelRouter.resolve — the §10.6 order (M2)', () => {
   it('DEFAULT_ROUTES has an entry for every routable purpose', () => {
     for (const purpose of ROUTABLE_PURPOSES) expect(DEFAULT_ROUTES).toHaveProperty(purpose);
     expect(DEFAULT_ROUTES.embedding).toBeNull();
+    // A voice turn is a chat turn until someone says otherwise (§10.6).
+    expect(DEFAULT_ROUTES.voice).toEqual(DEFAULT_ROUTES.chat);
+  });
+});
+
+describe('the voice purpose (§10.6, §33.1)', () => {
+  const FOUR = {
+    endpoints: [
+      { name: 'quick', url: 'http://a/v1', classes: ['fast'], caps: ['json', 'tools'] },
+      { name: 'big', url: 'http://b/v1', classes: ['best'], caps: ['json', 'tools'] },
+      { name: 'blind', url: 'http://c/v1', classes: ['fast', 'best'], caps: [] },
+      { name: 'emb', url: 'http://d', kind: 'embedding' },
+    ],
+  };
+
+  it('is a routable purpose', () => {
+    expect(ROUTABLE_PURPOSES).toContain('voice');
+  });
+
+  it('resolves like chat with no routes at all, and says the kind default decided', () => {
+    const r = router(FOUR);
+    expect(r.resolve({ purpose: 'voice' })).toMatchObject({
+      resolved_by: 'kind_default',
+      endpoint: { name: 'big' },
+      requested_class: 'best',
+    });
+    expect(r.voiceEffort()).toBeUndefined();
+  });
+
+  it('follows routes.chat when there is no routes.voice, and says a route decided', () => {
+    const r = router({ ...FOUR, routes: { chat: { endpoint: 'quick' } } });
+    expect(r.resolve({ purpose: 'voice' })).toMatchObject({
+      resolved_by: 'route',
+      endpoint: { name: 'quick' },
+    });
+  });
+
+  it('takes its own route over chat’s, and exposes the configured effort', () => {
+    const r = router({
+      ...FOUR,
+      routes: { chat: { class: 'best' }, voice: { endpoint: 'quick', effort: 'medium' } },
+    });
+    expect(r.resolve({ purpose: 'voice' })).toMatchObject({
+      resolved_by: 'route',
+      endpoint: { name: 'quick' },
+    });
+    expect(r.resolve({ purpose: 'chat' }).endpoint.name).toBe('big');
+    expect(r.voiceEffort()).toBe('medium');
+  });
+
+  it('lets the conversation override beat routes.voice', () => {
+    const r = router({ ...FOUR, routes: { voice: { endpoint: 'quick', effort: 'none' } } });
+    expect(
+      r.resolve({ purpose: 'voice', pin: { endpoint: 'blind', by: 'override' } }),
+    ).toMatchObject({ resolved_by: 'override', endpoint: { name: 'blind' } });
+  });
+
+  it('accepts routes.voice as a class or an endpoint, with or without effort', () => {
+    for (const voice of [
+      { class: 'fast' },
+      { endpoint: 'quick' },
+      { class: 'best', effort: 'low' },
+      { endpoint: 'quick', effort: 'none' },
+    ]) {
+      expect(parses({ ...FOUR, routes: { voice } }), JSON.stringify(voice)).toBe(true);
+    }
+  });
+
+  it('refuses an unknown effort, an extra key, and effort on any other route', () => {
+    expect(parses({ ...FOUR, routes: { voice: { endpoint: 'quick', effort: 'max' } } })).toBe(
+      false,
+    );
+    expect(
+      parses({ ...FOUR, routes: { voice: { endpoint: 'quick', effort: 'low', extra: 1 } } }),
+    ).toBe(false);
+    for (const purpose of ROUTABLE_PURPOSES) {
+      if (purpose === 'voice') continue;
+      const route =
+        purpose === 'embedding' || purpose === 'stt' || purpose === 'tts'
+          ? { endpoint: 'emb', effort: 'low' }
+          : { class: 'fast', effort: 'low' };
+      expect(parses({ ...FOUR, routes: { [purpose]: route } }), purpose).toBe(false);
+    }
   });
 });
 

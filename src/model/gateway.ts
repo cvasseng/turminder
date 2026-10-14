@@ -265,6 +265,8 @@ export interface SpeakRequest {
    * yet, without writing anything anywhere.
    */
   voice?: string;
+  /** Override the endpoint's configured speed for this call only (the preview). */
+  speed?: number;
   priority: Priority;
   trace?: TraceSink;
   abortSignal?: AbortSignal;
@@ -667,6 +669,7 @@ export class ModelGateway {
             input: req.text,
             ...((req.voice ?? ep.voice) ? { voice: req.voice ?? ep.voice } : {}),
             response_format: 'wav',
+            ...((req.speed ?? ep.speed) !== undefined ? { speed: req.speed ?? ep.speed } : {}),
           }),
           ...(req.abortSignal ? { signal: req.abortSignal } : {}),
         });

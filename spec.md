@@ -1146,8 +1146,8 @@ Which model serves which run is currently decided correctly and
 invisibly. Both halves get fixed: the decision becomes **inspectable**,
 and for chat, **overridable**.
 
-**Purpose — who is asking.** Every call names a `purpose`: `chat`, `handler`,
-`ingress`, `distill`, `title`, `memory`, `embedding`, `stt`, `tts`, plus the
+**Purpose — who is asking.** Every call names a `purpose`: `chat`, `voice`,
+`handler`, `ingress`, `distill`, `title`, `memory`, `embedding`, `stt`, `tts`, plus the
 non-routable `probe`. The vocabulary is closed and lives in code (`src/model/routes.ts`,
 `ROUTABLE_PURPOSES`) — there is no second copy, and `turminder models`
 (below) derives its printed table from that same list plus the live config,
@@ -1158,7 +1158,7 @@ one-endpoint router before any routing config exists to read, so
 
 **The resolution order, normative** (`ModelRouter.resolve`):
 
-1. **Conversation override** (chat runs only): the conversation's
+1. **Conversation override** (chat and voice runs only): the conversation's
    `model_override` (C) names an endpoint; it wins absolutely — over
    class and over capability filtering. The user forcing a model IS the
    confirmation (the device-token precedent); the selector labels
@@ -1172,12 +1172,16 @@ one-endpoint router before any routing config exists to read, so
    exclusive with `endpoint`, load error otherwise).
 3. **Routes**, then the kind-default table. `routes.<purpose>` in G.2, keyed
    by purpose, is either `{class: fast|best}` or `{endpoint: <name>}` (an
-   `embedding` route accepts `{endpoint}` only). Configured routes beat the
+   `embedding` route accepts `{endpoint}` only). The `voice` route alone
+   may also carry `effort: none|low|medium|high|xhigh` — the reasoning
+   level spoken turns run at (§33.1); no other route takes one, because no
+   other purpose has a person waiting out loud. Configured routes beat the
    kind-default table below, which now reads:
 
    | Purpose | Default |
    |---|---|
    | `chat` | `best` |
+   | `voice` | whatever `chat` resolves to — `routes.chat`, then `best`; a voice turn is a chat turn until someone says otherwise |
    | `handler` | `fast` |
    | `ingress` | `fast` |
    | `distill` | `best` (background priority makes the latency free; the
@@ -1212,7 +1216,9 @@ answer this?" is a query, never archaeology.
 configured, the chat UI shows a model selector — an embedding endpoint never
 appears here, in `conversation.model`, or in a handler's `endpoint:` pin
 (§10.1). `models.list` (D.1) returns the chat endpoints with classes, caps,
-pricing, and which would serve this conversation now; `conversation.model`
+pricing, and which would serve this conversation now (resolved with the
+conversation's own purpose — `voice` for a voice conversation, so the
+selector and the effort control check the model that actually answers it); `conversation.model`
 (D.1) sets or clears the override, persisted on the conversation row — it
 survives reconnects and restarts. An override naming an endpoint that has
 since left models.yaml, or that is no longer `kind: chat`, is cleared on
@@ -1254,9 +1260,13 @@ and llama.cpp want `{"chat_template_kwargs": {"enable_thinking": false}}`).
 The probe for `none` is a call that must come back with **zero** reasoning
 content; an endpoint whose knob does not actually stop the thinking is not
 tagged with it. Still a request parameter, still no prompt change, still
-cache-safe. A voice conversation (§33.1) pins `none` when its serving
-endpoint declares it, and otherwise the **lowest level the endpoint does
-declare** (in `none < low < medium < high < xhigh` order); an endpoint that
+cache-safe. A voice conversation (§33.1) takes, in order: the
+conversation's own `effort_override`; then `routes.voice.effort` when the
+endpoint that resolved declares it (a configured level it does not declare
+is logged at `warn` once per endpoint per process and skipped, never sent
+unguessed);
+then `none` when its serving endpoint declares it, and otherwise the
+**lowest level the endpoint does declare** (in `none < low < medium < high < xhigh` order); an endpoint that
 declares no levels gets nothing sent. A declared level is not a guess, and
 the endpoint's default is usually its most expensive: the reference
 endpoint, declaring `low/medium/xhigh`, spent 9–10 s thinking before the
@@ -1351,7 +1361,9 @@ audio, and both are entries in `models.yaml` (G.2) routed by purpose
 endpoint of that kind). Neither is welded to a product: the wire dialect is
 the **OpenAI audio API** — `POST <url>/audio/transcriptions` (multipart
 `file` + `model`, optional `language`) and `POST <url>/audio/speech`
-(`{model, input, voice, response_format: "wav"}`) — which Speaches,
+(`{model, input, voice, response_format: "wav"}`, plus `speed` when the
+`tts` entry sets one — 0.25–4.0, the OpenAI audio parameter, absent means
+the server's own pace) — which Speaches,
 openedai-speech, whisper.cpp's server, OpenAI and Groq all speak, so
 swapping a local whisper for a hosted transcriber is a URL and a key.
 (Christer, 2026-08-30.)
@@ -6180,12 +6192,16 @@ concern. (Christer, 2026-08-29/30.)
   readable, searchable (§25) and distilled (§8.2) like everything else.
   Only the user closes it (§9).
 - **Voice conversations speak differently.** The `chat` base prompt gains
-  the `{{voice}}` fragment (H.5) — plain speech, one or two sentences, no
-  markdown, lists, links or embeds, say when you used a tool — for the
+  the `{{voice}}` fragment (H.5) — plain speech, one sentence where one will
+  do and two at most, no preamble and no restating the question, offer the
+  rest rather than say it, no markdown, lists, links or embeds, say when you
+  used a tool — for the
   life of the conversation, so the system prompt stays byte-stable and the
-  prefix cache holds (§20.5). Effort pins `none` where the serving endpoint
-  declares it, else its lowest declared level (§10.6). Routing is otherwise the `chat` route; a voice
-  conversation may carry a model override like any other.
+  prefix cache holds (§20.5). Its runs have purpose `voice` (§10.6):
+  `routes.voice` picks the model and its `effort` the reasoning level, and
+  with no `routes.voice` a spoken turn goes wherever `chat` goes and pins
+  `none`, else the endpoint's lowest declared level. A voice conversation
+  may carry a model or effort override like any other, and it wins.
 - **Nothing about tools changes.** The voice turn has the chat grant; the
   tiers and confirms of §11.3 apply. A `confirm` raised by a voice turn is
   delivered and *spoken* (§33.3) but **never approved by voice** in v1 —
@@ -6296,8 +6312,39 @@ openedai-speech for Speaches leaves `voice: alloy` behind and Kokoro has no
 broken setting straight back (Christer, 2026-08-31) — with a **preview** button beside it
 that plays `GET /api/voice/preview?voice=<name>` (App. E): the fixed
 sentence of App. A in that voice, through the same `tts` route, traced and
-priced like any speech call. Submit writes both entries in `models.yaml`
-through the templates' one writer and reloads; cancel writes nothing.
+priced like any speech call. The same form carries the two choices that
+decide how fast a spoken answer starts (Christer, 2026-10-14): **`model`**,
+a select whose options are *Same as chat*, *Fast models* and *Best models*
+(the two classes), then every `chat`-kind endpoint by name — prefilled from
+`routes.voice`: absent is *Same as chat*; a route with an `effort` that
+otherwise equals `routes.chat` as written (an absent `routes.chat` equals
+nothing) is *Same as chat* with that level (the
+shape *Same as chat* plus a level writes); any other `{class}` route is
+that class and any other `{endpoint}` route is that endpoint — so a
+`routes.voice` without an effort is never read as *Same as chat*, and
+submitting it untouched keeps it rather than deleting it: every route
+the form can write it can also show, and an untouched submit writes back
+what was there; and
+**`reasoning`**, a select of *Fastest available* then `none`, `low`,
+`medium`, `high`, `xhigh` (prefilled from `routes.voice.effort`, else
+*Fastest available*), and **`speed`**, a select of `0.75`, `1.0`, `1.1`,
+`1.25`, `1.5` (prefilled from the `tts` entry's `speed`, else `1.0`; written
+to that entry, `1.0` removing the key; a speed already in the file that is not
+one of these joins the list, so an untouched submit keeps it) — the pace the
+synthesiser reads at.
+A level the chosen model — for *Same as chat* or a
+class, the endpoint that route resolves to for a tool-using turn (the
+`tools` cap, as the executor resolves it) — does not declare is refused at
+submit and the form re-asks with "<endpoint> does not offer <level>; it
+offers <its levels>" ("…; it offers no reasoning levels" when it declares
+none), the K-family re-ask, not a silent fallback. *Same as chat*
+with *Fastest available* removes `routes.voice`; *Same as chat* with a
+level writes `routes.voice: {class: <chat's class or endpoint>, effort}`
+copying `routes.chat` (or `{class: best}` when it is absent); a class writes
+`routes.voice: {class: fast|best[, effort]}`; a named model
+writes `routes.voice: {endpoint: <name>[, effort]}`. Submit writes all of
+it in `models.yaml` through the templates' one writer and reloads; cancel
+writes nothing.
 Adding or replacing a speech endpoint is the `speech_endpoint` template
 (§10.9). **Shell-side settings are not reachable from chat** — wake word,
 quiet mode, audio devices and the hotkey are shell state (§28.6, §28.1):
@@ -7372,7 +7419,7 @@ localStorage and uses it for `/ws`.
 | `GET /api/uploads/<id>` | bearer auth; the stored bytes, real Content-Type, inline — transcript re-display (§26.2). Expired/unknown → 404 |
 | `POST /api/voice` | bearer auth; body `audio/wav` (16 kHz mono preferred) up to `voice_max_utterance_s` → `audio/wav`, chunked, produced sentence by sentence (§33.2); response headers `X-Turminder-Conversation` (the voice conversation id) and `X-Turminder-Transcript` (what was heard, RFC 8187-encoded). `413 {error: "too_long"}`, `415 {error: "unsupported_media_type"}`, `422 {error: "nothing_heard"}` (empty, too short, or a silence hallucination — nothing written, no chat run; the transcription itself is traced), `502 {error: "speech_failed"}` when the transcriber or the synthesiser was reachable and failed — an outage, not an answer, and the only one of these that can also happen *after* the 200, where the response is simply cut short because there is no status code left to send, `503 {error: "no_speech_endpoint", kind}` naming the missing kind |
 | `POST /api/speak` | bearer auth; `{delivery_id}` → `audio/wav`, the server-composed spoken form of a delivery (§33.3). `400 {error: "bad_request"}` for a body that is not `{delivery_id}`, `404` unknown, `410 {error: "expired"}`, `502 {error: "speech_failed"}` when the synthesiser was reachable and failed, `503 {error: "no_speech_endpoint", kind: "tts"}`. Takes an id, never free text: the shell is not a text-to-speech proxy |
-| `GET /api/voice/preview?voice=<name>` | bearer auth → `audio/wav`: the App. A preview sentence spoken in that voice by the `tts` route (§33.5). The text is the server's; the voice name is the only input. `400 {error: "bad_request"}` without a `voice`; `400 {error: "unknown_voice"}` when the endpoint lists voices and this is not one — an endpoint that lists none takes whatever name it is given, because absence of a listing is not an empty allowlist; `502 {error: "speech_failed"}`; `503 {error: "no_speech_endpoint", kind: "tts"}` |
+| `GET /api/voice/preview?voice=<name>[&speed=<n>]` | bearer auth → `audio/wav`: the App. A preview sentence spoken in that voice by the `tts` route (§33.5), at `speed` when given (0.25–4.0, else `400 {error: "bad_request"}`), else at the entry's own. The text is the server's; the voice name and an optional speed are the only inputs. `400 {error: "bad_request"}` without a `voice`; `400 {error: "unknown_voice"}` when the endpoint lists voices and this is not one — an endpoint that lists none takes whatever name it is given, because absence of a listing is not an empty allowlist; `502 {error: "speech_failed"}`; `503 {error: "no_speech_endpoint", kind: "tts"}` |
 
 The `/embed*` routes are authenticated by the per-embed scoped token in `t`
 (§22.3.4) and **never** by a device token — the two auth models must not meet.
@@ -7679,7 +7726,7 @@ nothing is close enough to be worth suggesting.
 | `setup.pair_approve` | se | `{code: string, device: string, label?: string}` | `{device, label, approved: true, delivered_to_device: true}` — approves a device that asked to be paired from its own gate (§24.4); the value goes straight to that device and is **never** in the result, the trace, or any persisted turn. `{error: "no_such_request"}` on an unknown or expired code (no row written), `{error: "already_approved"}`, `{error: "device_exists"}` on a name collision or `{error: "bad_device_name"}` on an unusable one (the request survives either, so another name still works). There is deliberately no tool that lists pending requests — the code comes from the human |
 | `setup.pricing` | se | `{endpoint?: string}` | `{submitted: true, endpoint, cost: {in_per_mtok, out_per_mtok, currency}\|null, committed: bool, models_loaded: bool, note}` or `{submitted: false, reason}`; `{error: "unknown_endpoint"\|"no_endpoints"\|"no_conversation"\|"no_run"}`, and `{submitted: true, priced: false, error: "bad_price"}` when the typed figures do not validate — **nothing is written in any error case**. A form round-trip (§19.1), prefilled from the current block so it reads as an edit: three numbers a human types, because three numbers and a currency dictated by a model into a tool call is the anti-telephone problem with money attached. Omitting `endpoint` with more than one configured makes the form lead with a select. Carries an explicit **"no — local or free"** choice that removes the `cost` block, without which a mistyped price is permanent and §10.5's distinction between *free* and *unpriced* is unreachable from the surface that created it. Writes G.2 through the same `writeRaw` + git-commit + `reloadModels()` path the templates use — one writer, not two |
 | `setup.reprobe` | se | `{endpoint: string}` | `{endpoint, model, caps, context_size, probed_model, changed: bool, committed: bool, models_loaded: bool, notes: [...]}` — re-runs the §10.2 capability suite against the model the entry **currently names** and rewrites `caps`, `context_size` and `probed_model` in place (G.2). `classes`, `cost`, `api_key` and any route pointing at the endpoint are untouched: re-measuring a capability is not re-making a decision. A `context_size` the endpoint does not report leaves the configured one standing — hosted providers report none, and deleting a figure somebody set because this run could not see it is re-making a decision too. `changed: false` writes and commits nothing. `{error: "unknown_endpoint"}`, `{error: "not_a_chat_endpoint"}` (an embedding or speech entry declares no caps at all, §10.1), or `{error: "unreachable", detail}` with **nothing written**. The conversational half of `turminder models probe <name>`; for after a hand-edited `model:`, which is how an install ends up running a tool-capable model tagged `caps: []` |
-| `setup.voice` | se | `{}` | `{submitted: true, language, voice, committed: bool, models_loaded: bool}` or `{submitted: false, reason}`; `{error: "no_speech_endpoint", kind}` when there is no `stt` or `tts` endpoint to configure (the answer is the `speech_endpoint` template), `{error: "no_conversation"\|"no_run"}` — one form (§33.5): `language` (select, prefilled from the `stt` entry or the identity locale; `auto` = let the transcriber detect), `voice` (D.5 `voice` type, previewable, prefilled from the `tts` entry, options from the endpoint's voice listing or the OpenAI six). Writes both G.2 entries through `writeRaw` + reload; **nothing is written on cancel or timeout** |
+| `setup.voice` | se | `{}` | `{submitted: true, language, voice, speed, model, reasoning, committed: bool, models_loaded: bool}` (`model` is an endpoint name, `"class:fast"`/`"class:best"`, or `"same_as_chat"`, `reasoning` a level or `"fastest"`) or `{submitted: false, reason}`; `{error: "no_speech_endpoint", kind}` when there is no `stt` or `tts` endpoint to configure (the answer is the `speech_endpoint` template), `{error: "no_conversation"\|"no_run"}` — one form (§33.5): `language` (select, prefilled from the `stt` entry or the identity locale; `auto` = let the transcriber detect), `voice` (D.5 `voice` type, previewable, prefilled from the `tts` entry, options from the endpoint's voice listing or the OpenAI six), `speed` (select, §33.5 — written to the `tts` entry), `model` and `reasoning` (selects, §33.5 — written as `routes.voice`, an undeclared level re-asks). Writes the G.2 entries through `writeRaw` + reload; **nothing is written on cancel or timeout** |
 | `setup.rename` | se | `{name: string, story?: string (a new identity body — the self-description prose; omitted, the old body keeps with whole-word occurrences of the old name swapped for the new)}` | `{name, previous, updated: "config/identity.md", committed: bool, old_name_still_in: [paths], note}` — renames the instance: one validated, committed rewrite of `config/identity.md` (frontmatter `instance_name` + body), then a scan of `config/personality.md` and `memory/*.md` reporting where the old name still appears — the model curates those with its own grants (`memory.update`, prose is judgment) rather than a tool sed-ing curated text. `{error: "not_onboarded"}` before an identity exists; `{error: "same_name"}` when nothing would change. Chat gets it via the default `setup.*` grant — the rename no longer needs onboarding's `config.write`. Connected screens learn the name at `hello`, so they show the new one after their next reconnect |
 | `setup.printers` | se | `{}` | `{submitted: true, action: "added"\|"updated"\|"enabled"\|"disabled"\|"removed", device, label?, can_print?, can_scan?, discovered?: int, activated?: bool, tools?: [...], secret_retained?: true (on removal — the password outlives the record, exactly as §19.6 keeps a credential through deactivation)}` or `{submitted: false, reason}`; `{submitted: true, added\|updated: false, error: "unreachable", message}` when the machine did not answer, and `{error: "no_address"\|"bad_device_name"\|"device_exists"}` — **nothing is written in any of those cases** (§34.6) — plus `{error: "no_conversation"}` when there is no chat to render a form in. The one door for printers and scanners (§34.6): with devices configured it opens on a select of them plus "add a new device"; the add path runs discovery (§34.3) first and offers what it found; the edit path prefills the record and offers save / disable / enable / remove. Writes `config/integrations.yaml` through the same `writeRecord` path activation uses — one writer, not two, and the device list survives deactivation |
 
@@ -8026,6 +8073,8 @@ routes:                            # purpose -> class or endpoint (§10.6). Firs
   title: { class: fast }
   memory: { class: fast }
   embedding: { endpoint: embedding }
+  # voice: { endpoint: fast-local, effort: none }   # optional (§10.6, §33.1): spoken turns' model
+  #                                                 # and reasoning level; absent = as chat
 ```
 
 A pre-this-track file's top-level `embedding:` block heals into a
@@ -8048,6 +8097,7 @@ routed by `routes.stt` / `routes.tts`; a `tts` entry names its `voice`, an
     url: https://tts.example/v1
     model: tts-1
     voice: nb_NO-talesyntese-medium
+    speed: 1.25                                   # optional, 0.25–4.0; absent = the server's pace; set by setup.voice (§33.5)
     cost: { per_kchar: 0.015, currency: USD }
 ```
 

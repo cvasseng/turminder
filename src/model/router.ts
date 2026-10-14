@@ -1,5 +1,6 @@
 import type {
   ModelClass,
+  ModelEffort,
   ModelEndpointKind,
   ModelsYaml,
   Route,
@@ -40,6 +41,7 @@ export class ModelRouter {
       if (e.efforts) ep.efforts = e.efforts;
       if (e.no_think) ep.noThink = e.no_think;
       if (e.voice) ep.voice = e.voice;
+      if (e.speed !== undefined) ep.speed = e.speed;
       if (e.language) ep.language = e.language;
       if (e.cost) {
         // Three prices, one per kind (§10.9); the schema has already refused a
@@ -136,6 +138,16 @@ export class ModelRouter {
   }
 
   /**
+   * The reasoning level `routes.voice` asks spoken turns to run at (§10.6,
+   * §33.1), or undefined. Only a level: whether the endpoint that serves the
+   * turn declares it is the caller's check, because only the caller knows
+   * which endpoint that turned out to be.
+   */
+  voiceEffort(): ModelEffort | undefined {
+    return this.routes.voice?.effort;
+  }
+
+  /**
    * Resolve a selector to the endpoint that serves it, and why (§10.6,
    * normative order):
    *
@@ -143,7 +155,8 @@ export class ModelRouter {
    *    absolutely.
    * 2. `pin.by === 'frontmatter'` — a handler's exact endpoint or class pin.
    * 3. `purpose === 'probe'` — the endpoint being probed; never a route.
-   * 4. `routes[purpose]`, if configured.
+   * 4. `routes[purpose]`, if configured — for `voice`, `routes.chat` when
+   *    `routes.voice` is absent.
    * 5. `DEFAULT_ROUTES[purpose]`, the kind-default table.
    *
    * Within a class (steps 2b/4/5): capability filter, then config order,
@@ -180,7 +193,11 @@ export class ModelRouter {
       return { endpoint: this.checkCaps(ep, wantCaps), resolved_by: 'kind_default' };
     }
 
-    const route = this.routes[sel.purpose];
+    // A voice turn is a chat turn until someone says otherwise (§10.6): with no
+    // `routes.voice` it reads `routes.chat`, and `resolved_by` says which of
+    // the route or the kind default actually decided.
+    const route =
+      this.routes[sel.purpose] ?? (sel.purpose === 'voice' ? this.routes.chat : undefined);
     if (route) return { ...this.applyRoute(route, wantCaps), resolved_by: 'route' };
 
     const fallback = DEFAULT_ROUTES[sel.purpose];

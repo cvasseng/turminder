@@ -16,6 +16,7 @@ import {
 import type { RevealBroker } from '../../../chat/reveals.js';
 import { DEVICE_NAME, DEVICE_NAME_MAX, type DeviceTokens } from '../../../core/tokens.js';
 import type { PairingBroker } from '../../../core/pairing.js';
+import { ModelEffortSchema, type ModelClass } from '../../../core/config-schemas.js';
 import type { ModelRouter } from '../../../model/router.js';
 import { listVoices } from '../../../model/probe.js';
 import type { ToolContext, ToolDefinition } from '../../types.js';
@@ -128,6 +129,68 @@ export const STT_LANGUAGES: string[] = [
  *  nothing is assumed to take (§33.5). */
 export const OPENAI_VOICES: string[] = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'];
 
+/** The `model` select's first option (§33.5): spoken turns go wherever chat
+ *  goes. Reported as `same_as_chat` in the result. */
+export const VOICE_SAME_AS_CHAT = 'Same as chat';
+
+/** The `model` select's class options (§33.5), each written as `{class}` and
+ *  reported as `class:<name>` in the result. */
+export const VOICE_CLASSES: Record<string, ModelClass> = {
+  'Fast models': 'fast',
+  'Best models': 'best',
+};
+
+/** The `reasoning` select's first option (§33.5): no configured level, so the
+ *  §10.6 pin decides — `none` if declared, else the lowest declared level.
+ *  Reported as `fastest` in the result. */
+export const VOICE_FASTEST = 'Fastest available';
+
+/**
+ * Why the chosen model cannot run spoken turns at the chosen level, or null
+ * when it can (§33.5). For *Same as chat* or a class, the endpoint asked is
+ * the one that route resolves to for a tool-using turn — the `tools` cap
+ * first, then without it, as the executor resolves a turn. The K-family
+ * re-ask: the form stays open and says what is on offer, rather than writing
+ * a level the endpoint would never be sent.
+ */
+function voiceLevelRefusal(
+  router: ModelRouter,
+  model: string,
+  reasoning: string,
+): string | null {
+  if (reasoning === VOICE_FASTEST) return null;
+  let endpoint;
+  const cls = VOICE_CLASSES[model];
+  if (model === VOICE_SAME_AS_CHAT || cls) {
+    // A class route resolves exactly like a class pin — capability filter,
+    // then config order — so the pin is how the class is asked about.
+    const sel = cls
+      ? { purpose: 'chat' as const, pin: { class: cls, by: 'frontmatter' as const } }
+      : { purpose: 'chat' as const };
+    try {
+      try {
+        endpoint = router.resolve({ ...sel, caps: ['tools'] }).endpoint;
+      } catch {
+        endpoint = router.resolve(sel).endpoint;
+      }
+    } catch (e) {
+      return errMessage(e);
+    }
+  } else {
+    endpoint = router.byName(model, 'chat');
+    if (!endpoint) return `there is no chat endpoint named "${model}"`;
+  }
+  const offered = endpoint.efforts ?? [];
+  if (offered.some((e) => e === reasoning)) return null;
+  return (
+    `${endpoint.name} does not offer ${reasoning}; it offers ` +
+    (offered.length ? offered.join(', ') : 'no reasoning levels')
+  );
+}
+
+/** The `speed` select's options (§33.5); `1.0` is the absence of the key. */
+export const VOICE_SPEEDS: string[] = ['0.75', '1.0', '1.1', '1.25', '1.5'];
+
 /** `"nb — Norwegian Bokmål"` → `nb`. */
 function languageCode(option: string): string {
   return (option.split('—')[0] ?? option).trim() || 'auto';
@@ -145,6 +208,7 @@ interface SpeechEntry {
   name: string;
   language?: string;
   voice?: string;
+  speed?: number;
 }
 
 /** The subset of FieldSpec an agent may supply or override (App. F.9, D.5). */
@@ -1126,9 +1190,10 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
     {
       name: 'setup.voice',
       description:
-        'Set the language the assistant listens for and the voice it speaks with. Opens ' +
-        'one form: the user picks, and can hear each candidate voice before choosing. Use ' +
-        'when asked to speak a different language or sound different.',
+        'Set the language the assistant listens for, the voice it speaks with, how fast it ' +
+        'speaks, and the model and reasoning level spoken turns use. Opens one form: the user picks, and can hear ' +
+        'each candidate voice before choosing. Use when asked to speak a different language, ' +
+        'sound different, or answer out loud faster or with another model.',
       tier: 'se',
       awaitsHuman: () => deps.config.settings.formTimeoutS,
       args: z.strictObject({}),
@@ -1196,6 +1261,52 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           : [...new Set([currentVoice, ...offered])];
         const name = deps.config.identity()?.frontmatter.instance_name ?? 'Turminder';
 
+        // What spoken turns run on (§33.5): prefilled from `routes.voice`, else
+        // *Same as chat* and *Fastest available* — the behaviour with no route.
+        const routes =
+          doc.routes && typeof doc.routes === 'object' && !Array.isArray(doc.routes)
+            ? (doc.routes as Record<string, unknown>)
+            : undefined;
+        const voiceRoute = routes?.voice as
+          { class?: string; endpoint?: string; effort?: string } | undefined;
+        const chatRoute = routes?.chat as { class?: string; endpoint?: string } | undefined;
+        const models = [
+          VOICE_SAME_AS_CHAT,
+          ...Object.keys(VOICE_CLASSES),
+          ...router!.chatEndpoints().map((e) => e.name),
+        ];
+        const levels: string[] = [VOICE_FASTEST, ...ModelEffortSchema.options];
+        // Every route the form can write it can also show (§33.5), so an
+        // untouched submit writes back what was there: the effort set aside,
+        // a copy of `routes.chat` *with an effort* (or no route at all) is
+        // *Same as chat*; any other class is that class, any other endpoint
+        // is that endpoint — a bare copy of chat's route reads as itself.
+        const sameAsChat =
+          !voiceRoute ||
+          (voiceRoute.effort !== undefined &&
+            voiceRoute.class === chatRoute?.class &&
+            voiceRoute.endpoint === chatRoute?.endpoint);
+        const classOption = Object.keys(VOICE_CLASSES).find(
+          (k) => VOICE_CLASSES[k] === voiceRoute?.class,
+        );
+        const currentModel = sameAsChat
+          ? VOICE_SAME_AS_CHAT
+          : voiceRoute?.endpoint && models.includes(voiceRoute.endpoint)
+            ? voiceRoute.endpoint
+            : (classOption ?? VOICE_SAME_AS_CHAT);
+        const currentReasoning =
+          voiceRoute?.effort && levels.includes(voiceRoute.effort)
+            ? voiceRoute.effort
+            : VOICE_FASTEST;
+
+        // An off-list speed already in the file stays pickable, so an untouched
+        // submit does not rewrite it.
+        // Matched by value, not by spelling: YAML reads `speed: 1.0` as the
+        // number 1, and "1" beside "1.0" would be one speed offered twice.
+        const listedSpeed = VOICE_SPEEDS.find((v) => Number(v) === (ttsEntry.speed ?? 1));
+        const speedNow = listedSpeed ?? String(ttsEntry.speed);
+        const speeds = listedSpeed ? VOICE_SPEEDS : [...VOICE_SPEEDS, speedNow];
+
         const outcome = await deps.forms.request({
           runId: ctx.runId,
           conversationId: ctx.conversationId,
@@ -1215,7 +1326,38 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
               options: voices,
               value: currentVoice,
             },
+            {
+              name: 'speed',
+              label: 'Speaking speed',
+              type: 'select',
+              options: speeds,
+              value: speedNow,
+            },
+            {
+              name: 'model',
+              label: 'Model for spoken answers',
+              type: 'select',
+              options: models,
+              value: currentModel,
+            },
+            {
+              name: 'reasoning',
+              label: 'Reasoning for spoken answers',
+              type: 'select',
+              options: levels,
+              value: currentReasoning,
+            },
           ],
+          // Checked inside submit (K3): a level the model does not offer keeps
+          // the same form open, saying what it does offer, and writes nothing.
+          validate: (values) => {
+            const refusal = voiceLevelRefusal(
+              router!,
+              String(values.model ?? VOICE_SAME_AS_CHAT),
+              String(values.reasoning ?? VOICE_FASTEST),
+            );
+            if (refusal) throw new FormRejected(refusal);
+          },
           ...(ctx.signal ? { signal: ctx.signal } : {}),
         });
         if (!outcome.submitted) return { submitted: false, reason: outcome.reason };
@@ -1231,20 +1373,65 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
         // transcriber is asked for neither.
         if (language === 'auto') delete nextStt.language;
         else nextStt.language = language;
+        const speed = Number(outcome.values.speed ?? speedNow);
         const nextTts: SpeechEntry = { ...ttsEntry, voice };
+        if (speed === 1 || !Number.isFinite(speed)) delete nextTts.speed;
+        else nextTts.speed = speed;
+
+        // The combinations of §33.5. *Same as chat* with *Fastest* is no route
+        // at all; *Same as chat* with a level copies `routes.chat` (or the
+        // `best` it defaults to), so the model still follows chat's choice as
+        // it stands today; a class is a class route; a named model is an
+        // endpoint route.
+        const chosenModel = String(outcome.values.model ?? VOICE_SAME_AS_CHAT);
+        const chosenLevel = String(outcome.values.reasoning ?? VOICE_FASTEST);
+        const chosenClass = VOICE_CLASSES[chosenModel];
+        const model =
+          chosenModel === VOICE_SAME_AS_CHAT
+            ? 'same_as_chat'
+            : chosenClass
+              ? `class:${chosenClass}`
+              : chosenModel;
+        const reasoning = chosenLevel === VOICE_FASTEST ? 'fastest' : chosenLevel;
+        const effortPart = reasoning === 'fastest' ? {} : { effort: reasoning };
+        const nextRoutes: Record<string, unknown> = { ...(routes ?? {}) };
+        if (model === 'same_as_chat' && reasoning === 'fastest') {
+          delete nextRoutes.voice;
+        } else if (model === 'same_as_chat') {
+          nextRoutes.voice = { ...(chatRoute ?? { class: 'best' }), effort: reasoning };
+        } else if (chosenClass) {
+          nextRoutes.voice = { class: chosenClass, ...effortPart };
+        } else {
+          nextRoutes.voice = { endpoint: model, ...effortPart };
+        }
+        const nextDoc: Record<string, unknown> = {
+          ...doc,
+          endpoints: upsertByName(upsertByName(endpoints, nextStt), nextTts),
+        };
+        if (Object.keys(nextRoutes).length) nextDoc.routes = nextRoutes;
+        else if (routes?.voice) delete nextDoc.routes;
 
         const committed = writeRaw(
           deps.home,
           'config/models.yaml',
-          {
-            ...doc,
-            endpoints: upsertByName(upsertByName(endpoints, nextStt), nextTts),
-          },
-          `setup: voice language ${language}, voice ${voice}`,
+          nextDoc,
+          `setup: voice language ${language}, voice ${voice}, speed ${speed === 1 ? '1.0' : speed}, model ${model}, reasoning ${reasoning}`,
         );
         const loaded = deps.reloadModels();
-        l.info({ language, voice, committed, loaded }, 'voice configuration written');
-        return { submitted: true, language, voice, committed, models_loaded: loaded };
+        l.info(
+          { language, voice, speed, model, reasoning, committed, loaded },
+          'voice configuration written',
+        );
+        return {
+          submitted: true,
+          language,
+          voice,
+          speed,
+          model,
+          reasoning,
+          committed,
+          models_loaded: loaded,
+        };
       },
     },
     /*

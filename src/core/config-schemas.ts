@@ -324,6 +324,8 @@ export const ModelEndpointSchema = z
     cost: ModelCostSchema.optional(),
     /** The voice a `tts` endpoint speaks with (§33.5, G.2); set by `setup.voice`. */
     voice: z.string().min(1).optional(),
+    /** How fast a `tts` endpoint reads (§10.9, G.2): the OpenAI audio `speed`. Absent = the server's own pace. */
+    speed: z.number().min(0.25).max(4).optional(),
     /**
      * The language an `stt` endpoint is asked to transcribe (§10.9, G.2). Absent
      * means the G.3 `locale`; `auto` means let the transcriber detect, i.e. the
@@ -373,6 +375,13 @@ export const ModelEndpointSchema = z
         code: 'custom',
         path: ['voice'],
         message: `only a tts endpoint names a voice (this one is kind: ${e.kind})`,
+      });
+    }
+    if (e.speed !== undefined && e.kind !== 'tts') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['speed'],
+        message: `only a tts endpoint names a speed (this one is kind: ${e.kind})`,
       });
     }
     if (e.language !== undefined && e.kind !== 'stt') {
@@ -437,6 +446,7 @@ export function tagFreshness(e: {
  */
 export const ROUTABLE_PURPOSES = [
   'chat',
+  'voice',
   'handler',
   'ingress',
   'distill',
@@ -457,12 +467,25 @@ export const RouteSchema = z.union([
 ]);
 export type Route = z.infer<typeof RouteSchema>;
 
+/**
+ * `routes.voice` (§10.6, §33.1): a route like any other, plus the reasoning
+ * level spoken turns run at. Only this route takes `effort` — no other purpose
+ * has a person waiting out loud — and the strict objects make that a load
+ * error everywhere else rather than a key quietly ignored.
+ */
+export const VoiceRouteSchema = z.union([
+  z.strictObject({ class: ModelClassSchema, effort: ModelEffortSchema.optional() }),
+  z.strictObject({ endpoint: z.string().min(1), effort: ModelEffortSchema.optional() }),
+]);
+export type VoiceRoute = z.infer<typeof VoiceRouteSchema>;
+
 /** `routes.<purpose>` (G.2, §10.6). Keys are exactly `ROUTABLE_PURPOSES`;
  *  `embedding`, `stt` and `tts` accept `{endpoint}` only — there is no class to
  *  route a non-chat kind by. */
 const EndpointRouteSchema = z.strictObject({ endpoint: z.string().min(1) });
 export const RoutesSchema = z.strictObject({
   chat: RouteSchema.optional(),
+  voice: VoiceRouteSchema.optional(),
   handler: RouteSchema.optional(),
   ingress: RouteSchema.optional(),
   distill: RouteSchema.optional(),

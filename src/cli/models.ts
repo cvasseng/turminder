@@ -126,7 +126,10 @@ export function registerModelsCommand(program: Command): void {
           );
           continue;
         }
-        const configured = models.routes?.[purpose];
+        // With no `routes.voice`, voice goes wherever `chat` goes (§10.6) — so
+        // `routes.chat` is the configured route it reports, as the router reads it.
+        const configured =
+          models.routes?.[purpose] ?? (purpose === 'voice' ? models.routes?.chat : undefined);
         const route = configured ?? DEFAULT_ROUTES[purpose];
         const selector = route
           ? 'class' in route

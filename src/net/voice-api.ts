@@ -75,6 +75,17 @@ export class VoiceRoutes {
     if (!wanted) {
       return json(res, 400, { error: 'bad_request', message: 'voice is required' });
     }
+    let speed: number | undefined;
+    const rawSpeed = url.searchParams.get('speed');
+    if (rawSpeed !== null) {
+      speed = rawSpeed.trim() === '' ? NaN : Number(rawSpeed);
+      if (!Number.isFinite(speed) || speed < 0.25 || speed > 4) {
+        return json(res, 400, {
+          error: 'bad_request',
+          message: 'speed must be a number from 0.25 to 4',
+        });
+      }
+    }
     const gateway = this.service.modelStack?.gateway;
     const endpoint = gateway?.router.speech('tts');
     if (!gateway || !endpoint) {
@@ -94,7 +105,7 @@ export class VoiceRoutes {
         message: `${endpoint.name} does not offer a voice called "${wanted}"`,
       });
     }
-    await this.synthesise(res, previewSentence(this.instanceName()), gateway, wanted);
+    await this.synthesise(res, previewSentence(this.instanceName()), gateway, wanted, speed);
   }
 
   private instanceName(): string {
@@ -109,12 +120,14 @@ export class VoiceRoutes {
     text: string,
     gateway: NonNullable<Service['modelStack']>['gateway'],
     voice?: string,
+    speed?: number,
   ): Promise<void> {
     let spoken;
     try {
       spoken = await gateway.speak({
         text,
         ...(voice ? { voice } : {}),
+        ...(speed !== undefined ? { speed } : {}),
         priority: 'interactive',
         trace: this.service.repos.trace.sink({ runId: null, eventId: null }),
       });

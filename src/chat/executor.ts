@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { errMessage, UserFacingError } from '../core/errors.js';
 import { log } from '../core/logger.js';
 import type { Config } from '../core/config.js';
+import { ModelEffortSchema } from '../core/config-schemas.js';
 import type { BackgroundTasks } from '../core/background.js';
 import type { Repos } from '../db/repos/index.js';
 import type { EventRecord } from '../db/repos/events.js';
@@ -13,6 +14,7 @@ import type {
   ModelEffort,
   ModelSelector,
   Pin,
+  Purpose,
   ResolvedEndpoint,
   RunKind,
 } from '../model/types.js';
@@ -34,8 +36,9 @@ import { suggestTitle } from './title.js';
 
 const l = log('chat');
 
-/** Cheapest first (§10.6). Local: `chat` must not import an integration (App. I). */
-const VOICE_EFFORT_ORDER: readonly ModelEffort[] = ['none', 'low', 'medium', 'high', 'xhigh'];
+/** Cheapest first (§10.6): the schema's own enum order, `none < low < medium <
+ *  high < xhigh`, so there is no second copy of the vocabulary to drift. */
+const EFFORT_ORDER: readonly ModelEffort[] = ModelEffortSchema.options;
 
 export const ChatMessagePayload = z.object({
   conversation_id: z.string().min(1),
@@ -96,6 +99,10 @@ export interface ChatExecutorDeps {
  * tools, traces — is the same machinery handlers use.
  */
 export class ChatExecutor {
+  /** Endpoints already warned about a `routes.voice.effort` they do not
+   *  declare (§10.6): once per endpoint, not once per spoken turn. */
+  private readonly voiceEffortWarned = new Set<string>();
+
   constructor(private readonly deps: ChatExecutorDeps) {}
 
   /**
@@ -104,10 +111,10 @@ export class ChatExecutor {
    * an override to a blind endpoint must answer "no", not "yes, because the
    * default `best` endpoint can see" (found live, JUDGMENT.md).
    */
-  private canSee(gateway: ChatExecutorDeps['gateway'], pin?: Pin): boolean {
+  private canSee(gateway: ChatExecutorDeps['gateway'], purpose: Purpose, pin?: Pin): boolean {
     try {
       return gateway.router
-        .resolve({ purpose: 'chat', ...(pin ? { pin } : {}) })
+        .resolve({ purpose, ...(pin ? { pin } : {}) })
         .endpoint.caps.includes('vision');
     } catch {
       return false;
@@ -148,8 +155,10 @@ export class ChatExecutor {
     const onboarding = conversation.mode === 'onboarding';
     // A voice conversation is an ordinary chat run with a different mouth
     // (§33.1): same kind, same grant, same tools and confirms — only the
-    // prompt fragment and the effort pin differ.
+    // prompt fragment, the purpose it routes by (`routes.voice`, else
+    // wherever `chat` goes) and the effort pin differ.
     const voice = conversation.mode === 'voice';
+    const purpose: Purpose = voice ? 'voice' : 'chat';
     const kind: RunKind = onboarding ? 'onboarding' : 'chat';
     const runId = repos.runs.create({ kind, eventId: event.id });
     const trace = repos.trace.sink({ eventId: event.id, runId });
@@ -340,7 +349,7 @@ export class ChatExecutor {
      * here, at assembly time, is what keeps them out of every other layer.
      */
     const wantsVision = history.some((t) => t.attachments.length > 0);
-    const visionEndpoint = wantsVision && this.canSee(gateway, pin);
+    const visionEndpoint = wantsVision && this.canSee(gateway, purpose, pin);
     const images: ImageContext | null =
       visionEndpoint && this.deps.uploads
         ? {
@@ -397,7 +406,7 @@ export class ChatExecutor {
      * missing `tools`/`vision` is informed, not gated — the tools (or the
      * images) go quiet rather than the turn failing.
      */
-    let selector: ModelSelector = pin ? { purpose: 'chat', pin } : { purpose: 'chat', caps };
+    let selector: ModelSelector = pin ? { purpose, pin } : { purpose, caps };
     let chosen: ResolvedEndpoint;
     if (pin) {
       chosen = gateway.router.resolve(selector).endpoint;
@@ -409,7 +418,7 @@ export class ChatExecutor {
         // Honest degradation (plan §3b): no tool-capable endpoint means chat
         // without tools, not chat that fails.
         l.warn({ err: e.message }, 'no tool-capable endpoint; running chat without tools');
-        selector = { purpose: 'chat' };
+        selector = { purpose };
         chosen = gateway.router.resolve(selector).endpoint;
       }
     }
@@ -421,36 +430,54 @@ export class ChatExecutor {
      * the serving model never declared is stale in exactly the way a vanished
      * endpoint is, and the parameter must never be sent unguessed.
      */
-    /**
-     * A voice conversation pins the cheapest reasoning its endpoint declares
-     * (§33.1, §10.6): `none` if declared, else the lowest declared level in
-     * `none < low < medium < high < xhigh` order — a model that reasons for
-     * seconds before its first word cannot hold a conversation out loud. An
-     * endpoint declaring no levels gets nothing sent. An explicit
-     * `effort_override` still wins: the human choosing beats the kind.
-     */
-    if (voice && !conversation.effort_override && chosen.efforts?.length) {
-      const lowest = [...chosen.efforts].sort(
-        (a, b) => VOICE_EFFORT_ORDER.indexOf(a) - VOICE_EFFORT_ORDER.indexOf(b),
-      )[0]!;
-      selector = { ...selector, effort: lowest };
-    }
-
     const effort = conversation.effort_override;
+    let overridden = false;
     if (effort) {
       if (chosen.efforts?.some((e) => e === effort)) {
         selector = { ...selector, effort: effort as ModelEffort };
+        overridden = true;
       } else {
         repos.conversations.setEffortOverride(conversation.id, null);
         stream.failed({
           conversationId: conversation.id,
-          message: `${chosen.name} does not offer "${effort}" reasoning — using its own default again`,
+          message: `${chosen.name} does not offer "${effort}" reasoning — back to the usual level`,
         });
         l.warn(
           { conversation: conversation.id, endpoint: chosen.name, effort },
           'stale effort override cleared',
         );
       }
+    }
+
+    /**
+     * A voice conversation without a (live) override picks its reasoning
+     * level in §10.6's order: `routes.voice.effort` when the serving endpoint
+     * declares it — a configured level it does not declare is warned about
+     * once per endpoint and skipped, never sent unguessed — then `none` if
+     * declared, else the lowest declared level in `none < low < medium < high
+     * < xhigh` order. A model that reasons for seconds before its first word
+     * cannot hold a conversation out loud. An endpoint declaring no levels
+     * gets nothing sent.
+     */
+    if (voice && !overridden) {
+      const declared = chosen.efforts ?? [];
+      const configured = gateway.router.voiceEffort();
+      let level: ModelEffort | undefined;
+      if (configured && declared.includes(configured)) {
+        level = configured;
+      } else {
+        if (configured && !this.voiceEffortWarned.has(chosen.name)) {
+          this.voiceEffortWarned.add(chosen.name);
+          l.warn(
+            { endpoint: chosen.name, effort: configured },
+            'routes.voice.effort is not a level this endpoint declares; skipped',
+          );
+        }
+        level = [...declared].sort(
+          (a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b),
+        )[0];
+      }
+      if (level) selector = { ...selector, effort: level };
     }
 
     /**

@@ -141,19 +141,31 @@ export class ChannelSession {
   }
 
   /**
-   * Which endpoint would serve a chat run with this override in place (§10.6):
-   * the pin if there is one, else the `chat → best` kind default. Both model
+   * Which endpoint would serve this conversation's next run with this
+   * override in place (§10.6): the pin if there is one, else what its own
+   * purpose resolves to — `voice` for a voice conversation, so `routes.voice`
+   * is honoured — asked the way the executor asks: a tool-using turn first,
+   * then without the cap when nothing tool-capable qualifies. Both model
    * frames ask the same question, and they must not answer it differently —
    * the selector's label and the effort validation are the same claim.
    */
-  private servingEndpoint(override: string | null): ResolvedEndpoint | null {
+  private servingEndpoint(
+    override: string | null,
+    conversation: { mode: string } | null,
+  ): ResolvedEndpoint | null {
     const router = this.service.modelStack?.router ?? null;
     if (!router) return null;
+    const purpose = conversation?.mode === 'voice' ? 'voice' : 'chat';
     try {
-      return router.resolve({
-        purpose: 'chat',
-        ...(override ? { pin: { endpoint: override, by: 'override' as const } } : {}),
-      }).endpoint;
+      if (override) {
+        return router.resolve({ purpose, pin: { endpoint: override, by: 'override' } })
+          .endpoint;
+      }
+      try {
+        return router.resolve({ purpose, caps: ['tools'] }).endpoint;
+      } catch {
+        return router.resolve({ purpose }).endpoint;
+      }
     } catch {
       return null;
     }
@@ -798,7 +810,7 @@ export class ChannelSession {
         const endpoints = router?.chatEndpoints() ?? [];
         // Which one would serve this conversation right now — the honest
         // answer to "what am I talking to", override or not.
-        const serving = this.servingEndpoint(override)?.name ?? null;
+        const serving = this.servingEndpoint(override, conversation)?.name ?? null;
         // The effective window (§20.11): what the endpoint was observed to
         // serve beats what models.yaml says, because the server said so.
         const gateway = this.service.modelStack?.gateway;
@@ -867,7 +879,7 @@ export class ChannelSession {
           // Against the endpoint that would serve *after* this change: asking
           // one model for a level another one declares is how the parameter
           // ends up on a wire that never asked for it.
-          const serving = this.servingEndpoint(pinned);
+          const serving = this.servingEndpoint(pinned, conversation);
           const declared = serving?.efforts ?? [];
           if (!declared.includes(effort as (typeof declared)[number])) {
             this.fail(
