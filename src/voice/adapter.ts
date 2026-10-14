@@ -260,6 +260,8 @@ export class VoiceAdapter {
   ): ReadableStream<Uint8Array> {
     const { stream, gateway, repos, config } = this.deps;
     const writer = new WavConcatenation();
+    /** `voice.said` frames sent; counts from 0 per response. */
+    let said = 0;
     let buffer = '';
     let runId: string | null = null;
     /** Serialises the TTS calls: sentences must be spoken in the order written. */
@@ -271,7 +273,7 @@ export class VoiceAdapter {
 
     return new ReadableStream<Uint8Array>({
       start: (controller) => {
-        const say = (text: string): void => {
+        const say = (text: string, kind: 'answer' | 'ack' | 'notice' = 'answer'): void => {
           const clean = speakable(text);
           if (!clean) return;
           queue = queue
@@ -284,16 +286,39 @@ export class VoiceAdapter {
               // Before the first delta there is no chat run yet — a spoken
               // failure can arrive that early — so the transcription's run
               // stands in rather than the row going nowhere.
+              const startBytes = writer.pcmBytes;
               const spoken = await gateway.speak({
                 text: clean,
                 priority: 'interactive',
                 trace: repos.trace.sink({ runId: runId ?? fallbackRunId }),
               });
-              for await (const chunk of spoken.stream as unknown as AsyncIterable<Uint8Array>) {
-                const pcm = writer.push(chunk);
-                if (pcm.length) controller.enqueue(pcm);
+              try {
+                for await (const chunk of spoken.stream as unknown as AsyncIterable<Uint8Array>) {
+                  const pcm = writer.push(chunk);
+                  if (pcm.length) controller.enqueue(pcm);
+                }
+              } finally {
+                // However the piece ended — an errored body, a refused format —
+                // the next one starts on a clean RIFF header and a whole frame.
+                writer.endPiece();
               }
-              writer.endPiece();
+              // Our own arithmetic over the bytes written (§33.2): nothing is
+              // asked of the synthesiser. Rounded from the running total, so
+              // each sentence starts exactly where the last one ended.
+              const bytesPerS = writer.bytesPerSecond();
+              if (bytesPerS > 0 && writer.pcmBytes > startBytes) {
+                const from = Math.round((startBytes / bytesPerS) * 1000);
+                const to = Math.round((writer.pcmBytes / bytesPerS) * 1000);
+                stream.voiceSaid({
+                  conversationId,
+                  runId: runId ?? fallbackRunId,
+                  seq: said++,
+                  kind,
+                  text: clean,
+                  audioOffsetMs: from,
+                  audioMs: to - from,
+                });
+              }
             })
             .catch((e: unknown) => {
               l.warn({ err: String(e) }, 'speech failed mid-reply');
@@ -309,7 +334,7 @@ export class VoiceAdapter {
             ? setTimeout(() => {
                 if (finished || acknowledged) return;
                 acknowledged = true;
-                say(pick(ACKNOWLEDGEMENTS));
+                say(pick(ACKNOWLEDGEMENTS), 'ack');
               }, after)
             : null;
         const stopWaiting = (): void => {
@@ -359,7 +384,7 @@ export class VoiceAdapter {
             // The run is suspended until a human answers on a screen, which
             // may be an hour (App. A). Say so and hang up (§33.2).
             buffer = '';
-            say(CONFIRM_SENTENCE);
+            say(CONFIRM_SENTENCE, 'notice');
             finish();
           },
           done: (e) => {
@@ -372,7 +397,7 @@ export class VoiceAdapter {
           failed: (e) => {
             if (e.conversationId !== conversationId || finished) return;
             buffer = '';
-            say(FAILURE_SENTENCE);
+            say(FAILURE_SENTENCE, 'notice');
             finish();
           },
         });
@@ -442,10 +467,27 @@ class WavConcatenation {
   /** Bytes of the current piece not yet past its own header. */
   private pending: Buffer = Buffer.alloc(0);
   private headerSkipped = false;
+  /** Sample bytes handed out so far, the stream's own header excluded — the
+   *  clock `voice.said` offsets are read off (§33.2). */
+  pcmBytes = 0;
+  /** Samples past the last whole frame; held back so a piece cut off on an
+   *  odd byte cannot shift every sample after it. Dropped at `endPiece`. */
+  private tail: Buffer = Buffer.alloc(0);
+
+  /** Only whole sample frames leave; the remainder waits for the next chunk. */
+  private align(data: Uint8Array): Buffer {
+    const f = this.format!;
+    const frame = Math.max(1, f.channels * (f.bitsPerSample / 8));
+    const all = this.tail.length ? Buffer.concat([this.tail, data]) : Buffer.from(data);
+    const whole = all.length - (all.length % frame);
+    this.tail = Buffer.from(all.subarray(whole));
+    this.pcmBytes += whole;
+    return all.subarray(0, whole);
+  }
 
   /** Feed one chunk of one piece; returns the bytes to write to the response. */
   push(chunk: Uint8Array): Uint8Array {
-    if (this.headerSkipped) return chunk;
+    if (this.headerSkipped) return this.align(chunk);
     this.pending = Buffer.concat([this.pending, Buffer.from(chunk)]);
     const info = readWavHeader(this.pending);
     // A RIFF header can be longer than 44 bytes (a `LIST` chunk before `data`),
@@ -474,15 +516,22 @@ class WavConcatenation {
       out.push(streamingWavHeader(this.format));
     }
     this.headerSkipped = true;
-    out.push(this.pending.subarray(info.dataOffset));
+    out.push(this.align(this.pending.subarray(info.dataOffset)));
     this.pending = Buffer.alloc(0);
     return out.length === 1 ? out[0]! : Buffer.concat(out);
+  }
+
+  /** Bytes of PCM per second of audio; 0 until a piece has been seen. */
+  bytesPerSecond(): number {
+    const f = this.format;
+    return f ? f.sampleRate * f.channels * (f.bitsPerSample / 8) : 0;
   }
 
   /** This sentence is done; the next chunk starts a new RIFF header. */
   endPiece(): void {
     this.headerSkipped = false;
     this.pending = Buffer.alloc(0);
+    this.tail = Buffer.alloc(0);
   }
 }
 

@@ -103,6 +103,21 @@ export class WsGateway {
           conversation_id: e.conversationId,
           mode: e.mode,
         }),
+      // Device-targeted, not a broadcast (App. D.2 `voice.said`): the words
+      // belong to the one device that is speaking them.
+      voiceSaid: (e) => {
+        const owner = this.service.repos.conversations.get(e.conversationId)?.voice_device;
+        if (!owner) return;
+        this.sendToDevice(owner, 'voice', 'voice.said', {
+          conversation_id: e.conversationId,
+          run_id: e.runId,
+          seq: e.seq,
+          kind: e.kind,
+          text: e.text,
+          audio_offset_ms: e.audioOffsetMs,
+          audio_ms: e.audioMs,
+        });
+      },
     });
 
     // The file panel refreshes on anything the store or the watcher changed.
@@ -201,6 +216,20 @@ export class WsGateway {
   private broadcast(capability: string, type: string, payload: Record<string, unknown>): void {
     for (const c of this.connections) {
       if (c.session.can(capability)) c.session.send(type, payload);
+    }
+  }
+
+  /** Like `broadcast`, but only to one device's sessions. Transient: never outboxed. */
+  private sendToDevice(
+    device: string,
+    capability: string,
+    type: string,
+    payload: Record<string, unknown>,
+  ): void {
+    for (const c of this.connections) {
+      if (c.session.device === device && c.session.can(capability)) {
+        c.session.send(type, payload);
+      }
     }
   }
 

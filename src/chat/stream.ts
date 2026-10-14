@@ -92,6 +92,21 @@ export interface ChatModeChange {
   mode: 'normal' | 'onboarding';
 }
 
+/**
+ * One sentence spoken into a `POST /api/voice` response (§33.2, App. D.2
+ * `voice.said`). Transient and device-targeted: the WS gateway sends it only
+ * to the sessions of the device that owns the conversation.
+ */
+export interface VoiceSaid {
+  conversationId: string;
+  runId: string;
+  seq: number;
+  kind: 'answer' | 'ack' | 'notice';
+  text: string;
+  audioOffsetMs: number;
+  audioMs: number;
+}
+
 export interface ChatStreamEvents {
   delta(e: ChatDelta): void;
   retract(e: ChatRetract): void;
@@ -103,6 +118,7 @@ export interface ChatStreamEvents {
   done(e: ChatDone): void;
   failed(e: ChatFailure): void;
   mode(e: ChatModeChange): void;
+  voiceSaid(e: VoiceSaid): void;
 }
 
 type Listener = Partial<ChatStreamEvents>;
@@ -145,5 +161,8 @@ export class ChatStreamHub implements ChatStreamEvents {
   }
   mode(e: ChatModeChange): void {
     for (const l of this.listeners) l.mode?.(e);
+  }
+  voiceSaid(e: VoiceSaid): void {
+    for (const l of this.listeners) l.voiceSaid?.(e);
   }
 }

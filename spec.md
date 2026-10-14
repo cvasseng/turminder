@@ -6247,7 +6247,11 @@ conversation id in response headers so a client can show what was heard.
    piece, at the second end). Looking only at the *first* end, and
    refusing it for being short, is what held an answer that opened with
    "Sure." until the whole run had finished. What remains at `done` is
-   spoken whatever its length.
+   spoken whatever its length. As each sentence's audio is appended, the
+   adapter sends a `voice.said` frame (App. D.2) to the owning device's
+   `voice` sessions — text, offset and duration — so a device can show the
+   words as they are heard (§28.6). The offsets are the adapter's own
+   arithmetic over the bytes it wrote; nothing is asked of the synthesiser.
 4. **A slow turn says so.** If nothing has been said by
    `voice_acknowledge_after_ms` (App. A) the adapter speaks one short
    acknowledgement — "one moment", rotated from a small set — and the reply
@@ -7238,7 +7242,9 @@ server closes.
 
 `capabilities` values (v1): `"notify.actions"`, `"chat"`, `"forms"`,
 `"voice"`, `"files"` — `voice` marks a device that reads deliveries aloud via
-`POST /api/speak` (§33.3, §28.6); it changes nothing about what it is sent.
+`POST /api/speak` (§33.3, §28.6), and receives `voice.said` (D.2) for the
+voice conversations its device owns; it changes nothing else about what it
+is sent.
 `files` subscribes the device to `files.changed` (D.2): the chat UI's files
 panel declares it, and so does the desktop shell in connect mode, as its
 sync trigger (§28.8).
@@ -7265,6 +7271,7 @@ list when any device acks it.
 | `delivery.missed` | `{deliveries: [{seq, delivery_id, intent: "notify", payload, created_at, expires_at}]}` — the `missed` notifies (§7.1), newest first, at most App. A's 50; sent once, right after `welcome` and the replay, to `chat`-capable devices, and only when non-empty. **One frame, not N `delivery` frames**: a missed row is something to read in the drawer, not a toast, and a page older than this frame ignores it instead of toasting a backlog. Not itself outboxed — a re-derivation over rows, re-sent on every `hello` until each is acked (`ack`, D.1). A payload's `actions` are shown as nothing: their moment has passed |
 | `chat.accepted` / `event.accepted` | as above |
 | `chat.delta` | `{conversation_id, run_id, text}` — transient, never persisted or replayed; a reconnecting client re-fetches via `chat.history` |
+| `voice.said` | `{conversation_id, run_id, seq, kind: "answer"\|"ack"\|"notice", text, audio_offset_ms, audio_ms}` — one per sentence spoken into a `POST /api/voice` response (§33.2, §28.6 *The card shows what is said*), sent the moment that sentence's audio has been appended to the response; only to sessions of the device that owns the conversation (`conversations.voice_device`) and that declared `voice` in `hello`. `seq` counts from 0 per response; `audio_offset_ms` is where the sentence's samples start in the response's audio (header excluded), `audio_ms` how long they run; `text` is exactly what the synthesiser was given (after §33.2's cleaning). `ack` is the acknowledgement line, `notice` the failure or approval sentence. Transient like `chat.delta`: never outboxed, never replayed |
 | `chat.retract` | `{conversation_id, run_id}` — **unsay the turn in flight** (§20.8). The client drops everything it is holding for this run's current assistant message; what replaces it arrives as ordinary `chat.delta`s. No text, because the client's job is to render what it is told rather than work out which characters moved. Transient like `chat.delta`, and safe to miss: a reconnecting client re-fetches the settled turn, which was never anything but clean |
 | `chat.done` | `{conversation_id, turn_seq, run_id}` |
 | `chat.stopped` | `{conversation_id, run_id\|null}` — the reply to `chat.stop` (D.1), to the requesting device; everyone else sees the run end through the ordinary `chat.done`/`chat.error` it causes |

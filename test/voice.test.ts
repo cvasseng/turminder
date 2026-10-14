@@ -6,7 +6,7 @@ import { readWavHeader } from '../src/model/wav.js';
 import { clearVoiceCache } from '../src/model/probe.js';
 import { spokenForm } from '../src/egress/spoken.js';
 import { ACKNOWLEDGEMENTS, isSilenceHallucination, speakable } from '../src/voice/adapter.js';
-import { bootService, TestClient, type ServiceHarness } from './service-harness.js';
+import { bootService, TestClient, type Frame, type ServiceHarness } from './service-harness.js';
 import { tmpDir } from './helpers.js';
 import { FakeSpeech, silenceWav } from './fake-speech.js';
 
@@ -1104,5 +1104,180 @@ describe('GET /api/voice/preview (§33.5, App. E)', () => {
     );
     expect(spoke.length).toBeGreaterThan(0);
     expect(spoke.every((r) => r.json.speed === 1.25)).toBe(true);
+  });
+});
+
+describe('voice.said (§33.2, App. D.2)', () => {
+  const tokenFor = (device: string): string => {
+    const created = h.app.tokens.create(device, {});
+    if ('error' in created) throw new Error('token refused');
+    return created.token;
+  };
+
+  /** The next `n` voice.said frames, waited for rather than assumed. */
+  async function saidFrames(c: TestClient, n: number): Promise<Frame[]> {
+    const out: Frame[] = [];
+    for (let i = 0; i < n; i++) out.push(await c.next('voice.said'));
+    return out;
+  }
+
+  async function listener(token: string, caps: string[]): Promise<TestClient> {
+    const c = await TestClient.connect(h.baseUrl, token);
+    await c.hello(caps);
+    return c;
+  }
+
+  it('sends one frame per sentence, with contiguous offsets over the PCM written', async () => {
+    await bootVoice();
+    speech.script('What is on my calendar today?');
+    speech.speechMs = 400;
+    h.fake.always({ text: 'Nothing until four. Then a call with Sam.' });
+    const owner = await listener(h.token, ['chat', 'voice']);
+
+    const res = await speak();
+    // The HTTP body and the WS are separate sockets: wait for the frames.
+    const frames = await saidFrames(owner, 2);
+    owner.close();
+
+    expect(frames).toHaveLength(2);
+    const [a, b] = frames.map((f) => f.payload);
+    expect(a).toMatchObject({
+      seq: 0,
+      kind: 'answer',
+      text: 'Nothing until four.',
+      audio_offset_ms: 0,
+    });
+    // The synthesiser's own sample count, not a nominal 400.
+    const pieceMs = Math.round(((silenceWav(400).length - 44) / (22_050 * 2)) * 1000);
+    expect(a.audio_ms).toBe(pieceMs);
+    expect(b).toMatchObject({ seq: 1, kind: 'answer', text: 'Then a call with Sam.' });
+    expect(b.audio_offset_ms).toBe(a.audio_offset_ms + a.audio_ms);
+    expect(a.conversation_id).toBe(res.headers.get('x-turminder-conversation'));
+    expect(a.run_id).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+    // Durations are the PCM the response actually carries.
+    const pcmMs = ((res.body.length - 44) / (22_050 * 2)) * 1000;
+    expect(b.audio_offset_ms + b.audio_ms).toBeCloseTo(pcmMs, 0);
+  });
+
+  it('marks the acknowledgement line as ack', async () => {
+    await bootVoice({ config: { voice: { acknowledge_after_ms: 500 } } });
+    speech.script('What is the weather like?');
+    h.fake.always({ text: 'Sunny.', delayMs: 1200 });
+    const owner = await listener(h.token, ['chat', 'voice']);
+    await speak();
+    const frames = (await saidFrames(owner, 2)).map((f) => f.payload);
+    owner.close();
+    expect(frames[0]).toMatchObject({ seq: 0, kind: 'ack', audio_offset_ms: 0 });
+    expect(ACKNOWLEDGEMENTS).toContain(frames[0].text);
+    expect(frames.at(-1)).toMatchObject({ kind: 'answer', text: 'Sunny.' });
+  });
+
+  it('marks a failure sentence as notice', async () => {
+    await bootVoice();
+    speech.script('Break please.');
+    h.fake.always({ text: '' });
+    const owner = await listener(h.token, ['chat', 'voice']);
+    await speak();
+    const frames = (await saidFrames(owner, 1)).map((f) => f.payload);
+    owner.close();
+    expect(frames.at(-1)).toMatchObject({ kind: 'notice', text: 'Sorry, that went wrong.' });
+  });
+
+  it('a piece that errors mid-body leaves the next sentence clean and correctly offset', async () => {
+    await bootVoice();
+    speech.script('Three sentences please.');
+    speech.speechMs = 400;
+    h.fake.always({ text: 'First sentence here. Second sentence here. Third sentence here.' });
+    const gateway = h.service.modelStack!.gateway;
+    const real = gateway.speak.bind(gateway);
+    let call = 0;
+    vi.spyOn(gateway, 'speak').mockImplementation(async (req) => {
+      const out = await real(req);
+      if (++call !== 2) return out;
+      const whole = Buffer.from(await new Response(out.stream as never).arrayBuffer());
+      async function* broken(): AsyncGenerator<Uint8Array> {
+        // The header, then an odd number of sample bytes, then the body dies.
+        yield whole.subarray(0, 44 + 101);
+        throw new Error('body died');
+      }
+      return { ...out, stream: broken() as never };
+    });
+    const owner = await listener(h.token, ['chat', 'voice']);
+    const res = await speak();
+    const frames = (await saidFrames(owner, 2)).map((f) => f.payload);
+    owner.close();
+
+    // The broken piece sends no frame; the third is seq 1 and starts where
+    // the first one ended plus the 100 whole bytes (50 samples) that survived.
+    expect(frames.map((f) => f.text)).toEqual(['First sentence here.', 'Third sentence here.']);
+    const survivedMs = Math.round(((8820 * 2 + 100) / (22_050 * 2)) * 1000);
+    expect(frames[1]).toMatchObject({ seq: 1, audio_offset_ms: survivedMs });
+    // Whole frames only, one RIFF header, and no header bytes inside the PCM.
+    expect((res.body.length - 44) % 2).toBe(0);
+    expect(res.body.length).toBe(44 + 8820 * 2 + 100 + 8820 * 2);
+    expect(res.body.toString('latin1').split('RIFF').length - 1).toBe(1);
+  });
+
+  it('drops a piece in a different format and still plays the ones after it', async () => {
+    await bootVoice();
+    speech.script('Three sentences please.');
+    h.fake.always({ text: 'First sentence here. Second sentence here. Third sentence here.' });
+    const gateway = h.service.modelStack!.gateway;
+    const real = gateway.speak.bind(gateway);
+    let call = 0;
+    vi.spyOn(gateway, 'speak').mockImplementation(async (req) => {
+      const out = await real(req);
+      if (++call !== 2) return out;
+      const odd = silenceWav(400, 16_000);
+      async function* one(): AsyncGenerator<Uint8Array> {
+        yield odd;
+      }
+      return { ...out, stream: one() as never };
+    });
+    const owner = await listener(h.token, ['chat', 'voice']);
+    const res = await speak();
+    const frames = (await saidFrames(owner, 2)).map((f) => f.payload);
+    owner.close();
+    expect(frames.map((f) => f.text)).toEqual(['First sentence here.', 'Third sentence here.']);
+    expect(frames[1].audio_offset_ms).toBe(frames[0].audio_ms);
+    expect(res.body.length).toBe(44 + 8820 * 2 * 2);
+  });
+
+  it('goes only to the owning device, and only to sessions that declared voice', async () => {
+    await bootVoice();
+    speech.script('A question.');
+    h.fake.always({ text: 'Here is one whole answer.' });
+    const owner = await listener(h.token, ['chat', 'voice']);
+    const noVoice = await listener(h.token, ['chat']);
+    const other = await listener(tokenFor('kitchen'), ['chat', 'voice']);
+
+    await speak();
+    await h.service.queue.drain();
+    await new Promise((r) => setTimeout(r, 100));
+
+    expect(owner.of('voice.said')).toHaveLength(1);
+    expect(noVoice.of('voice.said')).toHaveLength(0);
+    expect(other.of('voice.said')).toHaveLength(0);
+    for (const c of [owner, noVoice, other]) c.close();
+  });
+
+  it('is transient: nothing is outboxed or replayed to a later session', async () => {
+    await bootVoice();
+    speech.script('A question.');
+    h.fake.always({ text: 'Here is one whole answer.' });
+    const before = h.app.db.prepare('SELECT COUNT(*) AS n FROM deliveries').get() as {
+      n: number;
+    };
+    await speak();
+    await h.service.queue.drain();
+    const after = h.app.db.prepare('SELECT COUNT(*) AS n FROM deliveries').get() as {
+      n: number;
+    };
+    expect(after.n).toBe(before.n);
+
+    const late = await listener(h.token, ['chat', 'voice']);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(late.of('voice.said')).toHaveLength(0);
+    late.close();
   });
 });

@@ -94,6 +94,7 @@ export const EMITTED_FRAMES = [
   'event.status',
   'calls.list.result',
   'call.made',
+  'voice.said',
   'token.list.result',
   'token.revoked',
   'token.reveal',
