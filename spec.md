@@ -6192,10 +6192,15 @@ concern. (Christer, 2026-08-29/30.)
   readable, searchable (§25) and distilled (§8.2) like everything else.
   Only the user closes it (§9).
 - **Voice conversations speak differently.** The `chat` base prompt gains
-  the `{{voice}}` fragment (H.5) — plain speech, one sentence where one will
-  do and two at most, no preamble and no restating the question, offer the
-  rest rather than say it, no markdown, lists, links or embeds, say when you
-  used a tool — for the
+  the `{{voice}}` fragment (H.5) — plain speech; **lead with the answer in
+  about twenty words**; one sentence where one will do and two at most; for
+  several items, the one that matters most and a count of the rest ("three
+  meetings — the first is the budget meeting at nine"), never the list; no
+  preamble, no restating the question, **no announcing the tools it used**
+  ("I checked your calendar" is the sentence a listener waits through
+  before the answer — the live replies of 2026-10-14 opened that way every
+  time, Christer: "still answering too verbosely"); offer the rest in a few
+  words; no markdown, lists, links or embeds — for the
   life of the conversation, so the system prompt stays byte-stable and the
   prefix cache holds (§20.5). Its runs have purpose `voice` (§10.6):
   `routes.voice` picks the model and its `effort` the reasoning level, and

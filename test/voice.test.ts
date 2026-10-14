@@ -366,11 +366,18 @@ describe('the voice conversation (§33.1)', () => {
     // can land after it, and it carries no tools.
     const answering = () => completions().find((c) => c.body.tools)!;
     const spokenPrompt = answering().body.messages[0].content as string;
+    // Whitespace folded, so a re-wrapped fragment still matches its rules.
+    const folded = spokenPrompt.replace(/\s+/g, ' ');
     expect(spokenPrompt).toContain('You are being heard, not read');
     // The brief-answer rules (§33.1) and the name rule (§28.6), with the
     // plain-speech bullet still there.
-    expect(spokenPrompt).toContain('one sentence where one will do, two at most');
-    expect(spokenPrompt).toContain('do not close with an offer of more help');
+    expect(folded).toContain('Lead with the answer, in about twenty words');
+    expect(folded).toContain('One sentence where one will do, two at most');
+    expect(folded).toContain('a count of the rest, never the list');
+    expect(folded).toContain('do not announce that you used a tool');
+    expect(folded).toContain('do not close with an offer of more help');
+    expect(folded).not.toContain('Say when you used a tool');
+    expect(folded).toContain('Three things tomorrow');
     expect(spokenPrompt).toContain('Do not say your own name aloud');
     expect(spokenPrompt).toContain('No markdown, no headings');
 
