@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "shell-chrome",
+  "description": "The shell's own local pages (§28.2): hear the shell's events and hide their own window. Local origins only — remote content, the service UI included, is granted nothing.",
+  "windows": ["main", "overlay", "quicknote", "enroll"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-hide"
+  ]
+}

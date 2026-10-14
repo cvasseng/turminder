@@ -4718,6 +4718,16 @@ page loads leaves a screen that claims to still be working.
   only on first run, because the box with the GPU is often not the box with the
   microphone, and because a mode chosen once must stay a choice (Christer,
   2026-08-30).
+- **The chrome's permissions are exactly three (normative).** Tauri denies
+  every core-plugin call a page makes unless a capability grants it, and a
+  shell with no capability file is a shell whose pages can call their own
+  commands but cannot hear one event — the overlay rendered the state it
+  asked for at load and nothing after (Christer, 2026-10-14: "stuck on
+  HEARD"). `app/src-tauri/capabilities/shell-chrome.json` grants the local
+  pages of the `main`, `overlay`, `quicknote` and `enroll` windows
+  `core:event:allow-listen`, `core:event:allow-unlisten` and
+  `core:window:allow-hide`, and nothing else. It names no `remote` URLs, so
+  the service UI the main window navigates to is granted nothing.
 - **Auth bootstrap, bundled mode**: on first run the shell invokes the
   sidecar CLI `token create app` (§24.1) — in its own short-lived process,
   *before* the server starts, so the data dir is scaffolded once
