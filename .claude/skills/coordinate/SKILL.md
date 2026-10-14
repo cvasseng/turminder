@@ -145,9 +145,15 @@ shared tree would race on the index and sweep up each other's files.
 - **Stage by name, never in bulk.** `git add -- <the package's FILES>`.
   Never `git add -A`, `.`, or `commit -a`, because the tree carries other
   packages' work and the user's own uncommitted changes. Stage `spec.md`
-  hunk-wise when other packages have edits in it too: write
-  `git diff spec.md` to a patch, keep this package's hunks, and run
-  `git apply --cached`. Check `git diff --cached --stat` before committing.
+  section-wise when other packages have edits in it too — and **never** with
+  `git apply --cached --unidiff-zero` on a filtered `-U0` patch: it has
+  misplaced sections into the wrong § three times. Build the staged blob
+  instead: take `git show HEAD:spec.md`, insert this package's sections
+  with a script, `git hash-object -w` it, and `git update-index --cacheinfo
+  100644,<hash>,spec.md`. Or, simpler when the order of commits allows,
+  commit all of spec.md with the package that lands last. Then check
+  `git diff --cached spec.md` reads as this package's text and nothing
+  else, and after the final commit `git diff spec.md` is empty.
 - **Baseline first.** At the start of a wave, note `git status`. If a file
   a package will own is already dirty with work that isn't part of this
   track, ask the user once before that work rides along in a package
