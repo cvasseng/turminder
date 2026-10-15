@@ -142,7 +142,9 @@ export function accessResult(
       granted: false,
       reason: outcome.submitted ? 'declined' : outcome.reason,
       message:
-        'The user did not grant this. Say what you cannot do because of it, and do not ask again unprompted.',
+        !outcome.submitted && outcome.reason === 'no_form_surface'
+          ? outcome.message
+          : 'The user did not grant this. Say what you cannot do because of it, and do not ask again unprompted.',
     };
   }
   l.info({ patterns: granted.patterns, level: granted.level }, 'tool access granted');

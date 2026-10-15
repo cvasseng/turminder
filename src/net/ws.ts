@@ -37,6 +37,14 @@ export class WsGateway {
 
   attach(server: HttpServer): void {
     server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head));
+    // The live-session half of §19.1's rule: does this device have a session
+    // that declared `forms` right now.
+    this.service.forms.setSurface({
+      deviceHasForms: (device) =>
+        [...this.connections].some(
+          (c) => c.session.device === device && c.session.can('forms'),
+        ),
+    });
     this.unsubscribe = this.service.chat.onStream({
       delta: (e) =>
         this.broadcast('chat', 'chat.delta', {
@@ -142,6 +150,7 @@ export class WsGateway {
     const unsubscribeChat = this.unsubscribe;
     this.unsubscribe = () => {
       unsubscribeChat?.();
+      this.service.forms.setSurface({ deviceHasForms: () => true });
       unsubscribeFiles();
       unsubscribeEmbeds();
       unsubscribeEvents();

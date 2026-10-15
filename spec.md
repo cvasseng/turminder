@@ -2317,6 +2317,33 @@ tool's abort signal (`ToolContext.signal`, carried across MCP as
 config, no commit — because the broker refuses the submit before anything
 is split, and a template effect does not run for a call already given up on.
 
+**A form is raised only where it can be answered (normative; Christer,
+2026-10-15).** A run in a **voice conversation** (§33.1) may raise a form
+only if the device that **sent the message the run is answering** has a
+live session that declared `forms`. The sender is the `chat.message`
+event's `spoken_by` (App. B) — the voice device, written by `POST
+/api/voice`; a typed message has none and is never refused. It is a
+payload key rather than memory so it is in the record, survives a restart,
+and is one fact in one place.
+A tray or wake-word turn is sent by the desktop shell's device, which never
+declares `forms` (§28.6), so the broker refuses at once — before any frame is sent, and without waiting —
+with `{submitted: false, reason: "no_form_surface", message: "this was asked
+by voice on a device with no screen for a form — tell them, in a sentence,
+to do it from the chat window"}`. The message teaches the model the one
+sentence to say; nothing hangs and nothing queues behind it. The check is in
+the broker, keyed by the run's conversation, so every form-raising tool is
+covered by one rule; the tools stay in the model's list (hiding them would
+vary the tool schema per conversation and cost the prefix cache, §20.5).
+Typed conversations, the chat UI's own voice conversations (its device
+declares `forms`), and a message *typed* into a tray-owned voice
+conversation from a browser (the sender is the browser) are unaffected, and
+so is a form with no run (pairing, D.5) or a run with no conversation. In
+every App. F row that lists a form's not-submitted reasons,
+`no_form_surface` is one more, and it alone carries `message` — the other
+reasons keep exactly the shapes those rows give. Before this rule a tray turn's form was broadcast to whichever chat
+window happened to be open — a phone's, possibly — and the spoken turn sat
+silent behind it, with every later utterance queued after it.
+
 ### 19.2 Secrets stay out of band
 
 Secret-typed fields never ride the tool result. The UI submits all values
@@ -6282,8 +6309,8 @@ conversation id in response headers so a client can show what was heard.
    family — a short list in code) → `422 {error: "nothing_heard"}`: nothing
    is written, no run starts. A transcriber hallucinating on silence is not
    a message from the user.
-2. **One `chat.message`** on the device's voice conversation (§33.1), source
-   = the authenticated device, `chat.accepted` semantics as D.1, interactive
+2. **One `chat.message`** on the device's voice conversation (§33.1), with
+   `spoken_by` = the authenticated device (App. B), `chat.accepted` semantics as D.1, interactive
    priority.
 3. **Sentence-chunked speech.** As `chat.delta`s arrive the adapter splits
    on sentence boundaries, sends each sentence to the `tts` route, and
@@ -6324,7 +6351,10 @@ conversation id in response headers so a client can show what was heard.
 5. A run that fails mid-way ends the stream with the spoken sentence
    "Sorry, that went wrong" and the ordinary `chat.error`; a run suspended
    for a `confirm` speaks that it is waiting for approval on a screen, and
-   ends.
+   ends; a run suspended on a **form** (§19.1 — only possible where the
+   device can show it) speaks "I've put a form on your screen for that."
+   (App. A) and ends the same way. The run itself stays suspended until the
+   form is answered, exactly as a typed one would.
 
 ### 33.3 Spoken deliveries
 
@@ -6828,6 +6858,7 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `voice_calibration_ms` | 300ms | §28.6 — the end-pointer's noise-floor window: 3 × the 20th-percentile 10 ms frame RMS, floor 0.01 (shell state, not G.1) |
 | `voice_no_speech_s` | 5s | §28.6 — an end-pointed turn with no speech frame by then sends nothing (shell state, not G.1) |
 | `voice_preroll_ms` | 300ms | §28.6 — how far before the first speech frame a follow-up turn's audio starts (shell state, not G.1) |
+| Voice form sentence | "I've put a form on your screen for that." | §33.2 — the only thing a voice turn says when its run suspends on a form |
 | `voice_session_idle_s` | 120s | §28.6 — a "Talk to it" session with no speech this long ends itself (shell state, not G.1) |
 | `voice_level_hz` | 15 | §28.6 — `voice://level` emits per second while listening, and `voice://playhead` per second while speaking (shell state, not G.1) |
 | Voice sentence minimum (`MIN_SENTENCE_CHARS`) | 12 chars | §33.2 — a candidate sentence shorter than this joins the next one rather than being spoken alone |
@@ -6876,7 +6907,7 @@ the keys named there; the table above is the shipped default set.
 
 | Type | Source | Payload (JSON shape) |
 |---|---|---|
-| `chat.message` | `chat` | `{conversation_id, text, attachments?: [{upload_id, name, mime, bytes}]}` — attachment metadata only, never bytes (§26.2) |
+| `chat.message` | `chat` | `{conversation_id, text, attachments?: [{upload_id, name, mime, bytes}], spoken_by?: device}` — attachment metadata only, never bytes (§26.2); `spoken_by` is set by `POST /api/voice` (§33.2) to the authenticated device and is absent on a typed message — the sender §19.1's form rule reads |
 | `timer.fired` | `scheduler` | `{schedule_id, note, fire_at, late_by_s, data?, manual?: true}` — `data` is the stored payload; `manual` is present only when `schedule.trigger` fired it by hand (§6.2), where `fire_at` is the moment of the call and `late_by_s` is zero. Its idempotency key is `<schedule_id>:manual:<fired_at>`, never the clock's. `fire_at` is the occurrence this fire is *for* and `late_by_s` how far behind it the fire is: **the server knows the event is six hours stale, so the server says so** rather than leaving a handler to infer it from `time.now` and a hope (§6). Zero on a punctual fire; never negative. A schedule may name its own `event_type` instead (§6.2, F.2): the label routes, everything else here — payload, trust class, both keys — is unchanged, and a model-named type can never earn a `user_fields` entry |
 | `notification.action` | daemon device id | `{delivery_id, action, run_id?}` |
 | `desktop.session_locked` / `desktop.session_unlocked` | daemon device id | `{}` |
@@ -7333,7 +7364,7 @@ list when any device acks it.
 | `chat.retract` | `{conversation_id, run_id}` — **unsay the turn in flight** (§20.8). The client drops everything it is holding for this run's current assistant message; what replaces it arrives as ordinary `chat.delta`s. No text, because the client's job is to render what it is told rather than work out which characters moved. Transient like `chat.delta`, and safe to miss: a reconnecting client re-fetches the settled turn, which was never anything but clean |
 | `chat.done` | `{conversation_id, turn_seq, run_id}` |
 | `chat.stopped` | `{conversation_id, run_id\|null}` — the reply to `chat.stop` (D.1), to the requesting device; everyone else sees the run end through the ordinary `chat.done`/`chat.error` it causes |
-| `chat.activity` | `{conversation_id, run_id, activity}` — what the run is doing now (queued, thinking, reasoning, tool_call, tool_result, `awaiting_confirm {tool}`, usage, stopped); transient, never persisted. `awaiting_confirm` is sent as the run suspends on a §11.3 confirmation, so a surface that cannot show the confirm card — `/api/voice` (§33.2) — can say so and stop rather than hold a connection open until the App. A timeout |
+| `chat.activity` | `{conversation_id, run_id, activity}` — what the run is doing now (queued, thinking, reasoning, tool_call, tool_result, `awaiting_confirm {tool}`, `awaiting_form {form_id}`, usage, stopped); transient, never persisted. `awaiting_form` is sent as a run suspends on a §19.1 form, for the same reason as the next sentence. `awaiting_confirm` is sent as the run suspends on a §11.3 confirmation, so a surface that cannot show the confirm card — `/api/voice` (§33.2) — can say so and stop rather than hold a connection open until the App. A timeout |
 | `chat.usage` | `{conversation_id, run_id, model, turns, context_used, prompt_evaluated, billed_with_timings, tokens_in, tokens_out, context_size, conversation_tokens_in, conversation_tokens_out, duration_ms, queue_wait_ms, cost: {run, conversation, currency}\|null}` — `cost` per §10.5 (null when every call in scope was costless; always an estimate from configured prices, rendered as "est."). §21.1: `context_used` is the peak single-turn prompt (the headline), `tokens_in`/`tokens_out` are cumulative billing (secondary). `prompt_evaluated` is null when the endpoint sent no `timings`; `billed_with_timings` is the prompt total those turns account for, so cache-hit % is computed over the turns it actually covers rather than over the whole run |
 | `chat.error` | `{conversation_id, message}` — for a run that failed at the endpoint (`stopReason: "error"`), `message` is §28.2's rule applied here (X1b): the endpoint's name, that it did not answer, and what to check, never the AI SDK's own wrapper text |
 | `conversation.mode` | `{conversation_id, mode}` — sent when a conversation is in `onboarding` mode, or is a voice conversation (`mode: "voice"`, derived from `voice_device`, §33.1), so the UI can label it |
@@ -7785,7 +7816,7 @@ nothing is close enough to be worth suggesting.
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `setup.form` | se | `{template?: "mcp_stdio"\|"mcp_http" (§19.6: `sign_in` "a browser sign-in (OAuth)", optional `oauth_client_id`/`oauth_client_secret` → G.5 `auth`; a `needs_auth` connect keeps the entry and its effect is `{installed: true, connected: false, needs_auth: true, auth_url, redirect_uri, granted: false, next_step}`)\|"model_endpoint" (§10.2: asks **which model** — a select over the endpoint's own `/models` listing, free text when it has none — and probes that one; never list position)\|"speech_endpoint" (§10.9: kind `stt`\|`tts`, url, key, model, voice — probed before anything is written), title: string, embed_id?: string (render that embed in the form as a preview, App. D.5), fields?: [FieldSpec] (generic form when no template — the fields *are* the form; with a template, entries override prefills by name, and a name the template does not have is refused rather than appended, K5)}` | `{submitted: true, values: {…non-secret…}, secrets: {field: "${secret:KEY}"}, effect?: {…template outcome, e.g. mcp: {connected, tools: […]}}, attempts?: int (only when > 1: a fixable effect failure re-presented the same form, prefilled, up to 3 times total — §19.3 K3)}` — submitted with no `template`, the same shape instead carries `note` (these values were written nowhere, K5) and never `effect` or `attempts`; or `{submitted: false, reason: "cancelled"\|"timeout"\|"no_channel"\|"abandoned"}`; `{error: "form_pending", form_id, message}` when this run already has a form on screen — no second frame is sent (§19.3); `{error: "unknown_field", fields: [names]}` when a template override names a field the template does not have (K5); `{error: "no_conversation"\|"no_run"}`. Awaits a human (App. A): the transport waits `form_timeout_s` + the tool budget across every attempt, and an abandoned call closes whichever form is open and skips its effect (§19.1) |
+| `setup.form` | se | `{template?: "mcp_stdio"\|"mcp_http" (§19.6: `sign_in` "a browser sign-in (OAuth)", optional `oauth_client_id`/`oauth_client_secret` → G.5 `auth`; a `needs_auth` connect keeps the entry and its effect is `{installed: true, connected: false, needs_auth: true, auth_url, redirect_uri, granted: false, next_step}`)\|"model_endpoint" (§10.2: asks **which model** — a select over the endpoint's own `/models` listing, free text when it has none — and probes that one; never list position)\|"speech_endpoint" (§10.9: kind `stt`\|`tts`, url, key, model, voice — probed before anything is written), title: string, embed_id?: string (render that embed in the form as a preview, App. D.5), fields?: [FieldSpec] (generic form when no template — the fields *are* the form; with a template, entries override prefills by name, and a name the template does not have is refused rather than appended, K5)}` | `{submitted: true, values: {…non-secret…}, secrets: {field: "${secret:KEY}"}, effect?: {…template outcome, e.g. mcp: {connected, tools: […]}}, attempts?: int (only when > 1: a fixable effect failure re-presented the same form, prefilled, up to 3 times total — §19.3 K3)}` — submitted with no `template`, the same shape instead carries `note` (these values were written nowhere, K5) and never `effect` or `attempts`; or `{submitted: false, reason: "cancelled"\|"timeout"\|"no_channel"\|"abandoned"}`, or `{submitted: false, reason: "no_form_surface", message}` (§19.1); `{error: "form_pending", form_id, message}` when this run already has a form on screen — no second frame is sent (§19.3); `{error: "unknown_field", fields: [names]}` when a template override names a field the template does not have (K5); `{error: "no_conversation"\|"no_run"}`. Awaits a human (App. A): the transport waits `form_timeout_s` + the tool budget across every attempt, and an abandoned call closes whichever form is open and skips its effect (§19.1) |
 | `setup.request_access` | se | `{tools: [string] (names or globs), reason: string, description?: string}` | `{granted: true, level: "tools"\|"confirm", patterns: [...], tools: [...]}` or `{granted: false, reason}`; `{error: "nothing_to_grant"\|"unknown_tools"}` when there is nothing to ask for (§19.4) |
 | `setup.list_integrations` | ro | `{}` | `{integrations: [{name, description, activation, active: bool, provides}], mcp_servers: [{name, transport, connected: bool, tools: [...], granted: [...], error?, next_retry_at?, needs_auth?: true}], ungranted_tools: [...], stale_model_tags?: [{endpoint, model, probed_model}]}` (§19.6) — `connected` and `granted` are different questions (§19.4). `stale_model_tags` rides along **only when non-empty** (§10.2): an endpoint whose `caps` were measured against a model it no longer names, which is the state that makes the assistant report a capability the model actually has as missing — `setup.reprobe` is the answer. `connected` means the transport is **alive** (§11.6), never that a config entry exists; a dropped server reports `false` with the error that took it down and `next_retry_at`, the ISO time of its next automatic reconnect (App. A `mcp_reconnect_backoff`) — its tools stay listed (§11.6), so "down" has to say "and it will be tried again" or it reads as "gone". `needs_auth: true` is the other kind of down (§11.6): waiting on a person to sign in, never retried, answered by `setup.activate` |
 | `setup.activate` | se | `{integration: string, prefill?: {name: value}}` | activation-form round-trip (§19.6); returns the activation outcome, or `{pending: true, auth_url}` for `oauth` integrations, or `{submitted: false, …}`; `{error: "unknown_field", fields: [names]}` when `prefill` names a field the manifest does not have (K5). `integration` may instead name an `mcp.yaml` server with `auth: {type: oauth}` (§19.6): no link out → `{pending: true, integration, auth_url, redirect_uri, message}` (not suspended), or — a refresh still working — `{activated: true, integration, tools, granted: false, next_step}`; a link already out → the paste-back form (D.5 `oauth_paste`), returning `{activated: true, …}` as above when the pasted address or the callback completes it, `{activated: false, integration, error, message}` when the exchange fails, or `{submitted: false, reason, integration, auth_url, message}` (the link still works). `{error: "not_oauth"}` for a server that does not sign in with a browser, `{error: "already_active"}` for one that is connected |
@@ -7984,7 +8015,7 @@ chooses *ask me each time* for a tool that consumes paper.
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `handler.create` | se | `{name: string (kebab-case; the file is handlers/<name>.md), description: string, body: string, event_types?: [glob], sources?: [glob], watch?: [glob], embed?: string, requested_tools: [string] (names or globs, ≥1), requested_confirm?: [string] (names or globs — offered as *ask me each time*), reason: string (shown to the user verbatim), catch_all?: bool}` | `{name, path, committed, tools: [...], confirm: [...], routing: {…F.6 routing result}}`; `{approved: false, reason: "cancelled"\|"timeout"\|"no_channel"\|"abandoned"}`; `{error: "unknown_tools", unmatched: [...]}`, `{error: "catch_all"}`, `{error: "exists"}`, `{error: "bad_name"}`, `{error: "form_pending", form_id, message}`, `{error: "no_conversation"\|"no_run"}`, `{error: "invalid_content", …}` — **nothing is written in any of them** |
+| `handler.create` | se | `{name: string (kebab-case; the file is handlers/<name>.md), description: string, body: string, event_types?: [glob], sources?: [glob], watch?: [glob], embed?: string, requested_tools: [string] (names or globs, ≥1), requested_confirm?: [string] (names or globs — offered as *ask me each time*), reason: string (shown to the user verbatim), catch_all?: bool}` | `{name, path, committed, tools: [...], confirm: [...], routing: {…F.6 routing result}}`; `{approved: false, reason: "cancelled"\|"timeout"\|"no_channel"\|"abandoned"}`, or `{approved: false, reason: "no_form_surface", message}` (§19.1); `{error: "unknown_tools", unmatched: [...]}`, `{error: "catch_all"}`, `{error: "exists"}`, `{error: "bad_name"}`, `{error: "form_pending", form_id, message}`, `{error: "no_conversation"\|"no_run"}`, `{error: "invalid_content", …}` — **nothing is written in any of them** |
 | `handler.update` | se | `{name: string, description?: string, body?: string, event_types?: [glob], sources?: [glob], watch?: [glob], embed?: string, requested_tools?: [string], requested_confirm?: [string], reason?: string, catch_all?: bool}` | `{name, path, committed, tools, confirm, approval: "asked"\|"unchanged"}`; the `handler.create` refusals, plus `{error: "not_found"}`, `{error: "reason_required"}` (a change that needs the form, with nothing to show the user as why) and `{error: "invalid_arguments"}` (a file with no readable frontmatter, updated without the description, body and `requested_tools` a rewrite needs). Both tools return `{error: "not_ready"}` before the tool layer is up |
 
 The model never writes a handler's YAML: the server renders the

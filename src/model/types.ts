@@ -213,6 +213,11 @@ export type AgentActivity =
    * HTTP response open for an hour (§33.2).
    */
   | { kind: 'awaiting_confirm'; tool: string }
+  /**
+   * The run is suspended on a §19.1 form — the same reason as above, for a
+   * surface that cannot show it (`/api/voice` says so and stops, §33.2).
+   */
+  | { kind: 'awaiting_form'; form_id: string }
   /** Settled counts for one model call; `context_size` is the endpoint's limit. */
   | {
       kind: 'usage';

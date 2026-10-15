@@ -54,6 +54,8 @@ export const ChatMessagePayload = z.object({
       }),
     )
     .optional(),
+  /** Set by `POST /api/voice` to the speaking device; never on a typed message (App. B, §19.1). */
+  spoken_by: z.string().min(1).optional(),
 });
 
 /** Onboarding gets exactly the tools it needs to write its own config (App. F.7). */

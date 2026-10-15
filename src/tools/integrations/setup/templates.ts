@@ -510,7 +510,10 @@ async function chooseModel(
   if (!picked.submitted) {
     return {
       error: 'no_model_chosen',
-      message: `no model was chosen for ${name} (${picked.reason}), so nothing was written`,
+      message:
+        picked.reason === 'no_form_surface'
+          ? picked.message
+          : `no model was chosen for ${name} (${picked.reason}), so nothing was written`,
     };
   }
   const model = String(picked.values.model ?? '').trim();

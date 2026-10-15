@@ -312,7 +312,10 @@
    where something else already owns the hotkey. After each answer it keeps
    listening, no chime, until you choose "End conversation", click the card,
    or say nothing for two minutes; a dead service or microphone ends it with
-   the reason on the card rather than failing on every question.
+   the reason on the card rather than failing on every question. Asking it for
+   something that needs a form ("change your voice") gets one sentence
+   pointing you at the chat window instead of a silent wait — and a form
+   opened from the chat's own mic says it is on screen and stops talking.
 
  * The wake word is trained on your own voice, on your own machine: say the
    assistant's name five times and it learns that, in whatever language it is —

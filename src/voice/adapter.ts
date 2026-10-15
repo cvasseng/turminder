@@ -75,6 +75,7 @@ const MIN_SENTENCE_CHARS = 12;
 /** What the speaker says when the run did not get there (§33.2). */
 export const FAILURE_SENTENCE = 'Sorry, that went wrong.';
 export const CONFIRM_SENTENCE = 'I need your approval on a screen for that.';
+export const FORM_SENTENCE = "I've put a form on your screen for that.";
 
 /**
  * "I heard you, this one is taking a moment" (§33.2, App. A).
@@ -216,7 +217,11 @@ export class VoiceAdapter {
     // on a drained queue, and a listener attached afterwards would miss the
     // opening deltas of its own reply.
     const reply = this.speakReply(conversation.id, sttRun);
-    this.deps.chat.send({ conversationId: conversation.id, text: transcript });
+    this.deps.chat.send({
+      conversationId: conversation.id,
+      text: transcript,
+      spokenBy: req.device,
+    });
 
     l.info(
       { device: req.device, conversation: conversation.id, audio_s: heardText.audioSeconds },
@@ -380,11 +385,15 @@ export class VoiceAdapter {
           activity: (e) => {
             if (e.conversationId !== conversationId || finished) return;
             runId ??= e.runId;
-            if (e.activity.kind !== 'awaiting_confirm') return;
+            if (e.activity.kind !== 'awaiting_confirm' && e.activity.kind !== 'awaiting_form')
+              return;
             // The run is suspended until a human answers on a screen, which
             // may be an hour (App. A). Say so and hang up (§33.2).
             buffer = '';
-            say(CONFIRM_SENTENCE, 'notice');
+            say(
+              e.activity.kind === 'awaiting_form' ? FORM_SENTENCE : CONFIRM_SENTENCE,
+              'notice',
+            );
             finish();
           },
           done: (e) => {

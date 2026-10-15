@@ -204,7 +204,14 @@ async function askApproval(
         result: { error: 'form_pending', form_id: outcome.form_id, message: outcome.message },
       };
     }
-    return { ok: false, result: { approved: false, reason: outcome.reason } };
+    return {
+      ok: false,
+      result: {
+        approved: false,
+        reason: outcome.reason,
+        ...(outcome.reason === 'no_form_surface' ? { message: outcome.message } : {}),
+      },
+    };
   }
   // Answered in the instant the call was given up on: nobody is left to hear
   // what was written, so nothing is (§19.1).

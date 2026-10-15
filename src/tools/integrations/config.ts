@@ -8,7 +8,7 @@ import { log } from '../../core/logger.js';
 import { PathRejected, resolveInside, resolveWritablePath } from '../paths.js';
 import { validateWrite } from '../validate-write.js';
 import type { FormBroker } from '../../chat/forms.js';
-import type { FieldSpec } from '../../chat/forms.js';
+import { declined, type FieldSpec } from '../../chat/forms.js';
 import type { ModelRouter } from '../../model/router.js';
 import type { ResolvedEndpoint } from '../../model/types.js';
 import type { ToolContext, ToolDefinition } from '../types.js';
@@ -226,7 +226,7 @@ export async function routeHandlerFrontmatter(
     ...(ctx.signal ? { signal: ctx.signal } : {}),
   });
   if (!outcome.submitted) {
-    return { written: false, result: { submitted: false, reason: outcome.reason } };
+    return { written: false, result: declined(outcome) };
   }
   // Answered in the instant the call was given up on: nobody is left to hear
   // which model was chosen, so the whole write — routing and the handler

@@ -129,6 +129,8 @@ export class ChatService {
     conversationId?: string | null;
     text: string;
     attachments?: readonly AttachmentMeta[];
+    /** The device that spoke this (§33.2); only the voice adapter sets it. */
+    spokenBy?: string;
   }): SendResult {
     let conversation = input.conversationId
       ? this.repos.conversations.get(input.conversationId)
@@ -172,6 +174,7 @@ export class ChatService {
         conversation_id: conversation.id,
         text: input.text,
         ...(attachments.length ? { attachments } : {}),
+        ...(input.spokenBy ? { spoken_by: input.spokenBy } : {}),
       },
       serialization_key: conversation.id,
     });

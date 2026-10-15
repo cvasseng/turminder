@@ -1,7 +1,7 @@
 import { log } from '../../../core/logger.js';
 import { errMessage } from '../../../core/errors.js';
 import { nowIso } from '../../../core/time.js';
-import type { FieldSpec, FormBroker } from '../../../chat/forms.js';
+import { declined, type FieldSpec, type FormBroker } from '../../../chat/forms.js';
 import type { ToolContext } from '../../types.js';
 import { deviceFetch } from '../print/transport.js';
 import { probePrinter } from '../print/printer.js';
@@ -242,7 +242,7 @@ export async function runPrinterWizard(
         },
       ],
     });
-    if (!chosen.submitted) return { submitted: false, reason: chosen.reason };
+    if (!chosen.submitted) return declined(chosen);
     // Answered in the instant the call was given up on: nobody is left to
     // hear which device this was, so nothing further happens (§19.1).
     if (ctx.signal?.aborted) return { submitted: false, reason: 'abandoned' };
@@ -279,7 +279,7 @@ async function addDevice(
     template: 'printers:add',
     fields: addFields(found),
   });
-  if (!submission.submitted) return { submitted: false, reason: submission.reason };
+  if (!submission.submitted) return declined(submission);
   // Answered in the instant the call was given up on: nobody is left to hear
   // whether the probe found anything, so nothing is written (§19.1).
   if (form.signal?.aborted) return { submitted: false, reason: 'abandoned' };
@@ -379,7 +379,7 @@ async function editDevice(
       passwordField(passwordKey(device.name)),
     ],
   });
-  if (!submission.submitted) return { submitted: false, reason: submission.reason };
+  if (!submission.submitted) return declined(submission);
   // Answered in the instant the call was given up on: nobody is left to hear
   // what changed, so nothing is written (§19.1).
   if (form.signal?.aborted) return { submitted: false, reason: 'abandoned' };

@@ -261,6 +261,99 @@ describe('form primitive (§19.1, App. D.5)', () => {
   });
 });
 
+describe('a form is raised only where it can be answered (§19.1)', () => {
+  const VOICE_OWNER = 'tray';
+
+  /** A broker whose surface says conv-voice belongs to a device, and which devices have forms. */
+  function surfaced(withForms: string[]) {
+    const env = brokerEnv();
+    const raised: { conversationId: string; runId: string; formId: string }[] = [];
+    env.broker.setSurface({
+      voiceSender: (id, run) => (id === 'conv-voice' && run === 'run-1' ? VOICE_OWNER : null),
+      deviceHasForms: (device) => withForms.includes(device),
+      raised: (info) => raised.push(info),
+    });
+    const sink = recorder();
+    env.broker.attach(sink);
+    return { env, sink, raised };
+  }
+
+  const ask = (env: BrokerEnv, conversationId: string, runId = 'run-1') =>
+    env.broker.request({ runId, conversationId, title: 'T', fields: FIELDS });
+
+  it('refuses at once, with no frame, no pending entry and no timer, when the owner has no forms session', async () => {
+    vi.useFakeTimers();
+    try {
+      const { env, sink, raised } = surfaced(['someone-else']);
+      const outcome = await ask(env, 'conv-voice');
+      expect(outcome).toEqual({
+        submitted: false,
+        reason: 'no_form_surface',
+        message:
+          'this was asked by voice on a device with no screen for a form — tell them, in a sentence, to do it from the chat window',
+      });
+      expect(sink.sent).toEqual([]);
+      expect(env.broker.waiting).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(raised).toEqual([]);
+      env.cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('raises the form, and announces it, when the owner has a forms session', async () => {
+    const { env, sink, raised } = surfaced([VOICE_OWNER]);
+    const pending = ask(env, 'conv-voice');
+    expect(sink.sent).toHaveLength(1);
+    expect(raised).toEqual([
+      { conversationId: 'conv-voice', runId: 'run-1', formId: sink.sent[0]!.payload.form_id },
+    ]);
+    env.broker.cancel(sink.sent[0]!.payload.form_id);
+    await pending;
+    env.cleanup();
+  });
+
+  it('leaves a run in a voice conversation alone when it answers a typed message', async () => {
+    const { env, sink } = surfaced([]);
+    const pending = ask(env, 'conv-voice', 'run-typed');
+    expect(sink.sent).toHaveLength(1);
+    env.broker.cancel(sink.sent[0]!.payload.form_id);
+    await pending;
+    env.cleanup();
+  });
+
+  it('keeps form_pending results byte-identical (no message copied by declined)', async () => {
+    const { env, sink } = surfaced([VOICE_OWNER]);
+    const first = ask(env, 'conv-voice');
+    const second = await ask(env, 'conv-voice');
+    expect(second.submitted).toBe(false);
+    const { declined } = await import('../src/chat/forms.js');
+    if (second.submitted) throw new Error('unreachable');
+    expect(declined(second)).toEqual({ submitted: false, reason: 'form_pending' });
+    env.broker.cancel(sink.sent[0]!.payload.form_id);
+    await first;
+    env.cleanup();
+  });
+
+  it('leaves a typed conversation and a run-less form alone', async () => {
+    const { env, sink, raised } = surfaced([]);
+    const typed = ask(env, 'conv-typed');
+    const pairing = env.broker.request({
+      runId: '',
+      conversationId: '',
+      title: 'P',
+      fields: [],
+    });
+    expect(sink.sent).toHaveLength(2);
+    // Only a run's form is a suspension worth announcing.
+    expect(raised.map((r) => r.runId)).toEqual(['run-1']);
+    for (const f of sink.sent) env.broker.cancel(f.payload.form_id);
+    await Promise.all([typed, pairing]);
+    env.cleanup();
+  });
+});
+
 describe('one form per run (§19.3, K2)', () => {
   it('refuses a second form while the first is pending, and sends one frame', async () => {
     const env = brokerEnv();

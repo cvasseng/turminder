@@ -77,6 +77,16 @@ export type FormOutcome =
     }
   | {
       /**
+       * A voice conversation whose owning device has no live session that
+       * declared `forms` (§19.1). Refused at once, before any frame; `message`
+       * is the one sentence the model is taught to say.
+       */
+      submitted: false;
+      reason: 'no_form_surface';
+      message: string;
+    }
+  | {
+      /**
        * This run already has a form on screen (§19.3). Refused before any
        * frame goes out: a second card beside an unanswered first is how one
        * run came to show six of the same form in eighty seconds.
@@ -86,6 +96,41 @@ export type FormOutcome =
       form_id: string;
       message: string;
     };
+
+export const NO_FORM_SURFACE_MESSAGE =
+  'this was asked by voice on a device with no screen for a form — tell them, in a sentence, to do it from the chat window';
+
+/**
+ * The tool-result shape for a form that did not produce values. `message`
+ * rides along when the broker wrote one — it is how the model learns what to
+ * say (§19.1) — and `form_pending` keeps its own `error` shape at its callers.
+ */
+export function declined(outcome: Exclude<FormOutcome, { submitted: true }>): {
+  submitted: false;
+  reason: string;
+  message?: string;
+} {
+  return {
+    submitted: false,
+    reason: outcome.reason,
+    // Only the §19.1 refusal carries `message` to the model; `form_pending`'s
+    // has its own shape at its callers, and every other reason is bare.
+    ...(outcome.reason === 'no_form_surface' ? { message: outcome.message } : {}),
+  };
+}
+
+/**
+ * What the broker asks of the rest of the system — injected, because `chat`
+ * may not import `net` (App. I). `voiceSender` is the device that spoke the
+ * message this run answers, when it is a spoken one in a voice conversation
+ * (null for anything typed); `deviceHasForms` asks the live sessions; `raised` is how a
+ * run's suspension on a form reaches `chat.activity` (D.2).
+ */
+export interface FormSurface {
+  voiceSender?(conversationId: string, runId: string): string | null;
+  deviceHasForms?(device: string): boolean;
+  raised?(info: { conversationId: string; runId: string; formId: string }): void;
+}
 
 /** What `request` takes besides the form itself. */
 export interface FormRequestInput extends Omit<FormRequest, 'formId'> {
@@ -167,7 +212,13 @@ export class FormBroker {
     private readonly home: DataHome,
     /** Read at call time so a reload of the timeout actually takes effect. */
     private readonly config: Config,
+    private surface: FormSurface = {},
   ) {}
+
+  /** The net layer's half of the surface, supplied once it exists. */
+  setSurface(surface: FormSurface): void {
+    this.surface = { ...this.surface, ...surface };
+  }
 
   get waiting(): number {
     return this.pending.size;
@@ -222,6 +273,17 @@ export class FormBroker {
         });
       }
     }
+    if (rest.runId && rest.conversationId) {
+      const owner = this.surface.voiceSender?.(rest.conversationId, rest.runId) ?? null;
+      if (owner && this.surface.deviceHasForms && !this.surface.deviceHasForms(owner)) {
+        l.info({ run: rest.runId }, 'form refused: voice conversation has no form surface');
+        return Promise.resolve({
+          submitted: false,
+          reason: 'no_form_surface',
+          message: NO_FORM_SURFACE_MESSAGE,
+        });
+      }
+    }
     if (!this.sinks.size) {
       l.warn({ run: rest.runId }, 'no forms-capable channel connected');
       return Promise.resolve({ submitted: false, reason: 'no_channel' });
@@ -244,6 +306,13 @@ export class FormBroker {
       const release = () => signal?.removeEventListener('abort', onAbort);
       this.pending.set(formId, { ...form, resolve, timer, release });
       for (const sink of this.sinks) sink.send('form.request', frame);
+      if (form.runId && form.conversationId) {
+        this.surface.raised?.({
+          conversationId: form.conversationId,
+          runId: form.runId,
+          formId,
+        });
+      }
       l.info(
         { form: formId, run: form.runId, template: form.template ?? null },
         'form requested',

@@ -845,6 +845,8 @@ function activityLine(a) {
       return `${a.tool} ${a.ok ? '→' : 'failed:'} ${truncate(a.summary, 120)}`;
     case 'awaiting_confirm':
       return `waiting for you to approve ${a.tool}`;
+    case 'awaiting_form':
+      return 'waiting for you to fill in the form';
     case 'stopped':
       return `stopped: ${a.reason}`;
     default:

@@ -1107,6 +1107,120 @@ describe('GET /api/voice/preview (§33.5, App. E)', () => {
   });
 });
 
+describe('a form in a voice turn (§19.1, §33.2)', () => {
+  const tokenFor = (device: string): string => {
+    const created = h.app.tokens.create(device, {});
+    if ('error' in created) throw new Error('token refused');
+    return created.token;
+  };
+
+  async function connect(token: string, caps: string[]): Promise<TestClient> {
+    const c = await TestClient.connect(h.baseUrl, token);
+    await c.hello(caps);
+    return c;
+  }
+
+  /** The model asks for the voice form once, then answers in words. */
+  function scriptFormCall(): void {
+    let asked = false;
+    h.fake.always((req: any) => {
+      if (req.body.tools && !asked) {
+        asked = true;
+        return { toolCalls: [{ name: 'setup.voice', args: {} }] };
+      }
+      return { text: 'Open the chat window to change that.' };
+    });
+  }
+
+  it('refuses instantly when the owner has no forms session, and no frame reaches another one', async () => {
+    await bootVoice();
+    speech.script('Change the voice to something else.');
+    scriptFormCall();
+    const owner = await connect(h.token, ['chat', 'voice']);
+    const elsewhere = await connect(tokenFor('phone'), ['chat', 'forms']);
+
+    const res = await speak();
+    await h.service.queue.drain();
+    await new Promise((r) => setTimeout(r, 100));
+
+    expect(res.status).toBe(200);
+    expect(elsewhere.of('form.request')).toHaveLength(0);
+    expect(h.service.forms.waiting).toBe(0);
+    // The model was handed the refusal and its one sentence.
+    const toolMessages = completions()
+      .flatMap((r) => (r.body as any).messages)
+      .filter((m: any) => m.role === 'tool')
+      .map((m: any) => String(m.content));
+    expect(toolMessages.some((c) => c.includes('no_form_surface'))).toBe(true);
+    expect(toolMessages.some((c) => c.includes('do it from the chat window'))).toBe(true);
+    // And the turn was answered normally rather than going silent.
+    expect(speech.spoken).toEqual(['Open the chat window to change that.']);
+    owner.close();
+    elsewhere.close();
+  });
+
+  it('records who spoke on the event, not on typed ones, and the sender survives from the db alone', async () => {
+    await bootVoice();
+    speech.script('Anything at all please.');
+    h.fake.always({ text: 'Fine.' });
+    await speak();
+    await h.service.queue.drain();
+    const typed = h.service.chat.send({ text: 'typed hello' });
+    await h.service.queue.drain();
+    const payloads = (
+      h.app.db.prepare(`SELECT id, payload FROM events WHERE type = 'chat.message'`).all() as {
+        id: string;
+        payload: string;
+      }[]
+    ).map((r) => ({ id: r.id, p: JSON.parse(r.payload) }));
+    const spoken = payloads.filter((r) => r.p.spoken_by);
+    expect(spoken).toHaveLength(1);
+    expect(spoken[0]!.p.spoken_by).toBe('ui');
+    expect(payloads.find((r) => r.id === typed.eventId)!.p).not.toHaveProperty('spoken_by');
+
+    // Nothing in memory remembers it: a form raised now for that spoken
+    // turn's run is refused from the persisted payload.
+    const run = h.service.repos.runs.forEvent(spoken[0]!.id)[0]!;
+    const conversationId = (spoken[0]!.p as { conversation_id: string }).conversation_id;
+    const outcome = await h.service.forms.request({
+      runId: run.id,
+      conversationId,
+      title: 'T',
+      fields: [],
+    });
+    expect(outcome).toMatchObject({ submitted: false, reason: 'no_form_surface' });
+  });
+
+  it('raises the form for a message typed from a browser into a tray-owned voice conversation', async () => {
+    await bootVoice();
+    scriptFormCall();
+    const conv = h.service.repos.conversations.create({ voiceDevice: 'ui' });
+    const browser = await connect(tokenFor('laptop'), ['chat', 'forms']);
+    browser.send('chat.send', { conversation_id: conv.id, text: 'change the voice' });
+    const form = (await browser.next('form.request', 8000)).payload;
+    expect(form.conversation_id).toBe(conv.id);
+    browser.send('form.cancel', { form_id: form.form_id });
+    await h.service.queue.drain();
+    browser.close();
+  });
+
+  it('raises the form for a device that can show it, and the spoken stream ends with the form sentence', async () => {
+    await bootVoice();
+    speech.script('Change the voice to something else.');
+    scriptFormCall();
+    const owner = await connect(h.token, ['chat', 'voice', 'forms']);
+
+    const res = await speak();
+    expect(res.status).toBe(200);
+    expect(speech.spoken).toEqual(["I've put a form on your screen for that."]);
+    const form = (await owner.next('form.request', 5000)).payload;
+    // The run stays suspended until answered, as a typed one would.
+    owner.send('form.cancel', { form_id: form.form_id });
+    await h.service.queue.drain();
+    owner.close();
+  });
+});
+
 describe('voice.said (§33.2, App. D.2)', () => {
   const tokenFor = (device: string): string => {
     const created = h.app.tokens.create(device, {});

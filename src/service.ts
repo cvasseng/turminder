@@ -225,7 +225,27 @@ export class Service {
     this.channels = new ChannelRouter(this.repos.deliveries);
     this.outbox = new Outbox(this.repos, this.channels, app.config);
     this.confirm = new ConfirmBroker(this.outbox, app.config);
-    this.forms = new FormBroker(app.home, app.config);
+    this.forms = new FormBroker(app.home, app.config, {
+      // Keyed on who sent the message the run answers (§19.1): only a spoken
+      // turn in a voice conversation is refused, so a browser typing into a
+      // tray-owned conversation still gets its form.
+      voiceSender: (id, runId) => {
+        const eventId = this.repos.runs.get(runId)?.event_id;
+        const event = eventId ? this.repos.events.get(eventId) : null;
+        // Only a `chat.message` names a sender (App. B); any other payload
+        // that happens to carry the key is not one.
+        const payload = event?.type === 'chat.message' ? event.payload : null;
+        const spokenBy = (payload as { spoken_by?: unknown } | null)?.spoken_by;
+        if (typeof spokenBy !== 'string' || !spokenBy) return null;
+        return this.repos.conversations.get(id)?.voice_device ? spokenBy : null;
+      },
+      raised: ({ conversationId, runId, formId }) =>
+        this.stream.activity({
+          conversationId,
+          runId,
+          activity: { kind: 'awaiting_form', form_id: formId },
+        }),
+    });
     this.grants = new GrantStore(app.home, app.config);
     this.pairing = new PairingBroker(app.tokens, undefined, {
       enabled: opts.pairFirstDevice === true,

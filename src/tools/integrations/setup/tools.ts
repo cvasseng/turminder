@@ -6,6 +6,7 @@ import { log } from '../../../core/logger.js';
 import { errMessage } from '../../../core/errors.js';
 import { validateWrite } from '../../validate-write.js';
 import {
+  declined,
   FormRejected,
   secretKeySlug,
   type FieldSpec,
@@ -321,7 +322,7 @@ function outcomeResult(
   if (!outcome.submitted && outcome.reason === 'form_pending') {
     return { error: 'form_pending', form_id: outcome.form_id, message: outcome.message };
   }
-  if (!outcome.submitted) return { submitted: false, reason: outcome.reason };
+  if (!outcome.submitted) return declined(outcome);
   return {
     submitted: true,
     values: outcome.values,
@@ -430,7 +431,10 @@ async function signInMcpServer(
         ...outcomeResult(outcome),
         integration: server,
         auth_url: begun.auth_url,
-        message: 'The sign-in link still works; connecting finishes on its own if they use it.',
+        message:
+          outcome.reason === 'no_form_surface'
+            ? outcome.message
+            : 'The sign-in link still works; connecting finishes on its own if they use it.',
       };
     }
     if (ctx.signal?.aborted) return { submitted: false, reason: 'abandoned' };
@@ -995,7 +999,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           ...(ctx.signal ? { signal: ctx.signal } : {}),
         });
 
-        if (!outcome.submitted) return { submitted: false, reason: outcome.reason };
+        if (!outcome.submitted) return declined(outcome);
         // Answered in the instant the call was given up on: nobody is left to
         // see the rebuild finish, so it does not start (§19.1).
         if (ctx.signal?.aborted) return { submitted: false, reason: 'abandoned' };
@@ -1108,7 +1112,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           ...(ctx.signal ? { signal: ctx.signal } : {}),
         });
 
-        if (!outcome.submitted) return { submitted: false, reason: outcome.reason };
+        if (!outcome.submitted) return declined(outcome);
         // Answered in the instant the call was given up on: nobody is left to
         // hear what got priced, so nothing is written (§19.1).
         if (ctx.signal?.aborted) return { submitted: false, reason: 'abandoned' };
@@ -1360,7 +1364,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           },
           ...(ctx.signal ? { signal: ctx.signal } : {}),
         });
-        if (!outcome.submitted) return { submitted: false, reason: outcome.reason };
+        if (!outcome.submitted) return declined(outcome);
         // Answered in the instant the call was given up on: nobody is left to
         // hear the result, so nothing is written (§19.1).
         if (ctx.signal?.aborted) return { submitted: false, reason: 'abandoned' };
