@@ -281,7 +281,10 @@ what it cost.
 
 On the desktop, a small card at the bottom of the screen follows the turn: a
 level bar while it listens, so a wrong microphone shows as a flat line; what it
-heard; "working on it" until the answer is audible. The card is the off
+heard; "working on it" until the answer is audible; then the answer, each word
+lit as the speaker reaches it. "Talk to it" in the tray holds a conversation
+that keeps listening between questions until you end it or two minutes pass in
+silence. The card is the off
 switch as well — click it to finish talking, to stop an answer mid-sentence, or
 to open the conversation.
 

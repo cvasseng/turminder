@@ -291,14 +291,15 @@
    sentence rather than waiting for the whole answer. Speaking to it is chat
    with a different mouth: the same tools, the same permissions, the same
    record. Anything that needs your approval still asks on a screen. Spoken
-   answers keep to a sentence where one will do, and saying the assistant's
-   name while it talks cuts it off and listens to what you say next.
+   answers lead with the answer in a sentence or so, without "I checked your
+   calendar" in front of it, and saying the assistant's name while it talks
+   cuts it off and listens to what you say next.
 
  * The desktop app shows what it is doing while you talk to it: a small card at
    the bottom of the screen that says it is listening, with a level bar that
    moves when the microphone hears you, then what it heard — within a fraction
-   of a second, long before the answer — then that it is working, and
-   "answering" only once you can actually hear the answer. Click it to finish
+   of a second, long before the answer — then that it is working, and the
+   answer itself, each word lighting up as it is spoken. Click it to finish
    talking, to stop an answer mid-sentence, or to open the conversation; the
    hotkey and the tray stop an answer too. It used to show nothing at all.
 
@@ -306,12 +307,12 @@
    leaving the room in silence wondering whether it heard you. A quick answer
    still just answers.
 
- * "Talk to it" in the tray starts a spoken turn with no key held and no wake
-   word — the way in before you have set either up, and on a machine where
-   something else already owns the hotkey. It listens until you stop talking,
-   and says "Stop listening" while it does if you change your mind. Click it
-   by mistake and say nothing, and after five seconds it gives up with a soft
-   tone and sends nothing.
+ * "Talk to it" in the tray starts a spoken conversation with no key held and
+   no wake word — the way in before you have set either up, and on a machine
+   where something else already owns the hotkey. After each answer it keeps
+   listening, no chime, until you choose "End conversation", click the card,
+   or say nothing for two minutes; a dead service or microphone ends it with
+   the reason on the card rather than failing on every question.
 
  * The wake word is trained on your own voice, on your own machine: say the
    assistant's name five times and it learns that, in whatever language it is —
