@@ -14,6 +14,9 @@
 //! `files` in `hello`, and `welcome` and `files.changed` each ask the syncer
 //! for a cycle. The syncer lives and dies with this client, so changing or
 //! dropping the connection stops it.
+//!
+//! With voice on, it also hears `voice.said` (D.2): the sentences of the reply
+//! this shell is speaking, which the overlay shows as they are heard (§28.6).
 
 use std::sync::{Arc, Mutex};
 
@@ -274,7 +277,8 @@ pub fn spawn(
     }
 }
 
-/// A `delivery` frame becomes a notification; everything else is the window's.
+/// A `delivery` frame becomes a notification and `voice.said` goes to the
+/// overlay; everything else is the window's.
 fn handle_frame(
     app: &AppHandle,
     tx: &mpsc::UnboundedSender<Outbound>,
@@ -309,6 +313,15 @@ fn handle_frame(
             // the frame's path, so a missed frame costs a delay, not a file.
             if let Some(sync) = sync {
                 sync.fire();
+            }
+            return;
+        }
+        Some("voice.said") => {
+            // A sentence of the reply this shell is speaking (§28.6, D.2): the
+            // card lights its words. Whose turn and whose conversation it is
+            // are the voice side's to decide, not the socket's.
+            if let Some(payload) = frame.get("payload") {
+                crate::voice_said(app, payload.clone());
             }
             return;
         }

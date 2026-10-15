@@ -882,6 +882,12 @@ fn send_turn(app: &tauri::AppHandle, id: u64, lease: audio::Lease) {
 
     let settings = voice_settings::load(app);
     let voice = app.state::<Voice>();
+    // This turn's words, from now on: the last turn's route is replaced, so
+    // nothing it said can reach the card again (§28.6).
+    *voice.said.lock().expect("said route poisoned") = Some(voice::SaidRoute::new(id));
+    let clock = std::sync::Arc::new(Mutex::new(voice::Playhead::default()));
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut ticker: Option<std::thread::JoinHandle<()>> = None;
     let played = std::cell::Cell::new(false);
     let mut heard = |text: &str| {
         // The transcript lands about a fifth of a second in, and the answer
@@ -895,6 +901,16 @@ fn send_turn(app: &tauri::AppHandle, id: u64, lease: audio::Lease) {
         played.set(true);
         if dispatch(app, &settings, VoiceEvent::ReplyStarted, Some(id)) {
             overlay_for(app, id, |state| state.phase = voice::Phase::Speaking);
+            ticker = Some(tick_playhead(app, id, clock.clone(), finished.clone()));
+        }
+    };
+    let mut conversation = |conversation: &str| {
+        let forward = match voice.said.lock().expect("said route poisoned").as_mut() {
+            Some(route) if route.turn() == id => route.named(conversation),
+            _ => Vec::new(),
+        };
+        for payload in forward {
+            emit_for(app, id, voice::SAID_EVENT, &payload);
         }
     };
     let outcome = voice::run_utterance(
@@ -906,8 +922,16 @@ fn send_turn(app: &tauri::AppHandle, id: u64, lease: audio::Lease) {
             playing: &voice.speaker,
             heard: &mut heard,
             started: &mut started,
+            conversation: &mut conversation,
+            clock: &clock,
         },
     );
+    // The ticker goes before anything else is said, so its last reading
+    // cannot land after the final one below.
+    finished.store(true, Ordering::Release);
+    if let Some(ticker) = ticker {
+        let _ = ticker.join();
+    }
     // Stopped: the shell went idle the moment it was asked to, and there is
     // nothing left for this worker to say.
     if stop.load(Ordering::Acquire) {
@@ -941,12 +965,94 @@ fn send_turn(app: &tauri::AppHandle, id: u64, lease: audio::Lease) {
         // there was nothing to follow up on.
         None if !played.get() => end_quietly(app, id, None, false, voice::Shortfall::Answered),
         None => {
+            // Played out: every word lit, whatever the last tick caught.
+            let total = clock.lock().expect("playhead poisoned").total_ms();
+            emit_for(
+                app,
+                id,
+                voice::PLAYHEAD_EVENT,
+                &serde_json::json!({ "ms": total.round() as u64 }),
+            );
             if dispatch(app, &settings, VoiceEvent::Finished, Some(id)) {
                 // The follow-up window, then the detector back on its feet.
                 after_reply(app, id);
             }
         }
     }
+}
+
+/// The speaker's played position, about fifteen times a second while turn
+/// `id` is answering (§28.6 *The card shows what is said*). Read off the
+/// speaker, never a clock on the wall; stops when the reply has played out,
+/// and the moment the turn is no longer current — a stopped reply's words
+/// freeze where its voice did, because the stop retires the turn before it
+/// silences the speaker.
+fn tick_playhead(
+    app: &tauri::AppHandle,
+    id: u64,
+    clock: std::sync::Arc<Mutex<voice::Playhead>>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let app = app.clone();
+    let every = std::time::Duration::from_millis(1000 / voice::LEVEL_HZ as u64);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(every);
+        if finished.load(Ordering::Acquire) {
+            return;
+        }
+        let speaker = app
+            .state::<Voice>()
+            .speaker
+            .lock()
+            .expect("speaker slot poisoned")
+            .clone();
+        let Some(speaker) = speaker else {
+            continue;
+        };
+        // Read before the turn is checked: a stop retires the turn first and
+        // cuts the speaker after, so a reading that finds its turn current
+        // was taken from a speaker nobody had stopped yet.
+        let ms = {
+            let mut clock = clock.lock().expect("playhead poisoned");
+            let (unfinished, position) = speaker.progress();
+            clock.at(unfinished, position)
+        };
+        let payload = serde_json::json!({ "ms": ms.round() as u64 });
+        if !emit_for(&app, id, voice::PLAYHEAD_EVENT, &payload) {
+            return;
+        }
+    })
+}
+
+/// A `voice.said` frame from the device socket (App. D.2), forwarded to the
+/// overlay as `voice://said` if it is the current turn's conversation, and
+/// dropped otherwise (§28.6).
+pub fn voice_said(app: &tauri::AppHandle, payload: serde_json::Value) {
+    let voice = app.state::<Voice>();
+    let current = voice.turn.lock().expect("turn poisoned").id;
+    let forward = match voice.said.lock().expect("said route poisoned").as_mut() {
+        Some(route) => route.offer(current, payload),
+        None => Vec::new(),
+    };
+    for payload in forward {
+        emit_for(app, current, voice::SAID_EVENT, &payload);
+    }
+}
+
+/// Emit to the overlay on behalf of turn `id`, only while it is the turn in
+/// flight — checked under the turn lock, like `overlay_for`, so a stale
+/// turn's words or playhead never land on a newer card. Returns whether it
+/// was still current.
+fn emit_for(app: &tauri::AppHandle, id: u64, event: &str, payload: &serde_json::Value) -> bool {
+    let voice = app.state::<Voice>();
+    let turn = voice.turn.lock().expect("turn poisoned");
+    if turn.id != id {
+        return false;
+    }
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.emit(event, payload);
+    }
+    true
 }
 
 /// Read a delivery aloud, when this shell can and when it is not busy (§33.3).

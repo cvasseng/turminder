@@ -708,8 +708,17 @@ pub struct WavInfo {
 
 const UNKNOWN_SIZE: u32 = 0xffff_ffff;
 
-/// 16-bit mono/stereo PCM as one complete WAV.
+/// 16-bit mono PCM as one complete WAV — what the microphone and the tones
+/// make.
 pub fn wav(samples: &[i16], rate: u32) -> Vec<u8> {
+    wav_of(samples, rate, 1)
+}
+
+/// 16-bit PCM of `channels` interleaved channels as one complete WAV. A
+/// reply re-wrapped piece by piece keeps the service's channel count: a
+/// stereo body under a mono header plays at half speed, an octave down.
+pub fn wav_of(samples: &[i16], rate: u32, channels: u16) -> Vec<u8> {
+    let channels = channels.max(1);
     let data_len = samples.len() * 2;
     let mut out = Vec::with_capacity(44 + data_len);
     out.extend_from_slice(b"RIFF");
@@ -717,10 +726,10 @@ pub fn wav(samples: &[i16], rate: u32) -> Vec<u8> {
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * 2).to_le_bytes()); // byte rate
-    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&(rate * 2 * channels as u32).to_le_bytes()); // byte rate
+    out.extend_from_slice(&(2 * channels).to_le_bytes()); // block align
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&(data_len as u32).to_le_bytes());
@@ -860,6 +869,12 @@ impl Speaker {
     /// Stop mid-sentence — quiet mode arriving, or the app quitting.
     pub fn stop(&self) {
         self.player.stop();
+    }
+
+    /// How many queued pieces have yet to finish, and how far into the one
+    /// playing now — the speaker's own clock, for the karaoke playhead (§28.6).
+    pub fn progress(&self) -> (usize, std::time::Duration) {
+        (self.player.len(), self.player.get_pos())
     }
 }
 

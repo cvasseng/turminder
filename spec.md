@@ -1857,14 +1857,6 @@ under their own grants.
   corpus); v1 stores binaries but never reads them. (§18.2)
 - **Richer file UI** (side-by-side editing, media preview); v1 is list +
   rendered markdown + plaintext edit. (§18.5)
-- **The reply's text on the voice overlay.** The overlay shows what was
-  heard, not what was answered; the answer is one click away in the
-  conversation. Showing it needs the shell's device socket to receive one
-  conversation's `chat.delta`s, and the only capability that carries them
-  today is `chat`, which also makes a device a `token.reveal` target and a
-  sender of messages — far more than an overlay should hold. The shape,
-  when built, is a narrow receive-only capability scoped to the device's
-  own voice conversation (App. D). (§28.6)
 - **Pairing from the desktop shell.** The shell's connect form takes a
   `#connect=` link (§28.1); it has no gate and so cannot ask to pair
   (§24.4) or walk through the first-device door (§24.5). On a headless
@@ -5202,7 +5194,7 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
   `ReplyStarted` fires on the first playable piece of the response body,
   not on the upload. A turn whose response carried no audio ends in
   `idle` from `thinking`. Dwell: 4 s, or 9 s with a problem.
-- **The overlay's shape (normative).** 420 × 112 logical pixels,
+- **The overlay's shape (normative).** 420 × 168 logical pixels,
   undecorated, always on top, out of the taskbar, never focused, and **not
   transparent**: the card *is* the window, edge to edge, with no margin
   and no rounded corners of its own — a transparent window is a platform
@@ -5210,9 +5202,26 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
   the margin around a rounded card renders as a box. It is placed every
   time it is shown at the **bottom centre of the work area of the monitor
   under the cursor**, 48 px above the work area's bottom edge. The heard
-  line is at most two lines and ends in an ellipsis past that. It is built
+  line is one line and ends in an ellipsis past that (below). It is built
   hidden when voice is switched on (or at startup with voice on), not on
   the first turn, so the first turn does not wait for a webview.
+- **The card shows what is said (normative; Christer, 2026-10-14).** Beneath
+  the phase line: what was heard on **one** muted line (ellipsised), and
+  the answer as it is spoken — karaoke. The shell receives `voice.said`
+  frames on its device socket (App. D.2) and lays each sentence's words
+  along its `audio_offset_ms … + audio_ms`, word *i* of *n* lit at
+  `audio_offset_ms + audio_ms · i / n` (word timing within a sentence is
+  interpolated; sentence timing is exact). The clock is the **speaker's
+  played position** in the reply, never wall time, so a stall in the
+  stream does not run the words ahead of the voice. Spoken words are full
+  colour, the rest dimmed; at most three lines of answer show, scrolled to
+  keep the current word in view. A stopped reply freezes where it stopped.
+  The card's height (above) is sized for this. A frame for any conversation but
+  the turn's own (`X-Turminder-Conversation`) is ignored. The shell hands the
+  page each frame as `voice://said` (the same payload) and the played
+  position as `voice://playhead {ms}` at `voice_level_hz` (App. A) while
+  speaking, both only for the turn in flight; the answer clears when the
+  next question begins (`listening`).
 - **The overlay shows the microphone hearing.** In `listening` and
   `followup` a level bar beside the label follows the input: the shell
   emits `voice://level {level}` at `voice_level_hz` (App. A) from the
@@ -6820,7 +6829,7 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `voice_no_speech_s` | 5s | §28.6 — an end-pointed turn with no speech frame by then sends nothing (shell state, not G.1) |
 | `voice_preroll_ms` | 300ms | §28.6 — how far before the first speech frame a follow-up turn's audio starts (shell state, not G.1) |
 | `voice_session_idle_s` | 120s | §28.6 — a "Talk to it" session with no speech this long ends itself (shell state, not G.1) |
-| `voice_level_hz` | 15 | §28.6 — `voice://level` emits per second while listening (shell state, not G.1) |
+| `voice_level_hz` | 15 | §28.6 — `voice://level` emits per second while listening, and `voice://playhead` per second while speaking (shell state, not G.1) |
 | Voice sentence minimum (`MIN_SENTENCE_CHARS`) | 12 chars | §33.2 — a candidate sentence shorter than this joins the next one rather than being spoken alone |
 | Voice first-word budget | ≤ 3s on the reference box, no tools | §33.4 — an exit criterion, measured, not enforced |
 | Voice preview sentence | "Hello — I'm <instance name>. This is how I sound." | §33.5 — the only text `GET /api/voice/preview` ever speaks |

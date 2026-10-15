@@ -2,7 +2,8 @@
 <meta charset="utf-8" />
 <title>Turminder</title>
 <!--
-  The voice interface (§28.6): what the machine is doing, and what it heard.
+  The voice interface (§28.6): what the machine is doing, what it heard, and
+  what it is saying.
 
   Not a receipt at the end — a spoken turn takes seconds and the person who
   said something needs to know they were heard *now*. So: listening the moment
@@ -17,6 +18,11 @@
   input is a flat bar), the right-hand hint says what a click will do, and the
   bar along the bottom says how long the follow-up window stays open. The page
   sends no state of its own — a click is just a click, and the shell decides.
+
+  The answer is shown as it is spoken: each `voice://said` sentence laid along
+  its stretch of the reply's audio, and each word lit when `voice://playhead`
+  (the speaker's own position, not this page's clock) reaches it. No playhead,
+  no progress: a stopped reply stays lit exactly as far as it was heard.
 
   It asks for the state as well as listening for it. The window is created and
   emitted to in the same breath, so the first event of the first turn is sent
@@ -148,20 +154,40 @@
     letter-spacing: 0.02em;
     color: var(--muted);
   }
+  /* What was heard, one line: the answer below is what the card is for now,
+     and the question only has to be recognisable. */
   .heard {
-    font-size: 15px;
+    font-size: 13px;
     line-height: 1.35;
     min-height: 1.35em;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
+    color: var(--muted);
+    white-space: nowrap;
     overflow: hidden;
+    text-overflow: ellipsis;
   }
   .heard.waiting {
     opacity: 0.45;
   }
+  /* At most three lines of answer, scrolled to keep the word being said in
+     view. Spoken words in full colour, the rest dimmed. */
+  .answer {
+    position: relative;
+    margin-top: 6px;
+    font-size: 15px;
+    line-height: 1.35;
+    max-height: calc(3 * 1.35em);
+    overflow: hidden;
+    color: var(--muted);
+  }
+  .answer:empty,
+  .card[data-problem] .answer {
+    display: none;
+  }
+  .answer .lit {
+    color: var(--fg);
+  }
   .problem {
-    margin-top: 10px;
+    margin-top: 8px;
     font-size: 13px;
     line-height: 1.45;
     color: var(--problem);
@@ -200,6 +226,7 @@
     <span class="hint" id="hint"></span>
   </div>
   <div class="heard waiting" id="heard">…</div>
+  <div class="answer" id="answer"></div>
   <div class="problem" id="problem"></div>
   <div class="drain" id="drain"></div>
 </div>
@@ -213,9 +240,15 @@
   const hint = document.getElementById('hint');
   const levelFill = document.getElementById('levelFill');
   const drain = document.getElementById('drain');
+  const answer = document.getElementById('answer');
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   let hideTimer = null;
   let drainTimer = null;
+  // The answer so far: each word's span and the moment, in ms into the
+  // reply's audio, it lights. `playhead` only moves forward.
+  let words = [];
+  let saidSeqs = new Set();
+  let playhead = 0;
 
   // §28.6's table.
   const LABELS = {
@@ -264,8 +297,61 @@
     drain.style.transform = 'scaleX(0)';
   }
 
+  // Word i of n lights at its share of the sentence (§28.6) — `word_lit_at`
+  // in voice.rs, whose test pins this line.
+  function litAt(s, i, n) {
+    return s.audio_offset_ms + (s.audio_ms * i) / n;
+  }
+
+  function clearAnswer() {
+    answer.textContent = '';
+    answer.scrollTop = 0;
+    words = [];
+    saidSeqs = new Set();
+    playhead = 0;
+  }
+
+  function addSaid(s) {
+    if (saidSeqs.has(s.seq)) return;
+    saidSeqs.add(s.seq);
+    const parts = String(s.text).split(/\s+/).filter(Boolean);
+    parts.forEach((word, i) => {
+      if (answer.childNodes.length) answer.append(' ');
+      const el = document.createElement('span');
+      el.textContent = word;
+      answer.append(el);
+      words.push({ el, at: litAt(s, i, parts.length) });
+    });
+    // The voice may already be into this sentence by the time it arrives.
+    light();
+  }
+
+  function light() {
+    let current = null;
+    for (const w of words) {
+      const on = playhead >= w.at;
+      w.el.classList.toggle('lit', on);
+      if (on) current = w.el;
+    }
+    if (current) keepInView(current);
+  }
+
+  // Scroll by whole lines' worth, never past the word being said.
+  function keepInView(el) {
+    const top = el.offsetTop;
+    const bottom = top + el.offsetHeight;
+    if (bottom > answer.scrollTop + answer.clientHeight) {
+      answer.scrollTop = bottom - answer.clientHeight;
+    } else if (top < answer.scrollTop) {
+      answer.scrollTop = top;
+    }
+  }
+
   function render(state) {
     const phase = state.phase || 'idle';
+    // A new question begins: the last answer goes — inside a session, the
+    // card listening between questions still shows it until somebody speaks.
+    if (phase === 'listening' && card.dataset.phase !== 'listening') clearAnswer();
     card.dataset.phase = phase;
     // Between a session's questions it is simply listening (§28.6): the
     // follow-up's "Still" is about a window that is about to close.
@@ -276,8 +362,13 @@
     if (phase !== 'listening' && phase !== 'followup') setLevel(0);
 
     // A finished turn shows the transcript *or* the problem (§28.6), never
-    // both: two lines of question leave no room in 112 px for the reason.
+    // both; and a problem takes the answer's place, which leaves the card's
+    // 168 px room for two lines of reason.
     const showProblemOnly = phase === 'idle' && state.problem;
+    // Only a finished turn's problem takes the answer's place; a note made
+    // mid-turn (a fallback microphone) sits below the answer instead.
+    if (showProblemOnly) card.dataset.problem = '';
+    else delete card.dataset.problem;
     if (state.transcript && !showProblemOnly) {
       heard.textContent = state.transcript;
       heard.classList.remove('waiting');
@@ -311,6 +402,13 @@
   }
 
   bridge.event.listen('voice://utterance', ({ payload }) => render(payload));
+  bridge.event.listen('voice://said', ({ payload }) => addSaid(payload));
+  bridge.event.listen('voice://playhead', ({ payload }) => {
+    const ms = Number(payload.ms) || 0;
+    if (ms <= playhead) return;
+    playhead = ms;
+    light();
+  });
   bridge.event.listen('voice://level', ({ payload }) => {
     const phase = card.dataset.phase;
     if (phase === 'listening' || phase === 'followup') setLevel(payload.level);

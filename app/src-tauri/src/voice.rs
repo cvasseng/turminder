@@ -265,7 +265,8 @@ pub const STATE_EVENT: &str = "voice://state";
 /// The microphone hearing, `{level}` in 0..1 (§28.6), while `listening` and
 /// `followup` only.
 pub const LEVEL_EVENT: &str = "voice://level";
-/// App. A `voice_level_hz`: `voice://level` emits per second while listening.
+/// App. A `voice_level_hz`: `voice://level` emits per second while listening,
+/// and `voice://playhead` per second while speaking.
 pub const LEVEL_HZ: u32 = 15;
 
 /// App. A `voice_session_idle_s`: a *Talk to it* session with no speech for
@@ -379,7 +380,7 @@ pub fn followup_s(phase: Phase, session: bool) -> Option<u32> {
 }
 
 /// The overlay's size in logical pixels (§28.6 *The overlay's shape*).
-pub const OVERLAY_SIZE: (f64, f64) = (420.0, 112.0);
+pub const OVERLAY_SIZE: (f64, f64) = (420.0, 168.0);
 /// How far above the work area's bottom edge it sits, in logical pixels.
 pub const OVERLAY_LIFT: f64 = 48.0;
 
@@ -418,6 +419,14 @@ pub struct ReplyHooks<'a> {
     /// speaker: that, and not the upload or the transcript, is when the turn
     /// starts *answering* (§28.6).
     pub started: &'a mut dyn FnMut(),
+    /// Told the conversation the response belongs to, from its head
+    /// (`X-Turminder-Conversation`): the one whose `voice.said` frames are
+    /// this turn's (§28.6 *The card shows what is said*).
+    pub conversation: &'a mut dyn FnMut(&str),
+    /// Every piece handed to the speaker is counted here, in the same breath
+    /// as it is queued, so the playhead can be read off the speaker's own
+    /// progress rather than a wall clock.
+    pub clock: &'a Mutex<Playhead>,
 }
 
 /// One utterance, end to end: microphone → `POST /api/voice` → speaker.
@@ -437,6 +446,8 @@ pub fn run_utterance(
         playing,
         heard,
         started,
+        conversation,
+        clock,
     } = hooks;
     let mut result = Utterance {
         transcript: None,
@@ -481,7 +492,7 @@ pub fn run_utterance(
             }
             played += bytes.len();
             if let (Some(speaker), Some(piece)) = (speaker.as_ref(), assembler.push(bytes)) {
-                if speaker.play_wav(&piece).is_ok() && !announced {
+                if queue_counted(speaker, clock, &piece) && !announced {
                     announced = true;
                     started();
                 }
@@ -505,6 +516,9 @@ pub fn run_utterance(
                 let text = decode_rfc8187(raw);
                 heard(&text);
                 *seen.lock().expect("transcript slot poisoned") = Some(text);
+            }
+            if let Some(id) = r.header("x-turminder-conversation") {
+                conversation(id);
             }
         };
         http::post_watching_head(
@@ -558,7 +572,7 @@ pub fn run_utterance(
     }
     if !stop.load(Ordering::Acquire) {
         if let (Some(speaker), Some(tail)) = (speaker.as_ref(), assembler.flush()) {
-            if speaker.play_wav(&tail).is_ok() && !announced {
+            if queue_counted(speaker, clock, &tail) && !announced {
                 started();
             }
         }
@@ -568,6 +582,29 @@ pub fn run_utterance(
     }
     let_go(playing, speaker.as_ref());
     result
+}
+
+/// Queue one piece and count it on the playhead, under the clock's lock: a
+/// tick reading the speaker between the two would find a piece the clock
+/// has never heard of, and put the reply's words a sentence behind.
+fn queue_counted(speaker: &Speaker, clock: &Mutex<Playhead>, piece: &[u8]) -> bool {
+    let mut clock = clock.lock().expect("playhead poisoned");
+    let queued = speaker.play_wav(piece).is_ok();
+    if queued {
+        clock.queued(wav_ms(piece));
+    }
+    queued
+}
+
+/// How long a WAV runs, in ms, from its header and the samples present.
+pub fn wav_ms(bytes: &[u8]) -> f64 {
+    match audio::read_wav_header(bytes) {
+        Some(info) if info.channels > 0 && info.sample_rate > 0 && info.bits_per_sample > 0 => {
+            let frame = info.channels as usize * (info.bits_per_sample as usize / 8);
+            (info.data_bytes / frame.max(1)) as f64 * 1000.0 / info.sample_rate as f64
+        }
+        _ => 0.0,
+    }
 }
 
 /// Empty the speaker slot — if what is in it is still this turn's. A reply
@@ -674,7 +711,160 @@ impl ReplyAudio {
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         self.pending.drain(..whole);
-        Some(audio::wav(&samples, info.sample_rate))
+        Some(audio::wav_of(&samples, info.sample_rate, info.channels))
+    }
+}
+
+/* ── What is said, on the card (§28.6 *The card shows what is said*) ───── */
+
+/// A `voice.said` frame's payload, forwarded to the overlay unchanged.
+pub const SAID_EVENT: &str = "voice://said";
+/// `{ms}`: how far into the reply's audio the speaker has played.
+pub const PLAYHEAD_EVENT: &str = "voice://playhead";
+/// Frames held while the response's head has not yet named its conversation.
+/// The head is flushed before the first sentence is synthesised (§33.2), so
+/// this is a race of two sockets rather than a backlog; a handful covers it.
+const EARLY_SAID: usize = 16;
+
+/// When word `i` of a sentence's `n` lights, in ms into the reply (§28.6):
+/// sentence timing is exact, word timing within it is interpolated. The
+/// page draws by the same formula (`overlay.html`, `litAt`).
+pub fn word_lit_at(audio_offset_ms: f64, audio_ms: f64, i: usize, n: usize) -> f64 {
+    if n == 0 {
+        return audio_offset_ms;
+    }
+    audio_offset_ms + audio_ms * i as f64 / n as f64
+}
+
+/// Which `voice.said` frames reach the card (§28.6): those of the turn in
+/// flight, for the conversation its response named — any other is somebody
+/// else's words. A turn's route is made when it sends; a frame that beats
+/// the response's head is held until the head says whose it is.
+#[derive(Debug)]
+pub struct SaidRoute {
+    turn: u64,
+    conversation: Option<String>,
+    early: Vec<serde_json::Value>,
+}
+
+impl SaidRoute {
+    pub fn new(turn: u64) -> Self {
+        Self {
+            turn,
+            conversation: None,
+            early: Vec::new(),
+        }
+    }
+
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+
+    /// A frame's payload arrived while `current` is the turn in flight.
+    /// Returns what to forward now — nothing for a stale route, a malformed
+    /// payload or another conversation.
+    pub fn offer(&mut self, current: u64, payload: serde_json::Value) -> Vec<serde_json::Value> {
+        if self.turn != current || !well_formed(&payload) {
+            return Vec::new();
+        }
+        match &self.conversation {
+            None => {
+                if self.early.len() < EARLY_SAID {
+                    self.early.push(payload);
+                }
+                Vec::new()
+            }
+            Some(mine) if said_conversation(&payload) == Some(mine.as_str()) => vec![payload],
+            Some(_) => Vec::new(),
+        }
+    }
+
+    /// The response's head named the conversation: what was held for it is
+    /// forwarded now, and the rest dropped.
+    pub fn named(&mut self, conversation: &str) -> Vec<serde_json::Value> {
+        self.conversation = Some(conversation.to_string());
+        std::mem::take(&mut self.early)
+            .into_iter()
+            .filter(|p| said_conversation(p) == Some(conversation))
+            .collect()
+    }
+}
+
+fn said_conversation(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("conversation_id")
+        .and_then(serde_json::Value::as_str)
+}
+
+/// The fields the card reads (App. D.2): a frame without them would draw
+/// nothing or draw it nowhere, so it is not forwarded.
+fn well_formed(payload: &serde_json::Value) -> bool {
+    said_conversation(payload).is_some()
+        && payload
+            .get("text")
+            .is_some_and(serde_json::Value::is_string)
+        && payload
+            .get("audio_offset_ms")
+            .is_some_and(serde_json::Value::is_number)
+        && payload
+            .get("audio_ms")
+            .is_some_and(serde_json::Value::is_number)
+}
+
+/// The speaker's played position in the reply (§28.6), from what rodio
+/// reports: how many queued pieces are unfinished, and how far into the one
+/// playing now. The pieces before it are summed from their own lengths —
+/// never wall time, so a stall in the stream holds the words back with the
+/// voice instead of running them ahead of it.
+#[derive(Debug, Default)]
+pub struct Playhead {
+    /// Each queued piece's length, in ms, in queue order.
+    pieces: Vec<f64>,
+    /// What was last reported: the playhead never moves backwards.
+    last: f64,
+}
+
+/// How close to a finished piece's end a position must be to be that end
+/// still standing: rodio refreshes the position every 5 ms of samples.
+const STALE_MS: f64 = 6.0;
+
+impl Playhead {
+    pub fn queued(&mut self, ms: f64) {
+        self.pieces.push(ms.max(0.0));
+    }
+
+    /// Everything queued, in ms — where the playhead ends when the reply has
+    /// played out.
+    pub fn total_ms(&self) -> f64 {
+        self.pieces.iter().sum()
+    }
+
+    /// The playhead, from the speaker's `progress()`.
+    ///
+    /// rodio leaves a finished piece's last position in place until the next
+    /// piece plays its first sample — across a stall, or a queue that drained
+    /// and refilled between two readings, however short. So a position at
+    /// the previous piece's end is that end, not progress into this one; a
+    /// genuine reading that happens to land there only holds the playhead for
+    /// one tick, where the stale one would have run it a sentence ahead.
+    pub fn at(&mut self, unfinished: usize, position: std::time::Duration) -> f64 {
+        let finished = self.pieces.len().saturating_sub(unfinished);
+        let base: f64 = self.pieces[..finished].iter().sum();
+        let position = position.as_secs_f64() * 1000.0;
+        let ended = finished
+            .checked_sub(1)
+            .map(|i| self.pieces[i])
+            .is_some_and(|end| position >= end - STALE_MS && position <= end + 0.5);
+        let into = if unfinished == 0 || ended {
+            0.0
+        } else {
+            position
+        };
+        // Clamped to the piece playing: a position is only ever into it.
+        let current = self.pieces.get(finished).copied().unwrap_or(0.0);
+        let now = (base + into.min(current)).max(self.last);
+        self.last = now;
+        now
     }
 }
 
@@ -968,6 +1158,8 @@ pub struct Voice {
     pub follow_up: Mutex<Option<crate::wake::FollowUp>>,
     /// Deliveries waiting to be read aloud (§33.3).
     pub spoken: SpokenQueue,
+    /// Whose `voice.said` frames the card shows: the last turn that sent.
+    pub said: Mutex<Option<SaidRoute>>,
 }
 
 impl Voice {
@@ -1969,11 +2161,11 @@ mod tests {
         // A 1920×1040 work area (a 40 px panel at the bottom) at 1×.
         let p = overlay_position(area(0.0, 0.0, 1920.0, 1040.0), 1.0, OVERLAY_SIZE);
         assert_eq!(p.x, (1920.0 - 420.0) / 2.0);
-        assert_eq!(p.y, 1040.0 - 112.0 - 48.0);
+        assert_eq!(p.y, 1040.0 - 168.0 - 48.0);
         // A second monitor to the right, at 2×: physical arithmetic throughout.
         let p = overlay_position(area(1920.0, 0.0, 3840.0, 2160.0), 2.0, OVERLAY_SIZE);
         assert_eq!(p.x, 1920.0 + (3840.0 - 840.0) / 2.0);
-        assert_eq!(p.y, 2160.0 - 224.0 - 96.0);
+        assert_eq!(p.y, 2160.0 - 336.0 - 96.0);
     }
 
     #[test]
@@ -2086,5 +2278,199 @@ mod tests {
             explain(500, r#"{"message":"the transcriber fell over"}"#),
             "the transcriber fell over"
         );
+    }
+
+    /* ── Karaoke (§28.6 *The card shows what is said*) ── */
+
+    #[test]
+    fn word_i_of_n_lights_at_its_share_of_the_sentence() {
+        // A sentence 2 s long starting 1.5 s in, four words: the first lights
+        // as the sentence starts, the rest at even shares of it.
+        let at: Vec<f64> = (0..4).map(|i| word_lit_at(1500.0, 2000.0, i, 4)).collect();
+        assert_eq!(at, vec![1500.0, 2000.0, 2500.0, 3000.0]);
+        // Never past the sentence's own end, so the next sentence's first
+        // word is never beaten by this one's last.
+        assert!(word_lit_at(1500.0, 2000.0, 3, 4) < 1500.0 + 2000.0);
+        // An empty sentence is just its offset, not a division by zero.
+        assert_eq!(word_lit_at(700.0, 300.0, 0, 0), 700.0);
+    }
+
+    #[test]
+    fn the_page_lights_words_by_the_same_formula() {
+        // The page does the drawing; the formula is pinned here so the two
+        // cannot drift apart unnoticed.
+        let page = include_str!("../../dist/overlay.html");
+        assert!(
+            page.contains("s.audio_offset_ms + (s.audio_ms * i) / n"),
+            "overlay.html's litAt no longer matches word_lit_at"
+        );
+    }
+
+    fn said(conversation: &str, seq: u64) -> serde_json::Value {
+        serde_json::json!({
+            "conversation_id": conversation,
+            "run_id": "r1",
+            "seq": seq,
+            "kind": "answer",
+            "text": "Three things tomorrow.",
+            "audio_offset_ms": 0,
+            "audio_ms": 1200,
+        })
+    }
+
+    #[test]
+    fn only_the_turns_own_conversation_reaches_the_card() {
+        let mut route = SaidRoute::new(7);
+        assert!(route.named("c1").is_empty());
+        assert_eq!(route.offer(7, said("c1", 0)), vec![said("c1", 0)]);
+        // Another conversation's words — a chat on the same device, another
+        // device's turn — are not this card's.
+        assert!(route.offer(7, said("c2", 0)).is_empty());
+    }
+
+    #[test]
+    fn a_stale_turns_frames_never_land_on_a_newer_card() {
+        // The route belongs to turn 7; the shell has moved on to 8 (a press
+        // stopped the reply, or the next question began).
+        let mut route = SaidRoute::new(7);
+        route.named("c1");
+        assert!(route.offer(8, said("c1", 1)).is_empty());
+        assert_eq!(route.turn(), 7);
+    }
+
+    #[test]
+    fn frames_that_beat_the_head_wait_for_it() {
+        let mut route = SaidRoute::new(3);
+        // The WS frame arrived before the response head named the
+        // conversation: held, not shown and not lost.
+        assert!(route.offer(3, said("c1", 0)).is_empty());
+        assert!(route.offer(3, said("other", 0)).is_empty());
+        // The head arrives: only the turn's own goes through.
+        assert_eq!(route.named("c1"), vec![said("c1", 0)]);
+        assert!(
+            route.named("c1").is_empty(),
+            "held frames are forwarded once"
+        );
+        // A stale turn holds nothing either.
+        let mut route = SaidRoute::new(3);
+        assert!(route.offer(4, said("c1", 0)).is_empty());
+        assert!(route.named("c1").is_empty());
+        // And what is held is bounded.
+        let mut route = SaidRoute::new(1);
+        for seq in 0..100 {
+            route.offer(1, said("c1", seq));
+        }
+        assert_eq!(route.named("c1").len(), EARLY_SAID);
+    }
+
+    #[test]
+    fn a_malformed_said_frame_is_dropped() {
+        let mut route = SaidRoute::new(1);
+        route.named("c1");
+        let mut no_text = said("c1", 0);
+        no_text.as_object_mut().unwrap().remove("text");
+        assert!(route.offer(1, no_text).is_empty());
+        let mut bad_offset = said("c1", 0);
+        bad_offset["audio_offset_ms"] = serde_json::json!("soon");
+        assert!(route.offer(1, bad_offset).is_empty());
+        assert!(route.offer(1, serde_json::json!(null)).is_empty());
+    }
+
+    fn ms(n: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(n)
+    }
+
+    #[test]
+    fn the_playhead_is_the_finished_pieces_plus_the_current_position() {
+        let mut clock = Playhead::default();
+        clock.queued(1000.0);
+        clock.queued(500.0);
+        clock.queued(800.0);
+        // Three queued, 250 ms into the first.
+        assert_eq!(clock.at(3, ms(250)), 250.0);
+        // The first finished: its length, plus 100 ms into the second.
+        assert_eq!(clock.at(2, ms(100)), 1100.0);
+        assert_eq!(clock.at(1, ms(400)), 1900.0);
+        assert_eq!(clock.total_ms(), 2300.0);
+    }
+
+    #[test]
+    fn the_playhead_never_runs_past_the_piece_or_backwards() {
+        let mut clock = Playhead::default();
+        clock.queued(1000.0);
+        clock.queued(500.0);
+        // A position past the piece it is in reads as the piece's end.
+        assert_eq!(clock.at(2, ms(1400)), 1000.0);
+        // A reading from just before is not a step back.
+        assert_eq!(clock.at(2, ms(900)), 1000.0);
+        // Everything played: the total, however stale the position.
+        assert_eq!(clock.at(0, ms(480)), 1500.0);
+    }
+
+    #[test]
+    fn a_stall_holds_the_playhead_rather_than_jumping_it() {
+        // The stream stalled: everything queued has played and the speaker
+        // sits on silence. rodio keeps reporting the finished piece's end.
+        let mut clock = Playhead::default();
+        clock.queued(1000.0);
+        assert_eq!(clock.at(1, ms(600)), 600.0);
+        assert_eq!(clock.at(0, ms(995)), 1000.0);
+        // The next sentence arrives; before its first sample the position is
+        // still the old piece's end — not 995 ms into the new one.
+        clock.queued(2000.0);
+        assert_eq!(clock.at(1, ms(995)), 1000.0);
+        // Then it really plays.
+        assert_eq!(clock.at(1, ms(300)), 1300.0);
+    }
+
+    #[test]
+    fn a_queue_that_drains_and_refills_between_ticks_does_not_jump() {
+        // No tick saw the queue empty: the first piece ended, the next was
+        // queued, and the reading still holds the first one's end.
+        let mut clock = Playhead::default();
+        clock.queued(1000.0);
+        assert_eq!(clock.at(1, ms(600)), 600.0);
+        clock.queued(2000.0);
+        assert_eq!(clock.at(1, ms(997)), 1000.0);
+        assert_eq!(clock.at(1, ms(250)), 1250.0);
+    }
+
+    #[test]
+    fn a_reading_at_the_last_pieces_end_holds_rather_than_jumps() {
+        // Back to back, 998 ms into the second piece is indistinguishable
+        // from the first's stale end: held for a tick, never run ahead.
+        let mut clock = Playhead::default();
+        clock.queued(1000.0);
+        clock.queued(2000.0);
+        assert_eq!(clock.at(1, ms(998)), 1000.0);
+        assert_eq!(clock.at(1, ms(1100)), 2100.0);
+    }
+
+    #[test]
+    fn a_pieces_length_comes_from_its_header() {
+        // One second of 16 kHz mono is 16 000 samples.
+        assert_eq!(wav_ms(&audio::wav(&vec![0i16; 16_000], 16_000)), 1000.0);
+        assert_eq!(wav_ms(&audio::wav(&vec![0i16; 4_000], 16_000)), 250.0);
+        assert_eq!(wav_ms(b"not a wav"), 0.0);
+        // Stereo: 32 000 interleaved samples are one second, not two.
+        assert_eq!(
+            wav_ms(&audio::wav_of(&vec![0i16; 32_000], 16_000, 2)),
+            1000.0
+        );
+    }
+
+    #[test]
+    fn a_stereo_reply_is_replayed_as_stereo() {
+        // The pieces keep the reply's channel count: wrapped as mono, stereo
+        // plays at half speed an octave down, and every length is doubled
+        // against the service's offsets.
+        let mut assembler = ReplyAudio::default();
+        let piece = assembler
+            .push(&audio::wav_of(&[7i16; 800], 22_050, 2))
+            .expect("a piece");
+        let info = audio::read_wav_header(&piece).expect("a WAV");
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.sample_rate, 22_050);
+        assert_eq!(info.data_bytes, 1600);
     }
 }
