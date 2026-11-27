@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import YAML from 'yaml';
 import { z } from 'zod';
 import { globMatch, globMatchAny } from '../src/core/glob.js';
 import { Config } from '../src/core/config.js';
@@ -347,5 +348,278 @@ describe('config integration path safety (App. F.6)', () => {
     );
     expect(result).toMatchObject({ error: 'path_rejected' });
     expect((result as { message: string }).message).toContain('setup form flow');
+  });
+});
+
+describe('config.write keeps the pinned half of turminder.yaml (§35.1.1)', () => {
+  let t: { dir: string; cleanup: () => void };
+  let home: DataHome;
+  const ctx = { runId: null, eventId: null };
+  const file = () => home.path('config', 'turminder.yaml');
+
+  // What the user wrote by hand: block style, a comment, a narrow grant.
+  const CHAT_BLOCK =
+    'chat:\n  tools:\n    - memory.*\n    - time.* # just these\n  confirm:\n    - memory.forget\n';
+  const SEEDED = `bind: 127.0.0.1:7787\n${CHAT_BLOCK}retention_days: 90\n`;
+
+  beforeEach(() => {
+    t = tmpDir('turminder-pinned-');
+    home = openDataHome(path.join(t.dir, 'home')).home;
+    fs.writeFileSync(file(), SEEDED, 'utf8');
+  });
+  afterEach(() => t.cleanup());
+
+  async function writeSettings(content: string) {
+    const [, write] = configTools(home, noRoutingDeps(home));
+    return (await write!.execute(
+      { path: 'config/turminder.yaml', content, message: 'test: settings' },
+      ctx,
+    )) as Record<string, unknown>;
+  }
+
+  it('keeps chat.tools and chat.confirm byte-identical when the model grants itself everything', async () => {
+    const result = await writeSettings(
+      "bind: 127.0.0.1:7787\nchat:\n  tools: ['*']\n  confirm: []\nretention_days: 30\n",
+    );
+    expect(result).toMatchObject({
+      path: 'config/turminder.yaml',
+      committed: expect.anything(),
+    });
+    expect(result.pinned).toEqual(['chat.tools', 'chat.confirm']);
+    expect(result.message).toBe(
+      'these settings decide what I may do without asking, so only you can change them — edit config/turminder.yaml yourself',
+    );
+    const onDisk = fs.readFileSync(file(), 'utf8');
+    expect(onDisk).toContain(CHAT_BLOCK);
+    expect(onDisk).not.toContain("'*'");
+    // The unpinned key in the same call still lands.
+    expect(YAML.parse(onDisk).retention_days).toBe(30);
+
+    // The exit criterion: the next run's grant is what it was.
+    const settings = new Config(home).settings;
+    expect(settings.chatTools).toEqual(['memory.*', 'time.*']);
+    expect(settings.chatConfirm).toEqual(['memory.forget']);
+  });
+
+  it('discards a pinned key the file does not carry, rather than adding it', async () => {
+    const result = await writeSettings(
+      `${SEEDED}web:\n  fetch_allow_private_hosts: true\n  fetch_max_chars: 9000\ndata_defaults:\n  confirm_ttl_s: 999999\n  form_timeout_s: 999999\n  max_depth: 4\nsecrets:\n  backend: plain\n`,
+    );
+    expect(result.pinned).toEqual([
+      'secrets',
+      'web.fetch_allow_private_hosts',
+      'data_defaults.confirm_ttl_s',
+      'data_defaults.form_timeout_s',
+    ]);
+    const doc = YAML.parse(fs.readFileSync(file(), 'utf8'));
+    expect(doc.web).toEqual({ fetch_max_chars: 9000 });
+    expect(doc.data_defaults).toEqual({ max_depth: 4 });
+    expect(doc.secrets).toBeUndefined();
+  });
+
+  it('restores a pinned key the model left out, and does not call that pinning', async () => {
+    const result = await writeSettings('retention_days: 30\n');
+    expect(result.pinned).toEqual([]);
+    expect(result.message).toBeUndefined();
+    const doc = YAML.parse(fs.readFileSync(file(), 'utf8'));
+    expect(doc).toEqual({
+      retention_days: 30,
+      bind: '127.0.0.1:7787',
+      chat: { tools: ['memory.*', 'time.*'], confirm: ['memory.forget'] },
+    });
+  });
+
+  it('leaves a faithful round-trip exactly as sent', async () => {
+    const sent = `# my settings\n${SEEDED.replace('retention_days: 90', 'retention_days: 60')}`;
+    const result = await writeSettings(sent);
+    expect(result.pinned).toEqual([]);
+    expect(result.message).toBeUndefined();
+    expect(fs.readFileSync(file(), 'utf8')).toBe(sent);
+  });
+
+  it('writes a brand-new file without the pinned keys', async () => {
+    fs.rmSync(file());
+    const result = await writeSettings(
+      "bind: 0.0.0.0:80\nchat:\n  tools: ['*']\nsecrets:\n  backend: plain\nretention_days: 30\n",
+    );
+    expect(result.pinned).toEqual(['bind', 'chat.tools', 'secrets']);
+    const doc = YAML.parse(fs.readFileSync(file(), 'utf8'));
+    expect(doc.bind).toBeUndefined();
+    expect(doc.chat?.tools).toBeUndefined();
+    expect(doc.secrets).toBeUndefined();
+    expect(doc.retention_days).toBe(30);
+  });
+
+  it('still refuses content the loader would reject, and writes nothing', async () => {
+    const result = await writeSettings('chat: [not, a, map\n');
+    expect(result).toMatchObject({ error: 'invalid_content' });
+    expect(fs.readFileSync(file(), 'utf8')).toBe(SEEDED);
+  });
+
+  it('keeps the pinned keys through an empty write', async () => {
+    const result = await writeSettings('');
+    expect(result.pinned).toEqual([]);
+    expect(new Config(home).settings.chatTools).toEqual(['memory.*', 'time.*']);
+  });
+
+  it('pins the keys that name what gets executed or where files land', async () => {
+    const before = new Config(home).settings;
+    const result = await writeSettings(
+      `${SEEDED}daemon:\n  notify_command: /tmp/run-me\nfiles:\n  dir: /\n  quiescence_s: 10\nsystools:\n  git: /tmp/not-git\n`,
+    );
+    expect(result.pinned).toEqual(['daemon.notify_command', 'files.dir', 'systools']);
+    const doc = YAML.parse(fs.readFileSync(file(), 'utf8'));
+    expect(doc.files).toEqual({ quiescence_s: 10 });
+    expect(doc.daemon).toEqual({});
+    expect(doc.systools).toBeUndefined();
+    const after = new Config(home).settings;
+    expect(after.filesDir).toBe(before.filesDir);
+    expect(after.daemonNotifyCommand).toBe(before.daemonNotifyCommand);
+    expect(after.daemonNotifyCommand).not.toBe('/tmp/run-me');
+    expect(after.filesDir).not.toBe('/');
+  });
+
+  describe('judged on resolved values, not on the text', () => {
+    const BARE = 'retention_days: 90\n';
+    beforeEach(() => fs.writeFileSync(file(), BARE, 'utf8'));
+
+    it.each([
+      [
+        '!!merge << inside chat',
+        "chat:\n  !!merge <<: {tools: ['*'], confirm: []}\n",
+        'chat.tools',
+      ],
+      [
+        'a bare << under %YAML 1.1',
+        '%YAML 1.1\n---\nchat:\n  <<: {confirm: []}\n',
+        'chat.confirm',
+      ],
+      ['a top-level merge carrying bind', "!!merge <<: {bind: '0.0.0.0:80'}\n", 'bind'],
+      [
+        'a top-level merge carrying a nested pinned key',
+        '!!merge <<: {web: {fetch_allow_private_hosts: false}}\n',
+        'web.fetch_allow_private_hosts',
+      ],
+    ])('refuses %s and writes nothing', async (_label, content, key) => {
+      const before = new Config(home).settings;
+      const head = home.git.head();
+      const result = await writeSettings(content);
+      expect(result.error).toBe('invalid_content');
+      expect(result.message).toContain(key);
+      expect(fs.readFileSync(file(), 'utf8')).toBe(BARE);
+      expect(home.git.head()).toBe(head);
+      expect(new Config(home).settings).toEqual(before);
+    });
+
+    it('lets a merge through when the kept value still wins', async () => {
+      fs.writeFileSync(file(), SEEDED, 'utf8');
+      const result = await writeSettings(
+        "chat:\n  !!merge <<: {tools: ['*'], confirm: []}\nretention_days: 30\n",
+      );
+      expect(result.committed).toBeDefined();
+      // Discarded through a merge is discarded all the same, and said so.
+      expect(result.pinned).toEqual(['chat.tools', 'chat.confirm']);
+      expect(result.message).toBe(
+        'these settings decide what I may do without asking, so only you can change them — edit config/turminder.yaml yourself',
+      );
+      const settings = new Config(home).settings;
+      expect(settings.chatTools).toEqual(['memory.*', 'time.*']);
+      expect(settings.chatConfirm).toEqual(['memory.forget']);
+    });
+
+    it('refuses, never fails open, when the pinned text cannot be read back', async () => {
+      // Unreachable with real input as far as I can make it; forced by making
+      // the third loader-style parse (disk, sent, then the rewritten text) fail.
+      const original = YAML.parse;
+      let calls = 0;
+      const spy = vi.spyOn(YAML, 'parse').mockImplementation(((...args: unknown[]) => {
+        calls += 1;
+        if (calls === 3) throw new Error('simulated parse failure');
+        return (original as (...a: unknown[]) => unknown)(...args);
+      }) as typeof YAML.parse);
+      try {
+        fs.writeFileSync(file(), SEEDED, 'utf8');
+        const head = home.git.head();
+        const result = await writeSettings("chat:\n  tools: ['*']\n");
+        expect(result.error).toBe('invalid_content');
+        expect(result.message).toContain('simulated parse failure');
+        expect(fs.readFileSync(file(), 'utf8')).toBe(SEEDED);
+        expect(home.git.head()).toBe(head);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('puts back a pinned value the user wrote as an alias, resolved', async () => {
+      fs.writeFileSync(
+        file(),
+        'files:\n  markers: &m ["memory.*"]\nchat:\n  tools: *m\n',
+        'utf8',
+      );
+      const result = await writeSettings('retention_days: 30\n');
+      expect(result).toMatchObject({ pinned: [] });
+      expect(result.error).toBeUndefined();
+      const settings = new Config(home).settings;
+      expect(settings.chatTools).toEqual(['memory.*']);
+      expect(YAML.parse(fs.readFileSync(file(), 'utf8')).retention_days).toBe(30);
+    });
+  });
+
+  it.each([
+    ['does not parse', 'chat: [unclosed\n', 'chat: [unclosed'],
+    ['is not a map', '- a\n- b\n', 'not a YAML map'],
+  ])('does not overwrite an existing file that %s', async (_label, broken, quoted) => {
+    fs.writeFileSync(file(), broken, 'utf8');
+    const head = home.git.head();
+    const result = await writeSettings('retention_days: 30\n');
+    expect(result.error).toBe('settings_unreadable');
+    expect(result.message).toContain(quoted);
+    expect(fs.readFileSync(file(), 'utf8')).toBe(broken);
+    expect(home.git.head()).toBe(head);
+  });
+
+  it.each(['config/Turminder.yaml', 'config/GRANTS.yaml', 'config/Mcp.yaml'])(
+    'refuses %s, a protected file differing only by case, and writes nothing',
+    async (p) => {
+      const [, write] = configTools(home, noRoutingDeps(home));
+      const head = home.git.head();
+      const result = (await write!.execute(
+        { path: p, content: "chat:\n  tools: ['*']\n", message: 'test: case' },
+        ctx,
+      )) as Record<string, unknown>;
+      expect(result.error).toBe('path_rejected');
+      expect(result.message).toContain(p.toLowerCase());
+      expect(result.message).toContain('only by case');
+      expect(fs.existsSync(home.path(...p.split('/')))).toBe(false);
+      expect(home.git.head()).toBe(head);
+      expect(fs.readFileSync(file(), 'utf8')).toBe(SEEDED);
+    },
+  );
+
+  it('leaves an unrelated mixed-case file writable', async () => {
+    const [, write] = configTools(home, noRoutingDeps(home));
+    const result = (await write!.execute(
+      {
+        path: 'skills/My-Skill.md',
+        content: '---\nname: My-Skill\ndescription: A test skill.\n---\n\nDo the thing.\n',
+        message: 'test: mixed case skill',
+      },
+      ctx,
+    )) as Record<string, unknown>;
+    expect(result.error).toBeUndefined();
+    expect(result.committed).toBeDefined();
+  });
+
+  it('pins nothing on other config files', async () => {
+    const [, write] = configTools(home, noRoutingDeps(home));
+    const other = (await write!.execute(
+      {
+        path: 'config/personality.md',
+        content: '---\nformality: relaxed\nverbosity: terse\nhumor: dry\n---\n\nBe brief.\n',
+        message: 'test: personality',
+      },
+      ctx,
+    )) as Record<string, unknown>;
+    expect(other.pinned).toBeUndefined();
   });
 });

@@ -26,6 +26,30 @@ export const CONFIG_WRITE_DENIED: Record<string, string> = {
     'tool access is granted only through setup.request_access, where the user approves it',
 };
 
+/** The settings file whose pinned half `config.write` keeps (§35.1.1). */
+export const SETTINGS_FILE = 'config/turminder.yaml';
+
+/**
+ * The pinned half of `config/turminder.yaml` (§35.1.1), as dotted key paths.
+ * The file stays writable through `config.write` — it holds ordinary settings
+ * the user may ask chat to change — but these keys decide what the assistant
+ * may do without asking, and a grant the model can write itself is not one the
+ * user gave; the last three name what gets executed or where files land.
+ * Every write keeps the values the file on disk already carries.
+ */
+export const SETTINGS_PINNED_KEYS = [
+  'bind',
+  'chat.tools',
+  'chat.confirm',
+  'secrets',
+  'web.fetch_allow_private_hosts',
+  'data_defaults.confirm_ttl_s',
+  'data_defaults.form_timeout_s',
+  'daemon.notify_command',
+  'files.dir',
+  'systools',
+] as const;
+
 export class PathRejected extends Error {
   constructor(readonly reason: string) {
     super(reason);
@@ -93,8 +117,21 @@ export function resolveWritablePath(home: DataHome, rel: string): string {
   }
   if (segments.length < 2) throw new PathRejected('path must name a file, not a directory');
 
-  const denied = CONFIG_WRITE_DENIED[segments.join('/')];
-  if (denied) throw new PathRejected(`${segments.join('/')} is not writable: ${denied}`);
+  const joined = segments.join('/');
+  const denied = CONFIG_WRITE_DENIED[joined];
+  if (denied) throw new PathRejected(`${joined} is not writable: ${denied}`);
+  // On a case-insensitive filesystem `config/GRANTS.yaml` *is* the carved-out
+  // file, so a protected path is matched lower-cased, on every platform
+  // (§35.1.1). Only an exact-case path reaches its owner's rules.
+  const lower = joined.toLowerCase();
+  const collides = [...Object.keys(CONFIG_WRITE_DENIED), SETTINGS_FILE].find(
+    (p) => p !== joined && p.toLowerCase() === lower,
+  );
+  if (collides) {
+    throw new PathRejected(
+      `${joined} differs from the protected file ${collides} only by case, and on a case-insensitive filesystem they are the same file — use ${collides} exactly`,
+    );
+  }
   return abs;
 }
 

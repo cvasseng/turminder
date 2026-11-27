@@ -682,10 +682,14 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
 
         const patterns = patternsToRecord(request, matched.missing);
         const source = [...new Set(matched.missing.map((t) => t.source))].join(', ');
-        deps.grants.add(
+        const recorded = deps.grants.add(
           patterns.map((pattern) => ({ pattern, level, reason: args.reason, source })),
           `setup: grant ${patterns.join(', ')} to chat`,
         );
+        // The user said yes, but the file that would carry it does not load:
+        // nothing was recorded, and claiming otherwise would be a grant that
+        // vanishes on the first call (§35.1.2).
+        if ('error' in recorded) return recorded;
         return accessResult(outcome, matched, {
           level,
           patterns,

@@ -1,17 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import matter from 'gray-matter';
+import YAML from 'yaml';
 import { z } from 'zod';
 import { parseFrontmatter } from '../../core/config.js';
 import type { DataHome } from '../../core/datadir.js';
 import { log } from '../../core/logger.js';
-import { PathRejected, resolveInside, resolveWritablePath } from '../paths.js';
+import {
+  PathRejected,
+  SETTINGS_FILE,
+  SETTINGS_PINNED_KEYS,
+  resolveInside,
+  resolveWritablePath,
+} from '../paths.js';
 import { validateWrite } from '../validate-write.js';
 import type { FormBroker } from '../../chat/forms.js';
 import { declined, type FieldSpec } from '../../chat/forms.js';
 import type { ModelRouter } from '../../model/router.js';
 import type { ResolvedEndpoint } from '../../model/types.js';
-import type { ToolContext, ToolDefinition } from '../types.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
 
 const l = log('tool:config');
 
@@ -97,6 +105,163 @@ function keepApproved(
     (key) => key in sent && JSON.stringify(sent[key]) !== JSON.stringify(current[key]),
   );
   return { data, pinned };
+}
+
+/** The result `message` when a `turminder.yaml` write named a pinned key (§35.1.1). */
+const SETTINGS_PINNED_MESSAGE =
+  'these settings decide what I may do without asking, so only you can change them — edit config/turminder.yaml yourself';
+
+/**
+ * Parse a settings document the way `loadYamlFile` does — plain `YAML.parse`,
+ * default options, empty meaning `{}` — so merge keys, anchors and aliases
+ * resolve here exactly as they will when the file is next loaded. (Secret
+ * interpolation comes after that and is the same function of the same text
+ * on both sides, so it cannot make two pinned values differ.)
+ */
+function parseAsLoader(text: string): Record<string, unknown> | string {
+  let raw: unknown;
+  try {
+    raw = YAML.parse(text);
+  } catch (e) {
+    return (e as Error).message;
+  }
+  if (raw === null || raw === undefined) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) return 'the document is not a YAML map';
+  return raw as Record<string, unknown>;
+}
+
+function hasPath(obj: Record<string, unknown>, at: string[]): boolean {
+  let cur: unknown = obj;
+  for (const seg of at) {
+    if (cur === null || typeof cur !== 'object' || Array.isArray(cur)) return false;
+    if (!Object.prototype.hasOwnProperty.call(cur, seg)) return false;
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return true;
+}
+
+function getPath(obj: Record<string, unknown>, at: string[]): unknown {
+  let cur: unknown = obj;
+  for (const seg of at) {
+    if (cur === null || typeof cur !== 'object' || Array.isArray(cur)) return undefined;
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
+function containsAlias(node: unknown): boolean {
+  if (!YAML.isNode(node)) return false;
+  if (YAML.isAlias(node)) return true;
+  let found = false;
+  YAML.visit(node, {
+    Alias() {
+      found = true;
+      return YAML.visit.BREAK;
+    },
+  });
+  return found;
+}
+
+export type PinnedSettings =
+  { content: string; pinned: string[] } | { error: string; message: string };
+
+/**
+ * `config/turminder.yaml`'s pinned half (§35.1.1), the settings-file twin of
+ * `keepApproved`: every `SETTINGS_PINNED_KEYS` entry takes the value the file
+ * on disk carries, whatever was sent — absent on disk stays absent, so a new
+ * file is written without them. Edited as a YAML document rather than
+ * re-serialised data, so the rest of the file keeps the model's comments and
+ * layout and a pinned value comes back byte for byte as the user wrote it —
+ * except one written through an alias, which comes back as its resolved value
+ * because the anchor it points at may not exist in the new text.
+ *
+ * Putting keys back by path is not the guarantee, because the loader resolves
+ * merge keys the AST paths never show (`chat: {<<: {tools: ['*']}}`). The
+ * guarantee is the last step: the text about to be written and the file on
+ * disk are both parsed as the loader parses them, and every pinned path must
+ * be deep-equal between the two, or nothing is written.
+ *
+ * `null` means the sent content is not a YAML map at all; the caller leaves
+ * it to `validateWrite`, which says what is wrong with it.
+ */
+export function keepPinnedSettings(sent: string, onDisk: string | null): PinnedSettings | null {
+  const disk = onDisk === null ? {} : parseAsLoader(onDisk);
+  if (typeof disk === 'string') {
+    // As grants.yaml (§35.1.2): an existing file with nothing readable to
+    // keep is not one to write over — the pinned values would be lost.
+    return toolError(
+      'settings_unreadable',
+      `config/turminder.yaml on disk does not parse (${disk}), so its protected settings cannot be kept. Nothing was written: the user has to fix or revert that file first.`,
+    );
+  }
+  const doc = YAML.parseDocument(sent);
+  if (doc.errors.length || (doc.contents !== null && !YAML.isMap(doc.contents))) return null;
+  const sentPlain = parseAsLoader(sent);
+  if (typeof sentPlain === 'string') return null;
+  const current = onDisk === null ? null : YAML.parseDocument(onDisk);
+
+  const pinned: string[] = [];
+  let changed = false;
+  for (const key of SETTINGS_PINNED_KEYS) {
+    const at = key.split('.');
+    // Sent literally, or reached through a merge key: either way the model
+    // sent it, and a discarded value is named in `pinned` (§35.1.1).
+    const sentLiteral = doc.hasIn(at);
+    const sentHas = sentLiteral || hasPath(sentPlain, at);
+    const keepHas = hasPath(disk, at);
+    // A read-modify-write that round-trips a pinned value faithfully is left
+    // exactly as sent, and not told off for it.
+    if (sentHas && keepHas && isDeepStrictEqual(getPath(sentPlain, at), getPath(disk, at))) {
+      continue;
+    }
+    if (sentHas) pinned.push(key);
+    if (keepHas) {
+      // A sent parent that is not a map (`chat: off`, `chat: *c`) cannot hold
+      // the kept value; the resolved check below decides that file.
+      const parent = at.slice(0, -1);
+      if (parent.length && doc.hasIn(parent) && !YAML.isMap(doc.getIn(parent, true))) continue;
+      const node = current?.hasIn(at) ? current.getIn(at, true) : undefined;
+      doc.setIn(
+        at,
+        YAML.isNode(node) && !containsAlias(node)
+          ? node.clone()
+          : doc.createNode(getPath(disk, at)),
+      );
+      changed = true;
+    } else if (sentLiteral) {
+      doc.deleteIn(at);
+      changed = true;
+    }
+  }
+  let content = sent;
+  let written: Record<string, unknown> | string;
+  try {
+    if (changed) content = doc.toString();
+    written = parseAsLoader(content);
+  } catch (e) {
+    written = (e as Error).message;
+  }
+  // The check never fails open: text it cannot read back is text it cannot
+  // vouch for, so it is refused rather than handed on unpinned.
+  if (typeof written === 'string') {
+    return toolError(
+      'invalid_content',
+      `config/turminder.yaml: the content left after keeping the protected settings does not parse (${written}). Nothing was written.`,
+    );
+  }
+  for (const key of SETTINGS_PINNED_KEYS) {
+    const at = key.split('.');
+    const same =
+      hasPath(written, at) === hasPath(disk, at) &&
+      isDeepStrictEqual(getPath(written, at), getPath(disk, at));
+    if (!same) {
+      return toolError(
+        'invalid_content',
+        `config/turminder.yaml: ${key} would not keep its current value (a merge key, anchor or alias reaches it). Nothing was written. Leave ${key} alone — only the user can change it.`,
+      );
+    }
+  }
+  return { content, pinned };
 }
 
 /** G.2's vocabulary order — the effort field's options follow it rather than
@@ -284,7 +449,9 @@ function directoryResult(abs: string): { error: 'is_directory'; files: string[] 
  * with the form above when a real choice exists, and keeps what a human
  * already chose otherwise. What a handler may *call* gets the stronger form of
  * the same rule: the approved half is kept as it is on every write, and a new
- * handler is `handler.create`'s to make (F.6, F.20).
+ * handler is `handler.create`'s to make (F.6, F.20). `config/turminder.yaml`
+ * gets the same rule by key: its grant-deciding settings are kept as they are
+ * on disk (§35.1.1), the rest of it stays the model's to write.
  */
 export function configTools(home: DataHome, deps: ConfigToolsDeps): ToolDefinition[] {
   return [
@@ -364,12 +531,33 @@ export function configTools(home: DataHome, deps: ConfigToolsDeps): ToolDefiniti
         }
         const rel = path.relative(home.root, abs);
         let content = args.content;
-        let extra: {
-          routing: RoutingResult;
-          ignored: RoutingKey[];
-          pinned?: ApprovedKey[];
-          message?: string;
-        } | null = null;
+        let extra:
+          | {
+              routing: RoutingResult;
+              ignored: RoutingKey[];
+              pinned?: ApprovedKey[];
+              message?: string;
+            }
+          | { pinned: string[]; message?: string }
+          | null = null;
+
+        if (rel.toLowerCase() === SETTINGS_FILE) {
+          const kept = keepPinnedSettings(
+            content,
+            fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null,
+          );
+          if (kept && 'error' in kept) {
+            l.warn({ path: rel, error: kept.error }, 'refused a settings write');
+            return kept;
+          }
+          if (kept) {
+            content = kept.content;
+            extra = {
+              pinned: kept.pinned,
+              ...(kept.pinned.length ? { message: SETTINGS_PINNED_MESSAGE } : {}),
+            };
+          }
+        }
 
         if (/^handlers\/[^/]+\.md$/.test(rel)) {
           // Both refusals come before anything else, the routing form

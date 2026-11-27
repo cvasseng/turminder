@@ -104,6 +104,32 @@ describe('the runtime grant store (App. F.7)', () => {
     e.cleanup();
   });
 
+  it('refuses to add over a file that does not parse, and leaves it byte-identical (§35.1.2)', () => {
+    const e = storeEnv();
+    const broken = 'grants:\n  - pattern: github.*\n    level: tools\n   reason: [unclosed\n';
+    write(e.home.path('config', 'grants.yaml'), broken);
+    const head = e.home.git.head();
+    const result = e.grants.add([{ pattern: 'clock.*', level: 'tools' }], 'grant');
+    expect(result).toMatchObject({ error: 'grants_unreadable' });
+    const message = (result as { message: string }).message;
+    expect(message).toContain('not valid YAML');
+    expect(message).toMatch(/fix or revert/);
+    expect(fs.readFileSync(e.home.path('config', 'grants.yaml'), 'utf8')).toBe(broken);
+    expect(e.home.git.head()).toBe(head);
+    e.cleanup();
+  });
+
+  it('refuses to add over a file that parses but does not validate', () => {
+    const e = storeEnv();
+    const invalid = 'grants:\n  - pattern: 5\n    level: shouting\n';
+    write(e.home.path('config', 'grants.yaml'), invalid);
+    const result = e.grants.add([{ pattern: 'clock.*', level: 'tools' }], 'grant');
+    expect(result).toMatchObject({ error: 'grants_unreadable' });
+    expect((result as { message: string }).message).toContain('failed validation');
+    expect(fs.readFileSync(e.home.path('config', 'grants.yaml'), 'utf8')).toBe(invalid);
+    e.cleanup();
+  });
+
   it('is not writable by config.write — a self-granted capability is not a grant', () => {
     const e = storeEnv();
     expect(() => resolveWritablePath(e.home, 'config/grants.yaml')).toThrow(PathRejected);
@@ -356,6 +382,47 @@ describe('setup.request_access, end to end', () => {
     expect(call.result_excerpt).toContain('cancelled');
     expect(fs.existsSync(path.join(h.dataDir, 'config', 'grants.yaml'))).toBe(false);
     expect(h.service.tools.get('clock.now')).not.toBeNull();
+    expect(h.service.grants.covers(h.service.chatGrants(), 'clock.now')).toBeNull();
+  });
+
+  it('an approval over an unreadable grants.yaml records nothing and says so (§35.1.2)', async () => {
+    h = await bootService({ onboarded: true, watchFiles: false });
+    await installClock(h);
+    const grantsFile = path.join(h.dataDir, 'config', 'grants.yaml');
+    const broken = 'grants:\n  - pattern: github.*\n    level: tools\n   reason: [unclosed\n';
+    write(grantsFile, broken);
+    h.app.config.reload();
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    await client.hello(['chat', 'forms']);
+
+    let asked = false;
+    h.fake.always((req) => {
+      if (req.body.tools && !asked) {
+        asked = true;
+        return {
+          toolCalls: [
+            { name: 'setup.request_access', args: { tools: ['clock.*'], reason: 'the time' } },
+          ],
+        };
+      }
+      return { text: 'The grants file needs fixing first.' };
+    });
+
+    const sent = h.service.chat.send({ text: 'use the clock server' });
+    const form = await client.next('form.request', 15000);
+    client.send('form.submit', {
+      form_id: form.payload.form_id,
+      values: { decision: 'Yes — let it use these on its own' },
+    });
+    await drain(h);
+
+    const call = h.service.repos.trace
+      .forEvent(sent.eventId)
+      .find((t) => t.kind === 'tool_call')!.data as any;
+    expect(call.result_excerpt).toContain('grants_unreadable');
+    expect(call.result_excerpt).toContain('not valid YAML');
+    expect(call.result_excerpt).not.toContain('"granted":true');
+    expect(fs.readFileSync(grantsFile, 'utf8')).toBe(broken);
     expect(h.service.grants.covers(h.service.chatGrants(), 'clock.now')).toBeNull();
   });
 

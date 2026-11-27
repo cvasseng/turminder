@@ -1,3 +1,4 @@
+import { errMessage, UserFacingError } from '../core/errors.js';
 import { log } from '../core/logger.js';
 import { nowIso } from '../core/time.js';
 import { writeGrants, type Config } from '../core/config.js';
@@ -7,6 +8,12 @@ import { globMatchAny } from '../core/glob.js';
 import type { Grants } from './dispatcher.js';
 
 const l = log('grants');
+
+/** `GrantStore.add`'s refusal when the file is there but does not load (§35.1.2). */
+export interface GrantsUnreadable {
+  error: 'grants_unreadable';
+  message: string;
+}
 
 export interface GrantInput {
   pattern: string;
@@ -72,9 +79,24 @@ export class GrantStore {
   /**
    * Record grants and commit. Re-granting the same pattern replaces it, so
    * changing your mind about the level is one submit rather than two files.
+   *
+   * A file that exists and does not load is refused, not rewritten (§35.1.2):
+   * `records()` reads it as empty, so writing on top of that would replace
+   * every grant the user ever approved with this one.
    */
-  add(inputs: GrantInput[], message: string): GrantRecord[] {
-    const existing = this.records();
+  add(inputs: GrantInput[], message: string): GrantRecord[] | GrantsUnreadable {
+    let existing: GrantRecord[];
+    try {
+      existing = this.config.grants().grants;
+    } catch (e) {
+      const reason =
+        e instanceof UserFacingError && e.detail ? `${e.message}: ${e.detail}` : errMessage(e);
+      l.error({ err: reason }, 'config/grants.yaml is unusable; refusing to overwrite it');
+      return {
+        error: 'grants_unreadable',
+        message: `config/grants.yaml exists but cannot be read (${reason}). Nothing was recorded: fix or revert that file first, then ask again.`,
+      };
+    }
     const replacing = new Set(inputs.map((i) => i.pattern));
     const added: GrantRecord[] = inputs.map((input) => ({
       pattern: input.pattern,
