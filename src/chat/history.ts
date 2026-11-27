@@ -111,6 +111,82 @@ function userParts(
   return [{ type: 'text', text: body }, ...parts];
 }
 
+/** §35.5 / App. A `history_block_rows`: the start moves only in blocks of this many rows. */
+export const HISTORY_BLOCK_ROWS = 10;
+/** §35.5 / App. A `history_share`: history may cost at most this share of the window. */
+export const HISTORY_SHARE = 0.5;
+/** §35.5: a row costs `ceil(chars / 3)` tokens — the same 3 as §20.11's starting ratio. */
+const HISTORY_CHARS_PER_TOKEN = 3;
+
+/**
+ * What one stored row costs as history (§35.5.1): its context text exactly as
+ * `toModelMessage` renders it — the run-record line included, the display
+ * `text` never. A user turn's pictures are bytes, not characters, so only its
+ * text part counts, rendered as it is once out of the image window (the
+ * marker lines included): the cost must be a function of the row alone, or the
+ * start would move whenever an endpoint's vision changed. A row
+ * `toModelMessages` would drop costs nothing, because nothing of it is sent.
+ */
+export function historyRowCost(turn: Turn): number {
+  const message = toModelMessage(turn, { kind: 'elided' });
+  let chars = 0;
+  if (typeof message.content === 'string') {
+    if (turn.role === 'assistant' && !message.content.trim()) return 0;
+    chars = message.content.length;
+  } else if (Array.isArray(message.content)) {
+    for (const part of message.content) if (part.type === 'text') chars += part.text.length;
+  }
+  return Math.ceil(chars / HISTORY_CHARS_PER_TOKEN);
+}
+
+/**
+ * Where the history sent to the model begins (§35.5.1), as an index into the
+ * conversation's rows in `seq` order, counted from its first row. The smallest
+ * multiple of `HISTORY_BLOCK_ROWS` whose suffix is at most `maxRows` rows
+ * (`chat_context_turns`) and at most `floor(window × HISTORY_SHARE)` tokens,
+ * moved forward to the next user turn if it lands on an assistant one; when no
+ * block fits, the last user turn, so the message being answered is always sent
+ * and §20.11 deals with the rest.
+ *
+ * The point is the cache (§20.5): taking the newest N rows moved the first
+ * history message on every run once a conversation passed N, and llama.cpp
+ * re-read the whole prompt each time. Block-aligned, it moves once per block.
+ * It is a pure function of the stored rows and `window` — nothing persisted —
+ * so two runs over the same rows and window always agree. An unknown window
+ * leaves only the row ceiling, as §20.11 skips its budget when `W` is unknown.
+ */
+export function historyStart(
+  rows: readonly Turn[],
+  opts: { maxRows: number; window?: number | undefined },
+): number {
+  const n = rows.length;
+  if (!n) return 0;
+  const budget =
+    opts.window !== undefined
+      ? Math.floor(opts.window * HISTORY_SHARE)
+      : Number.POSITIVE_INFINITY;
+  // suffix[i] = cost of rows[i..]
+  const suffix = new Array<number>(n + 1).fill(0);
+  for (let i = n - 1; i >= 0; i--) suffix[i] = suffix[i + 1]! + historyRowCost(rows[i]!);
+  for (let start = 0; start < n; start += HISTORY_BLOCK_ROWS) {
+    if (n - start > opts.maxRows || suffix[start]! > budget) continue;
+    // A history that opens on an assistant turn confuses some chat templates.
+    // With no user turn after it, the block is sent as it is.
+    for (let i = start; i < n; i++) if (rows[i]!.role === 'user') return i;
+    return start;
+  }
+  for (let i = n - 1; i >= 0; i--) if (rows[i]!.role === 'user') return i;
+  return n - 1;
+}
+
+/** The rows sent as history (§35.5.1): `rows[historyStart(rows, opts)..]`. */
+export function selectHistory(
+  rows: readonly Turn[],
+  opts: { maxRows: number; window?: number | undefined },
+): Turn[] {
+  return rows.slice(historyStart(rows, opts));
+}
+
 export function toModelMessages(turns: Turn[], images?: ImageContext | null): ModelMessage[] {
   // An assistant turn with nothing to say adds a blank message and confuses
   // some chat templates; drop it rather than feed an empty assistant turn.

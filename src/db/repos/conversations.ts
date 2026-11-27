@@ -368,7 +368,8 @@ export class ConversationsRepo {
   }
 
   /**
-   * The last `limit` turns, oldest first — the model's context window (§9).
+   * The last `limit` turns, oldest first. Chat no longer reads its context
+   * through here — that is `allTurns` and §35.5's block-aligned start.
    * `after` (ISO timestamp, exclusive) is the distillation delta (§8.2): only
    * turns the last pass never saw.
    */
@@ -395,6 +396,19 @@ export class ConversationsRepo {
       )
       .all(...params, limit) as TurnRow[];
     return rows.reverse().map(toTurn);
+  }
+
+  /**
+   * Every turn of one conversation, oldest first. The array index is the row's
+   * index from the conversation's first turn, which is what §35.5's
+   * block-aligned history start is counted in — so this is unbounded by
+   * design: a `LIMIT` here would move the count's origin.
+   */
+  allTurns(conversationId: string): Turn[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM turns WHERE conversation_id = ? ORDER BY seq ASC`)
+      .all(conversationId) as TurnRow[];
+    return rows.map(toTurn);
   }
 
   /**

@@ -30,7 +30,7 @@ import type { RagIndex } from '../rag/index-store.js';
 import type { TurnsIndex } from '../rag/turns-index.js';
 import type { UploadStore } from '../uploads/store.js';
 import type { ConfirmBroker } from '../exec/confirm.js';
-import { toModelMessages, type ImageContext } from './history.js';
+import { selectHistory, toModelMessages, type ImageContext } from './history.js';
 import type { ChatStreamHub } from './stream.js';
 import { suggestTitle } from './title.js';
 
@@ -313,9 +313,17 @@ export class ChatExecutor {
         ...(paged ? { toolCatalog: paged.catalog() } : {}),
       });
 
-    const history = repos.conversations.history(conversation.id, {
-      limit: config.settings.chatContextTurns,
-    });
+    /**
+     * History is a budget with a stable start (§35.5): which rows are sent
+     * depends on the routed endpoint's window, and which endpoint is routed
+     * depends on whether there are pictures to see. The row ceiling alone
+     * gives the widest history the budget can ever leave — the token budget
+     * only moves the start later — so vision is asked for over that, and the
+     * final selection is made once the endpoint is known.
+     */
+    const rows = repos.conversations.allTurns(conversation.id);
+    const maxRows = config.settings.chatContextTurns;
+    const widest = selectHistory(rows, { maxRows });
     /**
      * §10.6 step 1: the conversation's override wins **absolutely** — over
      * class and over the capability filter. Resolved into a `Pin` here,
@@ -350,8 +358,40 @@ export class ChatExecutor {
      * is chosen by what this install has, not by hope; and reading the bytes
      * here, at assembly time, is what keeps them out of every other layer.
      */
-    const wantsVision = history.some((t) => t.attachments.length > 0);
+    const wantsVision = widest.some((t) => t.attachments.length > 0);
     const visionEndpoint = wantsVision && this.canSee(gateway, purpose, pin);
+
+    const wantsTools = granted.granted().length > 0;
+    const caps: ModelCap[] = wantsTools ? ['tools'] : [];
+    if (visionEndpoint) caps.push('vision');
+    /**
+     * The user forcing a model IS the confirmation (§10.6 step 1): a `pin`
+     * selector carries no `caps` at all, so an override to an endpoint
+     * missing `tools`/`vision` is informed, not gated — the tools (or the
+     * images) go quiet rather than the turn failing.
+     */
+    let selector: ModelSelector = pin ? { purpose, pin } : { purpose, caps };
+    let chosen: ResolvedEndpoint;
+    if (pin) {
+      chosen = gateway.router.resolve(selector).endpoint;
+    } else {
+      try {
+        chosen = gateway.router.resolve(selector).endpoint;
+      } catch (e) {
+        if (!(e instanceof UserFacingError) || e.code !== 'no_endpoint' || !wantsTools) throw e;
+        // Honest degradation (plan §3b): no tool-capable endpoint means chat
+        // without tools, not chat that fails.
+        l.warn({ err: e.message }, 'no tool-capable endpoint; running chat without tools');
+        selector = { purpose };
+        chosen = gateway.router.resolve(selector).endpoint;
+      }
+    }
+    const toolsAvailable = wantsTools && chosen.caps.includes('tools');
+
+    // `W` as the loop's first call will see it (§20.11, §35.5.1): the
+    // gateway's one resolution — observed, else configured — of the endpoint
+    // the selector routes to. Nothing has been learned in this run yet.
+    const history = selectHistory(rows, { maxRows, window: gateway.contextWindow(chosen) });
     const images: ImageContext | null =
       visionEndpoint && this.deps.uploads
         ? {
@@ -398,33 +438,6 @@ export class ChatExecutor {
         ),
       });
     }
-
-    const wantsTools = granted.granted().length > 0;
-    const caps: ModelCap[] = wantsTools ? ['tools'] : [];
-    if (visionEndpoint) caps.push('vision');
-    /**
-     * The user forcing a model IS the confirmation (§10.6 step 1): a `pin`
-     * selector carries no `caps` at all, so an override to an endpoint
-     * missing `tools`/`vision` is informed, not gated — the tools (or the
-     * images) go quiet rather than the turn failing.
-     */
-    let selector: ModelSelector = pin ? { purpose, pin } : { purpose, caps };
-    let chosen: ResolvedEndpoint;
-    if (pin) {
-      chosen = gateway.router.resolve(selector).endpoint;
-    } else {
-      try {
-        chosen = gateway.router.resolve(selector).endpoint;
-      } catch (e) {
-        if (!(e instanceof UserFacingError) || e.code !== 'no_endpoint' || !wantsTools) throw e;
-        // Honest degradation (plan §3b): no tool-capable endpoint means chat
-        // without tools, not chat that fails.
-        l.warn({ err: e.message }, 'no tool-capable endpoint; running chat without tools');
-        selector = { purpose };
-        chosen = gateway.router.resolve(selector).endpoint;
-      }
-    }
-    const toolsAvailable = wantsTools && chosen.caps.includes('tools');
 
     /**
      * The reasoning level rides the same surface and clears the same way
