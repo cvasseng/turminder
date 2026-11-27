@@ -101,8 +101,8 @@ the arrival itself.
 
 Reminders and recurring work over RRULE, delivered as desktop notifications
 through a bundled or remote daemon. A delivery can carry approve/deny
-buttons for actions that need a human, and an unanswered confirmation counts
-as a deny after an hour.
+buttons for actions that need a human. An unanswered confirmation expires
+after an hour and is reported as expired, and pressing Stop ends the wait.
 
 Because the machine is a laptop rather than a server, each schedule says what
 to do when it comes due while nothing is running: a missed reminder still

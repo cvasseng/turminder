@@ -6860,7 +6860,7 @@ name)`, `source` being the server's name in `mcp.yaml`.
    before; `recordSource` is ignored. For an **external** tool, a pattern
    matches only when one of these holds:
    - the pattern is `<source>.<glob>` and `<glob>` matches `name`
-     (`strompris.*`, `github.create_*`);
+     (`pricefeed.*`, `github.create_*`);
    - the pattern comes from a `grants.yaml` record whose `source` equals the
      tool's source, and globs `name` (a `source` holding several
      comma-separated names, as an earlier writer produced for one approval

@@ -1,5 +1,73 @@
  # Next
 
+ * The assistant can't change what it's allowed to do without asking. The
+   settings that decide that (which tools chat may use, which ones ask first,
+   where secrets are kept, what the service runs and where files land) are
+   kept as you wrote them whenever the assistant edits `turminder.yaml`, and
+   it's told only you can change them. A `grants.yaml` or `turminder.yaml`
+   that has been broken by hand is never overwritten.
+
+ * Approvals behave. Pressing Stop while the assistant is asking permission
+   ends the wait at once and cancels the rest of what it was about to do. An
+   approval nobody answered is reported as expired, never as you declining,
+   and a restart is reported as a restart. Approving no longer waits for a
+   free slot in the work queue, so several pending approvals can't stall each
+   other. A card's stated deadline is the real one: a handler's time limit no
+   longer retracts it early. A desktop notification that closes without a
+   click leaves the approval pending on your other devices, cards left behind
+   by a crash are retracted at startup, and the assistant can't forge a click.
+   `data_defaults.confirm_timeout_s` is retired; `confirm_ttl_s` is the one
+   deadline.
+
+ * A connected MCP server's tools are granted by naming the server, so the
+   assistant's request right after an install works. Broad grants such as
+   `*` or `memory.*` no longer reach a server's tools, an approval for one
+   server doesn't cover another that serves the same name, and each approval
+   is recorded per tool with its server. The access form starts on "ask me
+   each time", and asking again lets you change a tool's level. A server
+   can't take the place of a built-in: a colliding tool is refused and listed
+   under that server, and a server can't be named after one.
+
+ * Tool calls are more forgiving and failures more useful. A number, a yes/no
+   or a list written as text is understood. A call with a wrong or missing
+   argument comes back as one sentence naming it, and every failure says what
+   to do next. An argument the tool doesn't have is refused instead of
+   silently dropped, which includes a stored embed binding that carries one.
+
+ * Long conversations stay fast and stay usable. The history sent to the
+   model starts at the same message for ten messages at a time, so the
+   endpoint's prompt cache holds between replies, and history never takes
+   more than half the model's window, so a conversation can no longer fill
+   the context on its own.
+
+ * One-shot jobs (reading an incoming event, titling a chat, distilling
+   memories) get a second attempt after a cut-off or garbled answer instead
+   of failing empty. Pressing Stop before the assistant has said anything
+   stops the run and is remembered, so the next message isn't answered as if
+   the abandoned one were still open. Several large tool results in one step
+   are cut to fit instead of ending the run, and text already streamed is
+   kept when the endpoint fails mid-answer.
+
+ * Memory distillation reads a long conversation from the start, in pieces,
+   so nothing is skipped, and finishes an archived conversation in one go.
+
+ * A cancelled form, a declined grant or a failed connection is no longer
+   remembered as a change. Edits to web, schedule and notification settings
+   apply to the next call without a restart, and the assistant can read a
+   long config, skill or handler file in pages before rewriting it.
+
+ * Where secrets are kept is a choice you're offered. During onboarding, or
+   whenever asked, the assistant shows a form listing what this machine can
+   use (the OS keychain, GPG, a plain file) with what each costs, and moves
+   existing secrets without a restart. The move records the choice before
+   it removes the old copy, so it can't leave the service looking in an
+   empty place, and it tells you if an old copy couldn't be removed.
+   `turminder secrets migrate plain` on a fresh install records the choice.
+
+ * `turminder tools list` gives the same answer the service does, including
+   approvals in `grants.yaml`, and one-shot commands no longer fail a running
+   service's work or retract its approval cards.
+
  * Long jobs no longer lose their work to the context window. A run that
    fills the model's window shrinks old tool results and spare copies of
    instructions and keeps going, instead of being cut off or refused. An
@@ -506,8 +574,8 @@
    path you recognise, lists as a count and a few, an attached document as its
    size rather than its text, and a stored credential as "a stored secret" —
    never the reference, and never on the notification either. The dialog also
-   says when it expires, because an unanswered approval quietly becomes a No
-   after an hour and nothing on screen used to admit that. Every word of it is
+   says when it expires, because an unanswered approval lapses after an hour
+   and nothing on screen used to admit that. Every word of it is
    written by the service, never by the assistant asking for permission.
 
  * Fixed: on a long think, the start of the assistant's reasoning vanished

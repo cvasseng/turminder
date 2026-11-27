@@ -530,14 +530,14 @@ describe('an external tool streaks under its server (§35.2.5)', () => {
     const trace = new MemoryTraceSink();
     await runAgent(gatewayFor(fake.baseUrl + '/v1'), {
       ...base,
-      dispatcher: emptyTools('strompris'),
+      dispatcher: emptyTools('pricefeed'),
       trace,
       budgets: { maxTurns: 10 },
     });
     const rows = trace.ofKind('tool_call') as any[];
     expect(rows.map((r) => r.futile_streak)).toEqual([undefined, undefined, 3]);
     const third = JSON.stringify(fake.requests.at(-1)!.body.messages);
-    expect(third).toContain('3 strompris.* calls in a row have returned nothing');
+    expect(third).toContain('3 pricefeed.* calls in a row have returned nothing');
   });
 
   it('without a source, each bare name is its own namespace, as before', async () => {

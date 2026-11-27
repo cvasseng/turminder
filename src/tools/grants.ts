@@ -58,7 +58,7 @@ export function grantMatches(
   }
   if (recordSource !== undefined) {
     // An earlier writer joined the servers of one approval with commas
-    // (`strompris, github`); such a record is read as that list (§35.2.1).
+    // (`pricefeed, github`); such a record is read as that list (§35.2.1).
     const sources = recordSource.split(',').map((s) => s.trim());
     return sources.includes(tool.source) && globMatch(pattern, tool.name);
   }

@@ -96,12 +96,12 @@ describe('grantMatches (§35.2.1)', () => {
   });
 
   it('reads a comma-joined record source, as an earlier writer produced, as a list', () => {
-    expect(grantMatches('create_issue', 'strompris, github', issue)).toBe(true);
-    expect(grantMatches('create_issue', 'github,strompris', issue)).toBe(true);
+    expect(grantMatches('create_issue', 'pricefeed, github', issue)).toBe(true);
+    expect(grantMatches('create_issue', 'github,pricefeed', issue)).toBe(true);
     expect(
-      grantMatches('create_issue', 'strompris, github', external('create_issue', 'strompris')),
+      grantMatches('create_issue', 'pricefeed, github', external('create_issue', 'pricefeed')),
     ).toBe(true);
-    expect(grantMatches('create_issue', 'strompris, gitlab', issue)).toBe(false);
+    expect(grantMatches('create_issue', 'pricefeed, gitlab', issue)).toBe(false);
     // A name that merely contains the source is not the source.
     expect(grantMatches('create_issue', 'github-old', issue)).toBe(false);
   });
@@ -111,12 +111,12 @@ describe('grantMatches (§35.2.1)', () => {
     const { home } = openDataHome(path.join(t.dir, 'home'));
     write(
       home.path('config', 'grants.yaml'),
-      'grants:\n  - pattern: create_issue\n    level: tools\n    granted_at: 2026-08-21T10:00:00.000Z\n    source: strompris, github\n',
+      'grants:\n  - pattern: create_issue\n    level: tools\n    granted_at: 2026-08-21T10:00:00.000Z\n    source: pricefeed, github\n',
     );
     const grants = new GrantStore(home, new Config(home));
     try {
       expect(grants.covers({}, issue)).toBe('tools');
-      expect(grants.covers({}, external('create_issue', 'strompris'))).toBe('tools');
+      expect(grants.covers({}, external('create_issue', 'pricefeed'))).toBe('tools');
       expect(grants.covers({}, external('create_issue', 'gitlab'))).toBeNull();
     } finally {
       t.cleanup();
