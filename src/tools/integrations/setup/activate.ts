@@ -2,6 +2,7 @@ import { log } from '../../../core/logger.js';
 import { errMessage } from '../../../core/errors.js';
 import { nowIso } from '../../../core/time.js';
 import type { FormValues } from '../../../chat/forms.js';
+import { toolError } from '../../types.js';
 import { AsanaClient } from '../asana/client.js';
 import {
   loadGoogleCredentials,
@@ -194,7 +195,14 @@ export async function runDeactivation(
 ): Promise<ActivationOutcome> {
   const existing = recordFor(ctx.config, manifest.name);
   if (!existing) {
-    return { integration: manifest.name, deactivated: false, error: 'not_active' };
+    return toolError(
+      'not_active',
+      `${manifest.name} is not active, so there is nothing to switch off`,
+      {
+        integration: manifest.name,
+        deactivated: false,
+      },
+    );
   }
   writeRecord(ctx, manifest.name, null, `setup: deactivate ${manifest.name}`);
   await ctx.reloadIntegrations();

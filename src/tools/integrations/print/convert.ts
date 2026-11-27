@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { log } from '../../../core/logger.js';
 import type { SystoolMissing, SystoolRegistry } from '../../../core/systools.js';
+import { toolError } from '../../types.js';
 import { MAX_PAGES } from './constants.js';
 
 const l = log('tool:print');
@@ -47,21 +48,30 @@ export interface PageRange {
 }
 
 /** `"3"` or `"2-7"`. Anything else is the caller's mistake, said plainly. */
-export function parsePages(spec: string | undefined): PageRange | null | { error: string } {
+export function parsePages(
+  spec: string | undefined,
+): PageRange | null | ReturnType<typeof toolError> {
   if (!spec) return null;
   const single = /^\s*(\d+)\s*$/.exec(spec);
   if (single) {
     const n = Number(single[1]);
-    return n > 0 ? { first: n, last: n } : { error: 'page numbers start at 1' };
+    return n > 0
+      ? { first: n, last: n }
+      : toolError('invalid_arguments', 'page numbers start at 1');
   }
   const range = /^\s*(\d+)\s*-\s*(\d+)\s*$/.exec(spec);
   if (range) {
     const first = Number(range[1]);
     const last = Number(range[2]);
-    if (first < 1 || last < first) return { error: `"${spec}" is not a page range` };
+    if (first < 1 || last < first) {
+      return toolError('invalid_arguments', `"${spec}" is not a page range`);
+    }
     return { first, last };
   }
-  return { error: `"${spec}" is not a page or page range — try "3" or "2-7"` };
+  return toolError(
+    'invalid_arguments',
+    `"${spec}" is not a page or page range — try "3" or "2-7"`,
+  );
 }
 
 /**

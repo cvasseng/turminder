@@ -301,7 +301,7 @@ export function printTools(deps: PrintToolsDeps): ToolDefinition[] {
         }
 
         const range = parsePages(args.pages);
-        if (range && 'error' in range) return toolError('invalid_arguments', range.error);
+        if (range && 'error' in range) return range;
 
         let document: Buffer;
         try {

@@ -324,10 +324,12 @@ describe('config integration path safety (App. F.6)', () => {
     // name a file, not a directory" (evidence, 2026-09-11).
     const bare = (await read!.execute({ path: 'handlers/' }, ctx)) as {
       error: string;
+      message: string;
       files: string[];
     };
     // The scaffold ships a `.gitkeep` in every source directory (datadir.ts).
-    expect(bare).toEqual({ error: 'is_directory', files: ['.gitkeep', 'nudge.md'] });
+    expect(bare).toMatchObject({ error: 'is_directory', files: ['.gitkeep', 'nudge.md'] });
+    expect(bare.message).toMatch(/directory/);
 
     // A deeper directory that isn't the special-cased root: resolves fine,
     // then turns out to be a directory on disk.
@@ -336,7 +338,7 @@ describe('config integration path safety (App. F.6)', () => {
       error: string;
       files: string[];
     };
-    expect(deeper).toEqual({ error: 'is_directory', files: [] });
+    expect(deeper).toMatchObject({ error: 'is_directory', files: [] });
   });
 
   it('returns a bad config.write path as a value, not a throw (X4)', async () => {

@@ -429,14 +429,20 @@ export async function routeHandlerFrontmatter(
  * A directory is an outcome `config.read` can act on, not a thrown error
  * (X4): list what is there instead of refusing with "path must name a file".
  */
-function directoryResult(abs: string): { error: 'is_directory'; files: string[] } {
+function directoryResult(abs: string): ReturnType<typeof toolError> & { files: string[] } {
   const files = fs.existsSync(abs)
     ? fs
         .readdirSync(abs, { withFileTypes: true })
         .map((d) => (d.isDirectory() ? `${d.name}/` : d.name))
         .sort()
     : [];
-  return { error: 'is_directory', files };
+  return toolError(
+    'is_directory',
+    'that path is a directory — what it holds is listed in files',
+    {
+      files,
+    },
+  );
 }
 
 /**

@@ -20,6 +20,7 @@ import {
   type FormValues,
 } from '../../../chat/forms.js';
 import { reservedServerMessage, type ToolHub } from '../../hub.js';
+import { toolError } from '../../types.js';
 
 const l = log('tool:setup');
 
@@ -221,10 +222,12 @@ async function installMcp(
   if (!parsed.success) {
     return {
       installed: false,
-      error: 'invalid_server',
-      detail: parsed.error.issues
-        .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
-        .join('; '),
+      ...toolError(
+        'invalid_server',
+        parsed.error.issues
+          .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
+          .join('; ') || 'the server entry is invalid',
+      ),
     };
   }
 
@@ -248,7 +251,11 @@ async function installMcp(
   ctx.config.reload();
 
   if (!hub) {
-    return { installed: true, connected: false, error: 'the tool layer is not running yet' };
+    return {
+      installed: true,
+      connected: false,
+      ...toolError('tool_layer_not_ready', 'the tool layer is not running yet'),
+    };
   }
   let status = await hub.connectExternal(parsed.data.name);
   if (status.needs_auth) {
@@ -274,7 +281,7 @@ async function installMcp(
     status =
       'authorized' in begun
         ? { ...status, connected: true, tools: begun.tools }
-        : { ...status, error: begun.message };
+        : { ...status, connected: false, error: begun.message };
   }
   if (!status.connected) {
     // Roll back: an entry that cannot connect is retried on every restart and
@@ -287,7 +294,11 @@ async function installMcp(
       `setup: back out mcp server ${parsed.data.name} (would not connect)`,
     );
     ctx.config.reload();
-    return { installed: false, connected: false, error: status.error ?? 'connection failed' };
+    return {
+      installed: false,
+      connected: false,
+      ...toolError('connection_failed', status.error ?? 'connection failed'),
+    };
   }
   l.info({ server: parsed.data.name, tools: status.tools }, 'mcp server installed');
   return {
@@ -345,8 +356,10 @@ const mcpStdio: ConnectorTemplate = {
     if (ref && !envVar) {
       return {
         installed: false,
-        error: 'invalid_server',
-        detail: 'a credential was supplied but no environment variable to put it in',
+        ...toolError(
+          'invalid_server',
+          'a credential was supplied but no environment variable to put it in',
+        ),
       };
     }
     return installMcp(
@@ -428,8 +441,10 @@ const mcpHttp: ConnectorTemplate = {
     if (secrets.oauth_client_secret && !clientId) {
       return {
         installed: false,
-        error: 'invalid_server',
-        detail: 'an OAuth client secret was supplied without the client id it belongs to',
+        ...toolError(
+          'invalid_server',
+          'an OAuth client secret was supplied without the client id it belongs to',
+        ),
       };
     }
     return installMcp(
@@ -625,12 +640,13 @@ const modelEndpoint: ConnectorTemplate = {
     if (!probe.reachable || !probe.checks.completion) {
       return {
         added: false,
-        error: probe.reachable ? 'probe_failed' : 'unreachable',
-        detail:
+        ...toolError(
+          probe.reachable ? 'probe_failed' : 'unreachable',
           probe.error ??
-          (probe.reachable
-            ? 'the endpoint answered, but the model it named did not complete a simple prompt'
-            : null),
+            (probe.reachable
+              ? 'the endpoint answered, but the model it named did not complete a simple prompt'
+              : 'no response'),
+        ),
         notes: probe.notes,
       };
     }
@@ -702,10 +718,10 @@ const modelEndpoint: ConnectorTemplate = {
     ) {
       return undefined;
     }
-    const e = effect as { error?: string; detail?: string | null };
+    const e = effect as { error?: string; message?: string };
     if (e.error === 'unreachable') {
       return (
-        `could not reach that endpoint (${e.detail ?? 'no response'}) — check the URL. It ` +
+        `could not reach that endpoint (${e.message ?? 'no response'}) — check the URL. It ` +
         'should be the base address (e.g. http://host:8080/v1), not a specific route.'
       );
     }
@@ -777,8 +793,7 @@ const speechEndpoint: ConnectorTemplate = {
     if (kind !== 'stt' && kind !== 'tts') {
       return {
         added: false,
-        error: 'bad_kind',
-        detail: `kind must be stt or tts, not "${kind}"`,
+        ...toolError('bad_kind', `kind must be stt or tts, not "${kind}"`),
       };
     }
     const url = normaliseEndpointUrl(String(values.url ?? '')).api;
@@ -801,8 +816,10 @@ const speechEndpoint: ConnectorTemplate = {
     if (!passed) {
       return {
         added: false,
-        error: probe.reachable ? 'probe_failed' : 'unreachable',
-        detail: probe.error ?? null,
+        ...toolError(
+          probe.reachable ? 'probe_failed' : 'unreachable',
+          probe.error ?? 'no response',
+        ),
         ...('transcript' in probe && probe.transcript ? { transcript: probe.transcript } : {}),
       };
     }
@@ -869,12 +886,12 @@ const speechEndpoint: ConnectorTemplate = {
     ) {
       return undefined;
     }
-    const e = effect as { error?: string; detail?: string | null };
+    const e = effect as { error?: string; message?: string };
     const kind = String(values.kind ?? '').trim();
     const verb = kind === 'stt' ? 'transcribe the test audio' : 'speak the test sentence';
     if (e.error === 'unreachable') {
       return (
-        `could not reach that endpoint (${e.detail ?? 'no response'}) — check the URL. It ` +
+        `could not reach that endpoint (${e.message ?? 'no response'}) — check the URL. It ` +
         'should be the base address (e.g. http://host:8000/v1), not a specific route like ' +
         '/audio/speech or /audio/transcriptions.'
       );
@@ -899,6 +916,6 @@ export const TEMPLATES: Record<TemplateName, ConnectorTemplate> = {
 export const TEMPLATE_NAMES = Object.keys(TEMPLATES) as TemplateName[];
 
 /** Reported to the run when an effect throws, rather than failing the tool. */
-export function effectFailure(e: unknown): { ok: false; error: string } {
-  return { ok: false, error: errMessage(e) };
+export function effectFailure(e: unknown): ReturnType<typeof toolError> {
+  return toolError('effect_failed', errMessage(e) || 'the effect failed');
 }

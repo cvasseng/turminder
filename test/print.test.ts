@@ -632,8 +632,14 @@ describe('getting a document into a format the printer reads (§34.4)', () => {
     expect(parsePages(undefined)).toBeNull();
     expect(parsePages('3')).toEqual({ first: 3, last: 3 });
     expect(parsePages(' 2 - 7 ')).toEqual({ first: 2, last: 7 });
-    expect(parsePages('7-2')).toMatchObject({ error: expect.stringContaining('7-2') });
-    expect(parsePages('last')).toMatchObject({ error: expect.stringContaining('page range') });
+    expect(parsePages('7-2')).toMatchObject({
+      error: 'invalid_arguments',
+      message: expect.stringContaining('7-2'),
+    });
+    expect(parsePages('last')).toMatchObject({
+      error: 'invalid_arguments',
+      message: expect.stringContaining('page range'),
+    });
   });
 });
 

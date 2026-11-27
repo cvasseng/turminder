@@ -372,7 +372,7 @@ describe('projects as files (§31.2, G.14)', () => {
       { name: 'Acme Q4!', description: 'nope' },
       asking,
     );
-    expect(refused).toMatchObject({ error: 'bad_args' });
+    expect(refused).toMatchObject({ error: 'invalid_arguments' });
     expect(refused.message).toContain('hyphens');
   });
 

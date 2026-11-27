@@ -84,7 +84,7 @@ describe('the watcher engine (§30.2)', () => {
     h = await withCarrier();
     expect(await create(h, { tool: 'carrier.book' })).toMatchObject({ error: 'not_ro' });
     expect(await create(h, { tool: 'carrier.nope' })).toMatchObject({ error: 'unknown_tool' });
-    expect(await create(h, { every_s: 60 })).toMatchObject({ error: 'bad_args' });
+    expect(await create(h, { every_s: 60 })).toMatchObject({ error: 'invalid_arguments' });
     // A path that finds nothing says what the result actually looked like.
     const bad = await create(h, { status_path: 'shipment.state' });
     expect(bad).toMatchObject({ error: 'bad_status_path' });

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -212,53 +212,154 @@ describe('toolError', () => {
 
 /**
  * §35.4.1 — an object literal with an `error:` key and no `message:` key is a
- * failure the model gets no instructions for. Scoped to the files this
- * package swept; a later package widens it to all of src/tools/ and
- * src/chat/forms.ts.
+ * failure the model gets no instructions for.
+ *
+ * Three SHAPES are not expected-failure returns and are skipped, each by a
+ * structural rule rather than by naming a file:
+ *   - `log`: the context object of a logger call (`l.warn({ error }, …)`),
+ *     which goes to a log line.
+ *   - `status`: a connection status — a literal with `connected` beside a
+ *     `transport` key or a spread (`McpServerStatus`). The hub keeps it and
+ *     `setup.list_integrations` reports it as data about a server.
+ *   - `ok`: an `{ok, error}` return inside one of `OK_STATUS_FUNCTIONS` (the
+ *     form broker's `submit` and `cancel`, which answer the UI, and
+ *     `AsanaClient.check`, which activation converts); nowhere else.
  */
-export function literalsWithoutMessage(file: string, source?: string): string[] {
+export interface Scan {
+  flagged: string[];
+  excluded: { site: string; rule: 'log' | 'status' | 'ok' }[];
+}
+/**
+ * The only functions whose `{ok, error}` return is an internal status, not a
+ * tool result: the form broker's answers to the UI, and Asana's reachability
+ * check that activation converts. Anywhere else an `{ok: false, error}` needs
+ * a message like any other failure.
+ */
+export const OK_STATUS_FUNCTIONS: Record<string, string[]> = {
+  'src/chat/forms.ts': ['submit', 'cancel'],
+  'src/tools/integrations/asana/client.ts': ['check'],
+};
+
+function enclosingName(n: ts.Node): string | null {
+  for (let cur: ts.Node | undefined = n.parent; cur; cur = cur.parent) {
+    if (
+      (ts.isMethodDeclaration(cur) || ts.isFunctionDeclaration(cur)) &&
+      cur.name &&
+      ts.isIdentifier(cur.name)
+    )
+      return cur.name.text;
+  }
+  return null;
+}
+
+export function scanLiterals(file: string, source?: string): Scan {
   const text = source ?? readFileSync(join(root, file), 'utf8');
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-  const bad: string[] = [];
+  const out: Scan = { flagged: [], excluded: [] };
   const keyOf = (p: ts.ObjectLiteralElementLike): string | null =>
     p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : null;
+  const LEVELS = new Set(['debug', 'info', 'warn', 'error']);
+  const isLogContext = (n: ts.ObjectLiteralExpression): boolean => {
+    const call = n.parent;
+    return (
+      ts.isCallExpression(call) &&
+      call.arguments[0] === n &&
+      ts.isPropertyAccessExpression(call.expression) &&
+      ts.isIdentifier(call.expression.expression) &&
+      call.expression.expression.text === 'l' &&
+      LEVELS.has(call.expression.name.text)
+    );
+  };
+  const mergedParent = (n: ts.ObjectLiteralExpression): ts.ObjectLiteralExpression | null => {
+    let cur: ts.Node = n.parent;
+    while (ts.isConditionalExpression(cur) || ts.isParenthesizedExpression(cur))
+      cur = cur.parent;
+    return ts.isSpreadAssignment(cur) && ts.isObjectLiteralExpression(cur.parent)
+      ? cur.parent
+      : null;
+  };
   const visit = (n: ts.Node): void => {
     if (ts.isObjectLiteralExpression(n)) {
-      const keys = n.properties.map(keyOf);
-      if (keys.includes('error') && !keys.includes('message')) {
-        bad.push(`${file}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`);
+      const own = n.properties.map(keyOf);
+      // `...(cond ? { error } : {})` merges into its parent literal, so the
+      // parent's keys decide what the finished object is.
+      const keys = [...own, ...(mergedParent(n)?.properties.map(keyOf) ?? [])];
+      if (own.includes('error') && !keys.includes('message')) {
+        const site = `${file}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`;
+        const spread = [n, mergedParent(n)].some((o) =>
+          o?.properties.some(ts.isSpreadAssignment),
+        );
+        const rule = isLogContext(n)
+          ? 'log'
+          : keys.includes('connected') && (keys.includes('transport') || spread)
+            ? 'status'
+            : keys.includes('ok') && OK_STATUS_FUNCTIONS[file]?.includes(enclosingName(n) ?? '')
+              ? 'ok'
+              : null;
+        if (rule) out.excluded.push({ site, rule });
+        else out.flagged.push(site);
       }
     }
     ts.forEachChild(n, visit);
   };
   visit(sf);
-  return bad;
+  return out;
 }
 
-export const OWNED_FILES = [
-  'src/tools/paged.ts',
-  'src/tools/skills.ts',
-  'src/tools/mcp/serve.ts',
-  ...[
-    'memory',
-    'docs',
-    'web-query',
-    'weather',
-    'events',
-    'time',
-    'usage',
-    'history',
-    'project',
-    'watch',
-    'embeds',
-    'files',
-    'print/tools',
-  ].map((f) => `src/tools/integrations/${f}.ts`),
+export const literalsWithoutMessage = (file: string, source?: string): string[] =>
+  scanLiterals(file, source).flagged;
+
+function walk(dir: string): string[] {
+  return readdirSync(join(root, dir)).flatMap((f) => {
+    const rel = `${dir}/${f}`;
+    return statSync(join(root, rel)).isDirectory()
+      ? walk(rel)
+      : rel.endsWith('.ts')
+        ? [rel]
+        : [];
+  });
+}
+
+/**
+ * Held back until A7 lands (it is editing these files); a follow-up deletes
+ * this constant and the files then join the sweep.
+ */
+export const PENDING_A7 = [
+  'src/tools/dispatcher.ts',
+  'src/tools/integrations/schedule.ts',
+  'src/tools/integrations/events.ts',
 ];
 
+export const SWEPT_FILES = [...walk('src/tools'), 'src/chat/forms.ts'].filter(
+  (f) => !PENDING_A7.includes(f),
+);
+
 describe('error results carry a message (§35.4.1)', () => {
+  it('sweeps all of src/tools/ and src/chat/forms.ts (less PENDING_A7)', () => {
+    expect(SWEPT_FILES).toContain('src/tools/hub.ts');
+    expect(SWEPT_FILES).toContain('src/tools/integrations/setup/templates.ts');
+    expect(SWEPT_FILES).toContain('src/chat/forms.ts');
+    for (const f of PENDING_A7) expect(SWEPT_FILES).not.toContain(f);
+  });
+
   it('has no {error} object literal without a message in the swept files', () => {
-    expect(OWNED_FILES.flatMap((f) => literalsWithoutMessage(f))).toEqual([]);
+    expect(SWEPT_FILES.flatMap((f) => literalsWithoutMessage(f))).toEqual([]);
+  });
+
+  it('skips only the three non-result shapes, pinned per file', () => {
+    const tally: Record<string, number> = {};
+    for (const f of SWEPT_FILES)
+      for (const x of scanLiterals(f).excluded)
+        tally[`${f} ${x.rule}`] = (tally[`${f} ${x.rule}`] ?? 0) + 1;
+    expect(tally).toEqual({
+      'src/tools/hub.ts status': 8,
+      'src/tools/integrations/asana/client.ts ok': 1,
+      'src/tools/integrations/config.ts log': 1,
+      'src/tools/integrations/setup/secrets-backend.ts log': 1,
+      'src/tools/integrations/setup/templates.ts status': 1,
+      'src/tools/integrations/setup/tools.ts status': 1,
+      'src/chat/forms.ts ok': 3,
+    });
   });
 
   it('detects a literal that lacks one', () => {
@@ -267,10 +368,46 @@ describe('error results carry a message (§35.4.1)', () => {
     expect(literalsWithoutMessage('x.ts', "const a = { error: 'x', message: 'y' };")).toEqual(
       [],
     );
+    // A `{ok: false}` that is a tool result is skipped by the `ok` rule only
+    // when it carries that key; a bare error literal beside it is not.
+    expect(
+      literalsWithoutMessage('x.ts', "f({ ok: false }); g({ error: 'x', detail: 'y' });"),
+    ).toEqual(['x.ts:1']);
   });
 
-  it('retires bad_args from the swept files', () => {
-    for (const f of OWNED_FILES)
-      expect(readFileSync(join(root, f), 'utf8')).not.toContain('bad_args');
+  it('skips a logger context, a connection status and an {ok, error} object', () => {
+    const src = [
+      "l.warn({ error: e }, 'x');",
+      "const s = { name, transport, connected: false, error: 'x' };",
+      "class F { submit() { return { ok: false, error: 'x' }; } }",
+      "function other() { return { ok: false, error: 'x' }; }",
+      "const bad = { connected: false, error: 'x' };",
+      "other.warn({ error: e }, 'x');",
+    ].join('\n');
+    const r = scanLiterals('src/chat/forms.ts', src);
+    expect(r.excluded.map((e) => e.rule)).toEqual(['log', 'status', 'ok']);
+    expect(r.flagged).toEqual([
+      'src/chat/forms.ts:4',
+      'src/chat/forms.ts:5',
+      'src/chat/forms.ts:6',
+    ]);
+  });
+
+  it('judges a conditionally spread {error} by the object it merges into', () => {
+    const src = [
+      'const s = { name, transport, connected, ...(e ? { error: e } : {}) };',
+      'const r = { name, ...(e ? { error: e } : {}) };',
+      'const m = { message, ...(e ? { error: e } : {}) };',
+    ].join('\n');
+    const r = scanLiterals('x.ts', src);
+    expect(r.excluded.map((e) => e.rule)).toEqual(['status']);
+    expect(r.flagged).toEqual(['x.ts:2']);
+  });
+
+  it('retires bad_args from every file under src/', () => {
+    const offenders = walk('src').filter((f) =>
+      readFileSync(join(root, f), 'utf8').includes('bad_args'),
+    );
+    expect(offenders).toEqual([]);
   });
 });

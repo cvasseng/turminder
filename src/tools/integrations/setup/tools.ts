@@ -4,6 +4,7 @@ import matter from 'gray-matter';
 import { z } from 'zod';
 import { log } from '../../../core/logger.js';
 import { errMessage } from '../../../core/errors.js';
+import { fallbackEffect } from '../../../core/markers.js';
 import { validateWrite } from '../../validate-write.js';
 import {
   declined,
@@ -20,7 +21,7 @@ import type { PairingBroker } from '../../../core/pairing.js';
 import { ModelEffortSchema, type ModelClass } from '../../../core/config-schemas.js';
 import type { ModelRouter } from '../../../model/router.js';
 import { listVoices } from '../../../model/probe.js';
-import type { ToolContext, ToolDefinition } from '../../types.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../../types.js';
 import { parseRedirect } from '../../mcp/oauth.js';
 import type { Grants } from '../../dispatcher.js';
 import type { GrantStore } from '../../grants.js';
@@ -335,6 +336,21 @@ function outcomeResult(
 }
 
 /**
+ * The `effect` of a tool whose nothing-happened shape is its own rather than a
+ * `NOOP_MARKERS` key (§35.4.3): null for that shape, and otherwise exactly the
+ * phrase the dispatcher gives a tool that declares none.
+ */
+function effectUnless(
+  tool: string,
+  nothingHappened: (result: Record<string, unknown>) => boolean,
+): (args: unknown, result: unknown) => string | null {
+  return (args, result) =>
+    nothingHappened((result ?? {}) as Record<string, unknown>)
+      ? null
+      : fallbackEffect(tool, args);
+}
+
+/**
  * `setup.activate` on an external MCP server that signs in with a browser
  * (§19.6 `activation: oauth`, extended to mcp.yaml). The first ask hands back a
  * link, the way Google's activation does, and does not wait on the browser.
@@ -471,6 +487,17 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
       description:
         'Ask the user for structured input with an inline form, and wait. The only way to take a credential — never as chat text. Templates install connectors on submit. choice = button row; embed_id previews an embed.',
       tier: 'se',
+      // What a form changed is what its template wrote (§35.4.3): a generic
+      // form writes nothing, and a template that failed or probed negative
+      // left the install as it was.
+      effect: effectUnless('setup.form', (r) => {
+        const effect = r.effect;
+        if (effect === undefined) return true;
+        if (!effect || typeof effect !== 'object') return false;
+        const installed = (effect as { installed?: unknown }).installed;
+        // Written to mcp.yaml but not connected yet is still a change.
+        return installed === false || ('error' in effect && installed !== true);
+      }),
       // The human gets the whole form timeout, not the transport's two minutes
       // (App. A) — fetching a token from another tab is the ordinary case.
       awaitsHuman: () => deps.config.settings.formTimeoutS,
@@ -509,7 +536,11 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
 
         const template = args.template ? TEMPLATES[args.template] : null;
         if (args.template && !template) {
-          return { error: 'unknown_template', available: TEMPLATE_NAMES };
+          return toolError(
+            'unknown_template',
+            `no form template named "${args.template}"; use one of: ${TEMPLATE_NAMES.join(', ')}.`,
+            { available: TEMPLATE_NAMES },
+          );
         }
 
         const baseFields = template ? templateFields(template, deps) : [];
@@ -522,10 +553,10 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
         if (!Array.isArray(applied)) return applied;
         let liveFields = fillSecretKeys(applied);
         if (!liveFields.length) {
-          return {
-            error: 'invalid_arguments',
-            detail: 'a form with no template needs at least one field',
-          };
+          return toolError(
+            'invalid_arguments',
+            'a form with no template needs at least one field',
+          );
         }
 
         // Fixable effect failures get re-presented, all inside this one tool
@@ -617,6 +648,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
       description:
         'Ask the user to grant you tools that exist but you cannot call. Reach for it the moment something is missing — before saying you cannot help. Connected is not granted.',
       tier: 'se',
+      effect: effectUnless('setup.request_access', (r) => r.granted === false),
       awaitsHuman: () => deps.config.settings.formTimeoutS,
       args: z.object({
         tools: z.array(z.string().min(1)).min(1).describe('names or globs, e.g. ["github.*"]'),
@@ -799,6 +831,8 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
       description:
         'Turn on a bundled integration that needs a credential — it shows the user its activation form, validates what they enter, and starts using it. Also signs in to an MCP server that reports needs_auth. Ask setup.list_integrations first if you are not sure of the name. Prefill what the conversation already established.',
       tier: 'se',
+      // A sign-in link was handed out and nothing is active yet (§35.4.3).
+      effect: effectUnless('setup.activate', (r) => r.pending === true),
       awaitsHuman: () => deps.config.settings.formTimeoutS,
       args: z.object({
         integration: z.string().min(1).describe('the integration name, e.g. asana'),
@@ -818,10 +852,11 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           return signInMcpServer(args.integration, deps, ctx);
         }
         if (!manifest) {
-          return {
-            error: 'unknown_integration',
-            available: MANIFESTS.map((m) => m.name),
-          };
+          return toolError(
+            'unknown_integration',
+            `no integration named "${args.integration}"; use one of: ${MANIFESTS.map((m) => m.name).join(', ')}.`,
+            { available: MANIFESTS.map((m) => m.name) },
+          );
         }
         if (manifest.activation === 'none') {
           return {
@@ -977,7 +1012,11 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
       async execute(args: { integration: string }) {
         const manifest = manifestFor(args.integration);
         if (!manifest) {
-          return { error: 'unknown_integration', available: MANIFESTS.map((m) => m.name) };
+          return toolError(
+            'unknown_integration',
+            `no integration named "${args.integration}"; use one of: ${MANIFESTS.map((m) => m.name).join(', ')}.`,
+            { available: MANIFESTS.map((m) => m.name) },
+          );
         }
         if (manifest.activation === 'none') {
           return {
@@ -986,7 +1025,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           };
         }
         try {
-          return runDeactivation(manifest, deps);
+          return await runDeactivation(manifest, deps);
         } catch (e) {
           return effectFailure(e);
         }
@@ -1000,6 +1039,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
         'search results look stale. The user confirms via a form before anything is ' +
         'discarded; searches degrade to lexical while the rebuild runs.',
       tier: 'se',
+      effect: effectUnless('setup.rebuild_index', (r) => r.rebuilt === false),
       awaitsHuman: () => deps.config.settings.formTimeoutS,
       args: z.strictObject({}),
       async execute(_args: Record<string, never>, ctx: ToolContext) {

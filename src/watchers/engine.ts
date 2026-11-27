@@ -41,7 +41,7 @@ export type WatchError =
   | FrozenCallError
   | { error: 'invalid_binding_args'; message: string; tool?: string }
   | { error: 'bad_status_path'; message: string }
-  | { error: 'bad_args'; message: string }
+  | { error: 'invalid_arguments'; message: string }
   | { error: 'not_found'; message: string };
 
 export interface WatcherEngineDeps {
@@ -94,7 +94,7 @@ export class WatcherEngine {
     const everyS = request.every_s ?? WATCH_DEFAULT_INTERVAL_S;
     if (everyS < WATCH_MIN_INTERVAL_S) {
       return {
-        error: 'bad_args',
+        error: 'invalid_arguments',
         message: `the tightest cadence is ${WATCH_MIN_INTERVAL_S}s (asked for ${everyS}s) — a watcher is not a stopwatch`,
       };
     }

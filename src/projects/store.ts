@@ -41,7 +41,7 @@ export interface ProjectRecord {
 
 export type CreateResult =
   | { project: ProjectRecord; committed: boolean }
-  | { error: 'project_exists' | 'bad_args'; message: string };
+  | { error: 'project_exists' | 'invalid_arguments'; message: string };
 
 /**
  * Projects on disk (§31.2): a files-store subtree with a manifest. There is no
@@ -87,13 +87,13 @@ export class ProjectStore {
     const description = input.description.trim();
     if (!PROJECT_SLUG_RE.test(name) || name.length > PROJECT_SLUG_MAX) {
       return {
-        error: 'bad_args',
+        error: 'invalid_arguments',
         message: `"${name}" is not a valid project name: lowercase letters, digits and single hyphens, at most ${PROJECT_SLUG_MAX} characters (e.g. "acme-q4")`,
       };
     }
     if (!description || description.length > PROJECT_DESCRIPTION_MAX) {
       return {
-        error: 'bad_args',
+        error: 'invalid_arguments',
         message: `description is one line of at most ${PROJECT_DESCRIPTION_MAX} characters`,
       };
     }
