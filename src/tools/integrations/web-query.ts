@@ -30,7 +30,8 @@ type Selection = ReturnType<CheerioAPI>;
 type Match = string | { rows: string[][] };
 
 export interface WebQueryDeps {
-  settings: Settings;
+  /** Read on every call, so a config reload applies (§35.4.4). */
+  settings: () => Settings;
   fetch?: typeof globalThis.fetch;
   /** Shared with `web.fetch`, so refining a selector re-parses, not re-downloads. */
   pages?: PageCache;
@@ -167,8 +168,9 @@ export function webQueryTools(deps: WebQueryDeps): ToolDefinition[] {
           );
         }
 
+        const settings = deps.settings();
         const page = await fetchPage(args.url, QUERY_MAX_HTML_CHARS, {
-          settings: deps.settings,
+          settings,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
           pages,
         });
@@ -236,11 +238,7 @@ export function webQueryTools(deps: WebQueryDeps): ToolDefinition[] {
         }
 
         l.debug({ url: page.url, match_count: matchCount }, 'web query');
-        const tell = jsRenderedNote(
-          page.body,
-          textOf($('body')),
-          deps.settings.spaTextFloorChars,
-        );
+        const tell = jsRenderedNote(page.body, textOf($('body')), settings.spaTextFloorChars);
         return {
           url: page.url,
           matches,

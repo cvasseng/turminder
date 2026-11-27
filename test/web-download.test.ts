@@ -45,7 +45,7 @@ const tools = (
   over: Partial<Settings> = {},
 ): ToolDefinition[] =>
   webFetchTools({
-    settings: { ...DEFAULT_SETTINGS, ...over },
+    settings: () => ({ ...DEFAULT_SETTINGS, ...over }),
     files: store,
     fetch: doFetch,
   });
@@ -188,7 +188,7 @@ describe('web.download (§23.6, F.5)', () => {
   });
 
   it('is not offered at all when there is no store to write to', () => {
-    const none = webFetchTools({ settings: DEFAULT_SETTINGS });
+    const none = webFetchTools({ settings: () => DEFAULT_SETTINGS });
     expect(none.map((d) => d.name)).not.toContain('web.download');
   });
 });

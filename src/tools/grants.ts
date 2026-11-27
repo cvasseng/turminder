@@ -6,6 +6,7 @@ import type { GrantLevel, GrantRecord } from '../core/config-schemas.js';
 import type { DataHome } from '../core/datadir.js';
 import { globMatch } from '../core/glob.js';
 import type { Grants } from './dispatcher.js';
+import type { ToolHandle } from './types.js';
 
 const l = log('grants');
 
@@ -27,11 +28,7 @@ export type GrantPattern = string | { pattern: string; source?: string };
  * `external` is set on the handles an external MCP server serves (connect.ts)
  * and on nothing else, so a hand-built handle counts as bundled.
  */
-export interface GrantSubject {
-  name: string;
-  source: string;
-  external?: boolean;
-}
+export type GrantSubject = Pick<ToolHandle, 'name' | 'source' | 'external'>;
 
 /** `*` and `?` are the glob syntax (core/glob.ts); anything else is literal. */
 const GLOB_CHARS = /[*?]/;

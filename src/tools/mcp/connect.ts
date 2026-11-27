@@ -18,7 +18,6 @@ import {
   type ToolHandle,
 } from '../types.js';
 import { TOOL_CALL_TIMEOUT_MS, humanCallTimeoutMs } from '../timeouts.js';
-import type { GrantSubject } from '../grants.js';
 import { buildIntegrationServer } from './serve.js';
 
 const l = log('mcp');
@@ -278,7 +277,7 @@ export class McpConnection {
         // by its server as well as its bare name.
         ...(this.external ? { external: true } : {}),
         call: (args: unknown, ctx: ToolContext) => this.call(t.name, args, ctx),
-      } satisfies ToolHandle & GrantSubject;
+      } satisfies ToolHandle;
     });
   }
 

@@ -11,7 +11,7 @@ import {
 
 const ctx = { runId: null, eventId: null };
 const fetchTool = (over: Partial<typeof DEFAULT_SETTINGS> = {}) =>
-  webFetchTools({ settings: { ...DEFAULT_SETTINGS, ...over } })[0]!;
+  webFetchTools({ settings: () => ({ ...DEFAULT_SETTINGS, ...over }) })[0]!;
 
 describe('web.fetch url policy', () => {
   it('accepts ordinary http and https urls', () => {

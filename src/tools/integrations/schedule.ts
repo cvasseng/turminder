@@ -37,8 +37,6 @@ const EVENT_TYPE = /^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/;
 
 export interface ScheduleDeps {
   repos: Repos;
-  /** App. A `schedule_grace_s`. */
-  graceS: number;
   /**
    * The handlers on disk *right now* (§5.1). A function, not a snapshot: a
    * handler the assistant writes during the conversation has to count in the
@@ -47,7 +45,11 @@ export interface ScheduleDeps {
   handlers: () => LoadedHandler[];
   /** Where `schedule.trigger` puts the event it fires by hand (§6.2, F.2). */
   intake: EventIntake;
-  /** `identity().frontmatter.timezone` is the one clock this install has (§6.1). */
+  /**
+   * `identity().frontmatter.timezone` is the one clock this install has (§6.1);
+   * `settings.scheduleGraceS` (App. A `schedule_grace_s`) is read from it at
+   * call time (§35.4.4).
+   */
   config: Config;
   /** Overridden in tests; production reads the wall clock. */
   now?: () => Date;
@@ -269,7 +271,7 @@ export function scheduleTools(deps: ScheduleDeps): ToolDefinition[] {
           fireAt: fireAt.toISOString(),
           note: args.note,
           rrule: args.rrule ?? null,
-          graceS: args.grace_s ?? deps.graceS,
+          graceS: args.grace_s ?? deps.config.settings.scheduleGraceS,
           eventType,
           eventPayload: args.data ?? {},
           createdByRun: ctx.runId,

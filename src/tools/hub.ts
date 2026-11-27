@@ -205,11 +205,11 @@ export class ToolHub {
       events: eventsTools(deps.intake),
       web: [
         ...webTools({
-          settings: deps.config.settings,
+          settings: () => deps.config.settings,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
         }),
         ...webFetchTools({
-          settings: deps.config.settings,
+          settings: () => deps.config.settings,
           pages,
           // `web.download` writes the user's store, so it only exists where
           // there is a store to write to (§23.6).
@@ -217,7 +217,7 @@ export class ToolHub {
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
         }),
         ...webQueryTools({
-          settings: deps.config.settings,
+          settings: () => deps.config.settings,
           pages,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
         }),
@@ -226,7 +226,6 @@ export class ToolHub {
       usage: usageTools({ trace: deps.repos.trace }),
       schedule: scheduleTools({
         repos: deps.repos,
-        graceS: deps.config.settings.scheduleGraceS,
         intake: deps.intake,
         // Live, and never a snapshot: `consumers` is a fact about the files on
         // disk right now (§6.2), so a handler written during the conversation

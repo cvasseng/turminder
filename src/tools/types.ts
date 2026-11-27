@@ -40,6 +40,28 @@ export function toolError<E extends Record<string, unknown> = Record<string, nev
   return { error: code, message, ...(extra ?? ({} as E)) };
 }
 
+/**
+ * Result keys that say "I did not do it" by being `false` (§35.4.3): a form the
+ * user cancelled, an approval declined, a delete that found nothing.
+ * `committed` is not one (the file may have landed without a git commit), nor
+ * `granted` (a successful sign-in returns `granted: false`, App. F.9).
+ */
+export const NOOP_MARKERS = ['submitted', 'approved', 'deleted'] as const;
+
+/**
+ * Did this call do nothing (§35.4.3)? An error return, or an object carrying
+ * (bundled tools only) any `NOOP_MARKERS` key with the value `false` — an
+ * external server's own `deleted: false` is domain data. A no-op reports no `bulkArgs`
+ * and no `effect`: content was not stored and nothing changed.
+ */
+export function isNoop(output: unknown, external = false): boolean {
+  if (!output || typeof output !== 'object') return false;
+  if ('error' in output) return true;
+  if (external) return false;
+  const o = output as Record<string, unknown>;
+  return NOOP_MARKERS.some((k) => o[k] === false);
+}
+
 /** How a bundled integration is authored (§11.1). Validated with zod at the edge. */
 export interface ToolDefinition<A = any> {
   /** `<integration>.<verb>` (App. F). */
@@ -131,6 +153,12 @@ export interface ToolHandle {
   inputSchema: Record<string, unknown>;
   /** Which connection serves it — an integration name or an MCP server name. */
   source: string;
+  /**
+   * Set on the handles an external MCP server serves, and on nothing else
+   * (§35.2). Half of a tool's identity: grants match it by `(source, name)`,
+   * and the dispatcher reports its `source` on each result.
+   */
+  external?: true;
   /** Per-tool transcript budget (§20.3); bundled integrations only. */
   maxResultChars?: number;
   /** Exempt from elision (§20.4); bundled integrations only — never MCP. */

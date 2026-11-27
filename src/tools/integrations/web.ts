@@ -14,7 +14,8 @@ interface SearxResult {
 }
 
 export interface WebSearchDeps {
-  settings: Settings;
+  /** Read on every call, so a config reload applies (§35.4.4). */
+  settings: () => Settings;
   fetch?: typeof globalThis.fetch;
 }
 
@@ -40,7 +41,7 @@ export function webTools(deps: WebSearchDeps): ToolDefinition[] {
         max_results?: number;
         category?: 'general' | 'news' | 'it' | 'science';
       }) {
-        const { settings } = deps;
+        const settings = deps.settings();
         const doFetch = deps.fetch ?? globalThis.fetch;
         const max = args.max_results ?? settings.searchMaxResults;
         const url = new URL('/search', settings.searxngUrl);

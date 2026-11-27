@@ -8,7 +8,8 @@ import type { ConfirmLines, ToolDefinition } from '../types.js';
 const l = log('tool:web');
 
 export interface WebFetchDeps {
-  settings: Settings;
+  /** Read on every call, so a config reload applies (§35.4.4). */
+  settings: () => Settings;
   fetch?: typeof globalThis.fetch;
   /** Shared with `web.query` (App. F.5); its own when nobody hands one over. */
   pages?: PageCache;
@@ -362,11 +363,12 @@ export function webFetchTools(deps: WebFetchDeps): ToolDefinition[] {
           .describe('text (default) extracts readable text; html returns the raw markup'),
       }),
       async execute(args: { url: string; max_chars?: number; format?: 'text' | 'html' }) {
-        const maxChars = args.max_chars ?? deps.settings.fetchMaxChars;
+        const settings = deps.settings();
+        const maxChars = args.max_chars ?? settings.fetchMaxChars;
         // Extraction throws most of the markup away, so the read ceiling has
         // to be generously above what the caller asked to end up with.
         const page = await fetchPage(args.url, Math.max(maxChars * 8, 200_000), {
-          settings: deps.settings,
+          settings,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
           pages,
         });
@@ -381,7 +383,7 @@ export function webFetchTools(deps: WebFetchDeps): ToolDefinition[] {
         const text = extracted.text.slice(0, maxChars);
 
         l.debug({ url: page.url, chars: text.length }, 'web fetch');
-        const tell = jsRenderedNote(page.body, extracted.text, deps.settings.spaTextFloorChars);
+        const tell = jsRenderedNote(page.body, extracted.text, settings.spaTextFloorChars);
         return {
           url: page.url,
           status: page.status,
@@ -479,7 +481,7 @@ function downloadTool(files: FileStore, deps: WebFetchDeps): ToolDefinition {
       };
     },
     async execute(args: { url: string; path?: string }) {
-      const { settings } = deps;
+      const settings = deps.settings();
       let url: URL;
       try {
         url = checkFetchUrl(args.url, settings.fetchAllowPrivateHosts);

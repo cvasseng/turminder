@@ -228,7 +228,10 @@ describe('tool-result budget at the hub boundary (§20.3)', () => {
     // "those integrations do not exist", which is worse than a long result.
     // `skills.fetch` joined it because the cap's hint — refine the call with
     // offset/limit — is advice it cannot take: it has one argument, a name.
+    // `config.read` joined it (§35.4.5) because it is the only way to read a skill or
+    // handler file before overwriting it whole, and the shipped ones run to 8k chars.
     expect(overrides).toEqual([
+      'config.read',
       'docs.outline',
       'docs.read',
       'embeds.read',

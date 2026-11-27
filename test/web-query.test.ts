@@ -48,7 +48,7 @@ function serving(html: string, contentType = 'text/html; charset=utf-8'): Upstre
 
 function queryTool(up: Upstream, pages?: PageCache) {
   return webQueryTools({
-    settings: DEFAULT_SETTINGS,
+    settings: () => DEFAULT_SETTINGS,
     fetch: up.fetch,
     ...(pages ? { pages } : {}),
   })[0]!;
@@ -237,7 +237,7 @@ describe('the page cache the two readers share (App. F.5)', () => {
     const up = serving(PRICES);
     const pages = new PageCache();
     const [fetchTool] = webFetchTools({
-      settings: DEFAULT_SETTINGS,
+      settings: () => DEFAULT_SETTINGS,
       fetch: up.fetch,
       pages,
     });
@@ -271,7 +271,7 @@ describe('the page cache the two readers share (App. F.5)', () => {
     const up = serving(`<body><p>${'z'.repeat(400_000)}</p></body>`);
     const pages = new PageCache();
     const [fetchTool] = webFetchTools({
-      settings: DEFAULT_SETTINGS,
+      settings: () => DEFAULT_SETTINGS,
       fetch: up.fetch,
       pages,
     });
@@ -289,7 +289,7 @@ describe('web.query url policy — the same door as web.fetch', () => {
   it('refuses exactly what web.fetch refuses, without a request', async () => {
     for (const url of [...refused, 'http://169.254.169.254/latest/meta-data']) {
       const up = serving(PRICES);
-      const [fetchTool] = webFetchTools({ settings: DEFAULT_SETTINGS, fetch: up.fetch });
+      const [fetchTool] = webFetchTools({ settings: () => DEFAULT_SETTINGS, fetch: up.fetch });
       const queried = await query(up, { url, selector: 'p' });
       const fetched = (await fetchTool!.execute({ url }, ctx)) as { error: string };
       expect(queried.error, url).toBe('url_refused');
@@ -301,7 +301,7 @@ describe('web.query url policy — the same door as web.fetch', () => {
   it('gates private hosts on the same setting', async () => {
     const up = serving(PRICES);
     const tool = webQueryTools({
-      settings: { ...DEFAULT_SETTINGS, fetchAllowPrivateHosts: false },
+      settings: () => ({ ...DEFAULT_SETTINGS, fetchAllowPrivateHosts: false }),
       fetch: up.fetch,
     })[0]!;
     const result = (await tool.execute(
@@ -315,7 +315,7 @@ describe('web.query url policy — the same door as web.fetch', () => {
   it('passes an upstream failure through as data', async () => {
     const dead = (async () =>
       new Response('nope', { status: 503 })) as unknown as typeof globalThis.fetch;
-    const tool = webQueryTools({ settings: DEFAULT_SETTINGS, fetch: dead })[0]!;
+    const tool = webQueryTools({ settings: () => DEFAULT_SETTINGS, fetch: dead })[0]!;
     const result = (await tool.execute({ url: URL_UNDER_TEST, selector: 'p' }, ctx)) as {
       error: string;
       message: string;
@@ -334,7 +334,7 @@ describe('why the tool exists (phase 19 exit criteria)', () => {
     const up = serving(PRICES.replace('<footer>', `<ul>${padding}</ul><footer>`));
     const pages = new PageCache();
     const [fetchTool] = webFetchTools({
-      settings: DEFAULT_SETTINGS,
+      settings: () => DEFAULT_SETTINGS,
       fetch: up.fetch,
       pages,
     });

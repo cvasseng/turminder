@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { Outbox } from '../../egress/outbox.js';
-import type { ToolContext, ToolDefinition } from '../types.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
 
 /**
  * The `deliver` integration (App. F.3). `confirm` deliveries are deliberately
@@ -24,7 +24,6 @@ export function deliverTools(
         spoken: z
           .string()
           .min(1)
-          .max(spokenMaxChars())
           .optional()
           .describe('one sentence a speaker says instead of title and body'),
         actions: z
@@ -49,6 +48,16 @@ export function deliverTools(
         },
         ctx: ToolContext,
       ) {
+        // Checked here rather than in the schema: a schema built at startup
+        // would advertise, and enforce, a cap a reload has since changed.
+        const cap = spokenMaxChars();
+        if (args.spoken !== undefined && args.spoken.length > cap) {
+          return toolError(
+            'invalid_arguments',
+            `spoken: at most ${cap} characters (it was ${args.spoken.length}); shorten it to one sentence.`,
+            { fields: ['spoken'] },
+          );
+        }
         const delivery = outbox.queue({
           intent: 'notify',
           payload: {

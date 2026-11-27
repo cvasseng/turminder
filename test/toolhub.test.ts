@@ -194,7 +194,7 @@ describe('web.search integration (§11.2)', () => {
       );
     }) as unknown as typeof globalThis.fetch;
 
-    const [search] = webTools({ settings: DEFAULT_SETTINGS, fetch: fakeFetch });
+    const [search] = webTools({ settings: () => DEFAULT_SETTINGS, fetch: fakeFetch });
     const result = (await search!.execute(
       { query: 'capital of norway', max_results: 2 },
       {
@@ -220,7 +220,7 @@ describe('web.search integration (§11.2)', () => {
   it('reports a search failure as data instead of throwing', async () => {
     const fakeFetch = (async () =>
       new Response('nope', { status: 502 })) as unknown as typeof globalThis.fetch;
-    const [search] = webTools({ settings: DEFAULT_SETTINGS, fetch: fakeFetch });
+    const [search] = webTools({ settings: () => DEFAULT_SETTINGS, fetch: fakeFetch });
     const result = (await search!.execute({ query: 'x' }, { runId: null, eventId: null })) as {
       error: string;
     };
@@ -228,7 +228,7 @@ describe('web.search integration (§11.2)', () => {
   });
 
   it('is registered read-only so it can auto-execute', async () => {
-    const [search] = webTools({ settings: DEFAULT_SETTINGS });
+    const [search] = webTools({ settings: () => DEFAULT_SETTINGS });
     expect(search!.tier).toBe('ro');
   });
 });

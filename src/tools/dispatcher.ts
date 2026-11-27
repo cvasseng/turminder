@@ -5,7 +5,7 @@ import { effectPhrase, fallbackEffect } from '../core/markers.js';
 import type { DispatchCall, DispatchResult, ToolDispatcher } from '../model/dispatcher.js';
 import { grantsCover, type GrantPattern } from './grants.js';
 import { redactTraceArgs } from './redact.js';
-import type { ToolContext, ToolHandle } from './types.js';
+import { isNoop, type ToolContext, type ToolHandle } from './types.js';
 
 const l = log('tools');
 
@@ -142,6 +142,7 @@ export class GrantedDispatcher implements ToolDispatcher {
           output: { error: 'denied_by_user' },
           denied: 'confirm_denied',
           ...traceArgs,
+          ...(handle.external ? { source: handle.source } : {}),
         };
       }
     }
@@ -158,7 +159,14 @@ export class GrantedDispatcher implements ToolDispatcher {
         call.args,
         call.signal ? { ...this.ctx, signal: call.signal } : this.ctx,
       );
-      const stored = outcome.ok && !isErrorReturn(outcome.output);
+      // The tool's real result when the transcript form was capped (§20.3):
+      // a cut-off string would hide the very keys the no-op test reads.
+      const stored =
+        outcome.ok &&
+        !isNoop(
+          outcome.traceOutput !== undefined ? outcome.traceOutput : outcome.output,
+          handle.external === true,
+        );
       const effect = stored ? effectOf(handle, redacted, outcome) : null;
       return {
         ...outcome,
@@ -170,6 +178,9 @@ export class GrantedDispatcher implements ToolDispatcher {
         // A static property of the tool, reported per call for the same reason
         // `bulkArgs` is: the loop holds the transcript, and the handle is here.
         ...(handle.neverElide ? { neverElide: true } : {}),
+        // Who served it, for external tools only (§35.2.5): the loop's futility
+        // streak counts per server, and a bundled tool has no server to blame.
+        ...(handle.external ? { source: handle.source } : {}),
         // Structural emptiness, decided here because this is where the handle
         // is (§20.9). The loop counts; it does not judge.
         empty: isEmptyResult(handle, outcome.output),
@@ -180,6 +191,7 @@ export class GrantedDispatcher implements ToolDispatcher {
         ok: false,
         output: { error: 'tool_failed', message: errMessage(e) },
         ...traceArgs,
+        ...(handle.external ? { source: handle.source } : {}),
         // A write that blew up is a broken write, not a search that found
         // nothing — the same distinction `isEmptyResult` draws below.
         empty: handle.tier === 'ro',
@@ -232,7 +244,7 @@ function effectOf(
 ): string | null {
   if (handle.tier !== 'se') return null;
   const result = outcome.traceOutput !== undefined ? outcome.traceOutput : outcome.output;
-  if (isErrorReturn(result)) return null;
+  if (isNoop(result, handle.external === true)) return null;
   if (handle.effect) {
     try {
       const phrase = handle.effect(args, result);

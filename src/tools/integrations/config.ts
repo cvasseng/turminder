@@ -460,10 +460,16 @@ export function configTools(home: DataHome, deps: ConfigToolsDeps): ToolDefiniti
       description:
         'Read a configuration, handler or skill file. Path is relative to the data directory: config/personality.md, handlers/<name>.md, skills/<name>.md. Your own skills and handlers live here, not in the files.* workspace.',
       tier: 'ro',
+      // Returning a file is this tool's job and it pages like `files.read`
+      // (§35.4.5): a skill longer than the default budget must be readable to
+      // its last line, not cut where the transcript cap falls.
+      maxResultChars: 20_000,
       args: z.object({
         path: z.string().describe('data-dir-relative path under config/, handlers/ or skills/'),
+        offset_lines: z.number().int().nonnegative().optional(),
+        limit_lines: z.number().int().positive().optional(),
       }),
-      async execute(args: { path: string }) {
+      async execute(args: { path: string; offset_lines?: number; limit_lines?: number }) {
         let abs: string;
         try {
           abs = resolveWritablePath(home, args.path);
@@ -486,7 +492,20 @@ export function configTools(home: DataHome, deps: ConfigToolsDeps): ToolDefiniti
           return directoryResult(abs);
         }
         if (!fs.existsSync(abs)) return { path: args.path, exists: false, content: null };
-        return { path: args.path, exists: true, content: fs.readFileSync(abs, 'utf8') };
+        // Paged as `files.read` pages (line window, `truncated` when it is not
+        // the whole file), plus `total_lines` so the caller knows where the
+        // last page ends.
+        const lines = fs.readFileSync(abs, 'utf8').split('\n');
+        const from = Math.max(0, args.offset_lines ?? 0);
+        const to = args.limit_lines === undefined ? lines.length : from + args.limit_lines;
+        return {
+          path: args.path,
+          exists: true,
+          content: lines.slice(from, to).join('\n'),
+          total_lines: lines.length,
+          offset_lines: from,
+          truncated: to < lines.length || from > 0,
+        };
       },
     },
     {
