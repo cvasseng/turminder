@@ -46,7 +46,8 @@ describe('the silent turn (§20.10)', () => {
     const r = await runAgent(gw, { ...base, trace, onDelta: () => {} });
 
     expect(r.stopReason).toBe('stop');
-    expect(r.turns).toBe(2);
+    // The nudged call is refunded (§35.6.1): only the answer counts.
+    expect(r.turns).toBe(1);
     expect(r.text).toBe('Here it is.');
     expect(r.assistantText).toBe('Here it is.');
     expect(r.contextText).toBe('Here it is.');
@@ -79,7 +80,8 @@ describe('the silent turn (§20.10)', () => {
     const r = await runAgent(gw, { ...base, trace, onDelta: () => {} });
 
     expect(r.stopReason).toBe('stop');
-    expect(r.turns).toBe(2);
+    // The nudged call is refunded (§35.6.1); the one that gave up is not.
+    expect(r.turns).toBe(1);
     expect(r.text).toBe('');
     expect(r.assistantText).toBe('');
     expect(fake.requests).toHaveLength(2);
@@ -98,20 +100,29 @@ describe('the silent turn (§20.10)', () => {
     const trace = new MemoryTraceSink();
     const disp = new RecordingDispatcher({ lookup: () => ({ v: 1 }) });
     const r = await runAgent(gw, { ...base, trace, dispatcher: disp });
-    expect(r.turns).toBe(3);
+    // Three calls, the nudged one refunded (§35.6.1).
+    expect(r.turns).toBe(2);
     expect(silentRows(trace).map((x) => x.outcome)).toEqual(['nudged', 'gave_up']);
   });
 
-  it('does not nudge on the last allowed turn', async () => {
+  it('nudges a one-turn run too: the nudge does not spend the turn (§35.6.1)', async () => {
+    fake.script({ reasoning: 'thinking' }, { text: 'answered' });
+    const trace = new MemoryTraceSink();
+    const r = await runAgent(gw, { ...base, trace, budgets: { maxTurns: 1 } });
+    expect(fake.requests).toHaveLength(2);
+    expect(r.turns).toBe(1);
+    expect(r.stopReason).toBe('stop');
+    expect(r.text).toBe('answered');
+    expect(silentRows(trace).map((x) => x.outcome)).toEqual(['nudged']);
+  });
+
+  it('a one-turn run still gives up on a second silent turn', async () => {
     fake.always({ reasoning: 'thinking' });
     const trace = new MemoryTraceSink();
     const r = await runAgent(gw, { ...base, trace, budgets: { maxTurns: 1 } });
-    expect(fake.requests).toHaveLength(1);
-    expect(r.turns).toBe(1);
-    expect(silentRows(trace)).toEqual([
-      { message: 'silent_turn', outcome: 'gave_up', reasoning_chars: 'thinking'.length },
-    ]);
-    expect(JSON.stringify(r.messages)).not.toContain('System note: your last turn');
+    expect(fake.requests).toHaveLength(2);
+    expect(r.stopReason).toBe('stop');
+    expect(silentRows(trace).map((x) => x.outcome)).toEqual(['nudged', 'gave_up']);
   });
 
   it('does not nudge with no token budget left', async () => {
@@ -137,7 +148,8 @@ describe('the silent turn (§20.10)', () => {
     fake.always({ text: '(used tools: files.append)' });
     const trace = new MemoryTraceSink();
     const r = await runAgent(gw, { ...base, trace });
-    expect(r.stopReason).toBe('stop');
+    // The guard's own stop reason, not a clean finish (§35.6.2).
+    expect(r.stopReason).toBe('marker_rejected');
     expect(fake.requests).toHaveLength(2);
     expect(silentRows(trace)).toEqual([]);
   });

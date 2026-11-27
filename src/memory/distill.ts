@@ -6,10 +6,12 @@ import type { Repos } from '../db/repos/index.js';
 import type { EventRecord } from '../db/repos/events.js';
 import type { ModelGateway } from '../model/gateway.js';
 import { runAgent } from '../model/agent-loop.js';
-import { assembleSystemPrompt, fenceUntrusted } from '../prompts/index.js';
+import { assembleSystemPrompt, excerpt, fenceUntrusted } from '../prompts/index.js';
 import { nowIso } from '../core/time.js';
 import type { MemoryAgent } from './agent.js';
 import type { ChatStreamHub } from '../chat/stream.js';
+import { HISTORY_SHARE } from '../chat/history.js';
+import type { Turn } from '../db/repos/conversations.js';
 
 const l = log('distill');
 
@@ -83,7 +85,7 @@ export class DistillExecutor {
   constructor(private readonly deps: DistillDeps) {}
 
   async handle(event: EventRecord): Promise<void> {
-    const { repos, config, gateway, memory, stream } = this.deps;
+    const { repos, gateway } = this.deps;
     const payload = z
       .object({
         conversation_id: z.string(),
@@ -96,24 +98,89 @@ export class DistillExecutor {
 
     const conversation = repos.conversations.get(payload.conversation_id);
     if (!conversation) return;
-    // Delta-only (§8.2): a fact the distiller never re-sees is a fact it
-    // cannot re-file, which is the duplication gate the dedupe pass is not.
-    const turns = repos.conversations.history(payload.conversation_id, {
-      limit: 200,
-      ...(payload.since ? { after: payload.since } : {}),
-    });
-    if (turns.length === 0) return;
+    const closed = conversation.status === 'closed';
+    // The pass's view of "now". The mark is never set from the live column:
+    // a turn written while the pass runs sorts after this, and is the next
+    // pass's to read (§35.5.3).
+    const snapshot = conversation.last_activity_at;
+    /**
+     * Delta-only (§8.2): a fact the distiller never re-sees is a fact it
+     * cannot re-file, which is the duplication gate the dedupe pass is not.
+     *
+     * Where the delta starts (§35.5.3). Normally the trigger's frozen `since`.
+     * A closed conversation whose mark sits below its last activity was left
+     * part-way — a pass that stopped after a good batch, or an idle batch
+     * whose conversation was closed under it — so its pass starts from that
+     * mark: nothing it already filed is re-read, and nothing between the
+     * mark and the close's claim is skipped.
+     */
+    const mark = conversation.distilled_at;
+    const resumed = closed && mark !== null && mark < snapshot;
+    const since = resumed ? mark : (payload.since ?? null);
+    let pending = repos.conversations
+      .allTurns(payload.conversation_id)
+      .filter((t) => !since || t.created_at > since);
+    if (pending.length === 0) return;
 
+    const loaded = repos.conversations.loadedProjects(conversation.id);
+    const window = distillWindow(gateway);
+    // The last turn a successful batch read; the mark goes here on failure.
+    let doneTo = since;
+    let batched = false;
+    /**
+     * Forward, a batch at a time (§35.5.3). An open conversation gets one
+     * batch: its remainder is the next idle sweep's, and the mark moves back
+     * to the last turn read so that sweep finds it owed. A closed one is
+     * revisited by no sweep, so it is read to the end here — each batch its
+     * own model call under the same rules, the mark advancing after each.
+     * Only a pass that moved the mark writes it; a single batch that read
+     * everything leaves the trigger's claim alone.
+     */
+    for (;;) {
+      const turns = readForward(pending, window);
+      try {
+        await this.batch(event, conversation.id, turns, loaded);
+      } catch (e) {
+        // A closed pass keeps what its earlier batches did; the event's
+        // retry starts after them. An open pass changes nothing: the retry
+        // reads the same delta, as before.
+        if (closed && (batched || resumed)) {
+          repos.conversations.markDistilledAt(conversation.id, doneTo);
+        }
+        throw e;
+      }
+      doneTo = turns.at(-1)!.created_at;
+      pending = pending.slice(turns.length);
+      if (pending.length === 0) {
+        if (closed && (batched || resumed)) {
+          repos.conversations.markDistilledAt(conversation.id, snapshot);
+        }
+        return;
+      }
+      batched = true;
+      repos.conversations.markDistilledAt(conversation.id, doneTo);
+      if (!closed) return;
+    }
+  }
+
+  /** One batch: one model call over `turns`, its memories saved, its run recorded. */
+  private async batch(
+    event: EventRecord,
+    conversationId: string,
+    turns: readonly Turn[],
+    loaded: string[],
+  ): Promise<void> {
+    const { repos, config, gateway, memory, stream } = this.deps;
     const runId = repos.runs.create({ kind: 'distill', eventId: event.id });
     const trace = repos.trace.sink({ eventId: event.id, runId });
     // The *display* transcript on purpose (§20.2): distillation is looking for
     // facts worth keeping, and the narration a run produced on its way to an
     // answer often carries them. This is not context reconstruction.
-    const transcript = turns.map((t) => `${t.role}: ${t.text}`).join('\n\n');
+    const transcript = turns.map(transcriptLine).join('\n\n');
 
-    const loaded = repos.conversations.loadedProjects(conversation.id);
     // What is already remembered, in scope (§8.2): names and descriptions
     // only, never content — enough to recognise a repeat, too little to leak.
+    // Re-read per batch, so a later batch sees what an earlier one kept.
     const known = memory
       .list()
       .filter((m) => m.project === null || loaded.includes(m.project))
@@ -160,6 +227,12 @@ export class DistillExecutor {
       // (X1a), and this event retries on its normal backoff either way
       // (ingress/queue.ts), same as any other thrown failure.
       if (result.stopReason === 'error') throw new Error('endpoint_error');
+      // Any other run with no usable answer — a cut-off output, a rejected
+      // marker, an empty reply — says why, before anything parses it
+      // (§35.6.2). Empty text is what "Unexpected end of JSON input" was.
+      if (result.stopReason !== 'stop' || !result.text.trim()) {
+        throw new Error(`no_output: ${result.stopReason}`);
+      }
 
       const parsed = DistillOutput.safeParse(JSON.parse(result.text.trim()));
       if (!parsed.success)
@@ -167,11 +240,12 @@ export class DistillExecutor {
 
       // Only name the unnamed. An idle pass runs on a conversation the user may
       // still have open in front of them; renaming it under them is worse than
-      // keeping the title the opening exchange earned it.
-      if (parsed.data.title && !conversation.title) {
+      // keeping the title the opening exchange earned it. Re-read, because an
+      // earlier batch of this pass may have named it.
+      if (parsed.data.title && !repos.conversations.get(conversationId)?.title) {
         const title = parsed.data.title.slice(0, 60);
-        repos.conversations.setTitle(conversation.id, title);
-        stream.titled({ conversationId: conversation.id, title });
+        repos.conversations.setTitle(conversationId, title);
+        stream.titled({ conversationId, title });
       }
       // The model scopes each fact, the server keeps the authority (§31.5):
       // only an island this conversation actually loaded is honored, so a
@@ -208,13 +282,72 @@ export class DistillExecutor {
         tokensOut: result.tokensOut,
         model: result.endpoint || null,
       });
-      l.info({ conversation: conversation.id, saved }, 'conversation distilled');
+      l.info(
+        { conversation: conversationId, saved, turns: turns.length },
+        'conversation distilled',
+      );
     } catch (e) {
       repos.runs.finish(runId, { status: 'failed', error: errMessage(e) });
       trace.append('error', { message: errMessage(e) });
       throw e;
     }
   }
+}
+
+/** One turn as the distillation transcript shows it: the display text (§20.2). */
+const transcriptLine = (t: Turn): string => `${t.role}: ${t.text}`;
+
+/** §35.5.3: one batch reads at most this many turns. */
+const DISTILL_MAX_TURNS = 200;
+/** §35.5.1's per-row cost, applied to the text distillation sends. */
+const DISTILL_CHARS_PER_TOKEN = 3;
+/** Room for `excerpt`'s own `…[truncated, N more chars]` line. */
+const EXCERPT_MARK_CHARS = 48;
+
+/**
+ * The window the pass budgets against (§35.5.1's `W`): the gateway's own
+ * resolution for the endpoint `distill` routes to — observed, else configured.
+ * Unknown when nothing says, and when routing fails: the run itself reports
+ * that properly in a moment.
+ */
+function distillWindow(gateway: ModelGateway): number | undefined {
+  try {
+    return gateway.contextWindow(
+      gateway.router.resolve({ purpose: 'distill', caps: ['json'] }).endpoint,
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Which undistilled turns one batch reads (§35.5.3): the **oldest** first, at
+ * most `DISTILL_MAX_TURNS`, and no more than history's token budget —
+ * `floor(W × history_share)` — counted over what distillation actually sends,
+ * the display text, at `ceil(chars / 3)` a turn. The newest-first read it
+ * replaces dropped the oldest turns of a long delta. The first turn is always
+ * read, so a pass always moves forward.
+ */
+export function readForward(pending: readonly Turn[], window: number | undefined): Turn[] {
+  const budget =
+    window !== undefined ? Math.floor(window * HISTORY_SHARE) : Number.POSITIVE_INFINITY;
+  const read: Turn[] = [];
+  let cost = 0;
+  for (const turn of pending) {
+    if (read.length >= DISTILL_MAX_TURNS) break;
+    const c = Math.ceil(transcriptLine(turn).length / DISTILL_CHARS_PER_TOKEN);
+    if (read.length && cost + c > budget) break;
+    if (!read.length && c > budget) {
+      // One turn larger than the whole budget is read as an excerpt cut to
+      // it, marked as cut: sent whole it would fail `context_full` on every
+      // pass, and the conversation's distillation would never move again.
+      const room = budget * DISTILL_CHARS_PER_TOKEN - `${turn.role}: `.length;
+      return [{ ...turn, text: excerpt(turn.text, Math.max(0, room - EXCERPT_MARK_CHARS)) }];
+    }
+    read.push(turn);
+    cost += c;
+  }
+  return read;
 }
 
 export { DISTILL_SCHEMA };

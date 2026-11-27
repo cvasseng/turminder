@@ -658,4 +658,17 @@ export class ConversationsRepo {
       .prepare(`UPDATE conversations SET distilled_at = last_activity_at WHERE id = ?`)
       .run(id);
   }
+
+  /**
+   * Put the distillation mark exactly where a pass got to (§35.5.3): the
+   * `created_at` of the last turn it read, or null for "nothing yet". Unlike
+   * `markDistilled`, which claims everything up to now at emit time, this may
+   * move the mark back — that is how a remainder the pass did not read stays
+   * owed.
+   */
+  markDistilledAt(id: string, createdAt: string | null): void {
+    this.db
+      .prepare(`UPDATE conversations SET distilled_at = ? WHERE id = ?`)
+      .run(createdAt, id);
+  }
 }

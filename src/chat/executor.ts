@@ -124,6 +124,18 @@ export class ChatExecutor {
   }
 
   async handle(event: EventRecord): Promise<void> {
+    // The run's stop registration outlives anything `runTurn` throws, so a run
+    // that fails before its loop never leaves a stale entry for `chat.stop`
+    // to answer with.
+    const held: { releaseStop?: () => void } = {};
+    try {
+      await this.runTurn(event, held);
+    } finally {
+      held.releaseStop?.();
+    }
+  }
+
+  private async runTurn(event: EventRecord, held: { releaseStop?: () => void }): Promise<void> {
     const { repos, config, gateway, tools, stream } = this.deps;
     const startedAt = Date.now();
     /**
@@ -164,6 +176,16 @@ export class ChatExecutor {
     const kind: RunKind = onboarding ? 'onboarding' : 'chat';
     const runId = repos.runs.create({ kind, eventId: event.id });
     const trace = repos.trace.sink({ eventId: event.id, runId });
+    /**
+     * The user's stop button reaches this run through here (App. D
+     * `chat.stop`): nothing else ever aborts this controller, so after the
+     * run, `controller.signal.aborted` *is* "the user stopped it". Registered
+     * before the run's first `await` (§35.6.5): a Stop pressed while memory is
+     * still being recalled was acknowledged and then ignored, and the run
+     * answered anyway. The loop makes no call on a signal already aborted.
+     */
+    const controller = new AbortController();
+    held.releaseStop = this.deps.stops?.register(conversation.id, runId, controller);
 
     const toolCtx = {
       runId,
@@ -503,11 +525,6 @@ export class ChatExecutor {
      * happen to be open this turn.
      */
     const releaseGrants = this.deps.runGrants?.register(runId, granted);
-    // The user's stop button reaches this run through here (App. D
-    // `chat.stop`): nothing else ever aborts this controller, so after the
-    // run, `controller.signal.aborted` *is* "the user stopped it".
-    const controller = new AbortController();
-    const releaseStop = this.deps.stops?.register(conversation.id, runId, controller);
     let result;
     try {
       result = await runAgent(gateway, {
@@ -540,7 +557,7 @@ export class ChatExecutor {
       });
     } finally {
       releaseGrants?.();
-      releaseStop?.();
+      held.releaseStop?.();
     }
 
     // Everything it said this run, not just the final turn: the user watched it
@@ -579,8 +596,11 @@ export class ChatExecutor {
       // A run that said nothing still leaves its record (§20.2) when it did
       // anything at all: one that built an embed silently and then hit the
       // window would otherwise leave the next run exactly as blind as before.
-      // The run row still says failed and the banner still goes out.
-      if (record.effects.length || record.used.length) {
+      // The run row still says failed and the banner still goes out. A run the
+      // user stopped leaves one even when it did nothing (§35.6.5): without
+      // `[[run: stopped by the user]]` the next run sees the abandoned message
+      // unanswered, and answers it.
+      if (stopped || record.effects.length || record.used.length) {
         repos.conversations.addTurn({
           conversationId: conversation.id,
           role: 'assistant',

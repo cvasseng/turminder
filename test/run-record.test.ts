@@ -358,7 +358,8 @@ describe('[[run: is reserved (§20.8)', () => {
       messages: [{ role: 'user', content: 'build it' }],
       trace,
     });
-    expect(r.turns).toBe(2);
+    // The rejected call is refunded (§35.6.1): only the answer is a turn.
+    expect(r.turns).toBe(1);
     expect(r.contextText).toBe('I have not built it yet.');
     expect(trace.ofKind('error')[0]).toMatchObject({
       message: 'reserved_marker_in_output',
@@ -565,12 +566,19 @@ describe('the record crosses the turn (§20.2, §20.11)', () => {
       return new Response(text, { status: res.status, headers: res.headers });
     };
     h = await bootService({ onboarded: true, gateway: { fetch } });
-    h.service.files.write('notes/big.md', 'A line of notes. '.repeat(1120), 'seed');
+    // Eight large reads in the round: rung 4 (§35.6.4) may cut each only to
+    // 2000 characters, which still does not fit.
+    for (let i = 1; i <= 8; i++) {
+      h.service.files.write(`notes/big${i}.md`, 'A line of notes. '.repeat(1120), 'seed');
+    }
     h.fake.script({
       text: 'Building, then reading.',
       toolCalls: [
         { name: 'embeds.create', args: { title: 'Daily printed digest', html: EMBED_HTML } },
-        { name: 'files.read', args: { path: 'notes/big.md' } },
+        ...Array.from({ length: 8 }, (_, i) => ({
+          name: 'files.read',
+          args: { path: `notes/big${i + 1}.md` },
+        })),
       ],
     });
     const sent = h.service.chat.send({ text: 'Please read this. '.repeat(3600) });

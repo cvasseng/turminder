@@ -43,6 +43,11 @@ export interface ScriptedTurn {
   promptEvaluated?: number;
   /** Respond with this HTTP status and an error body instead. */
   errorStatus?: number;
+  /**
+   * Streaming only: send the text, then drop the connection instead of
+   * finishing — an endpoint that fails mid-answer (§35.6.6).
+   */
+  dropAfterText?: boolean;
 }
 
 export interface RecordedRequest {
@@ -277,6 +282,12 @@ export class FakeLlama {
           choices: [{ index: 0, delta: { content: piece }, finish_reason: null }],
         });
         if (turn.chunkDelayMs) await sleep(turn.chunkDelayMs);
+      }
+      if (turn.dropAfterText) {
+        // Let what was written reach the reader before the connection goes.
+        await sleep(20);
+        res.destroy();
+        return;
       }
       if (toolCalls.length) {
         send({

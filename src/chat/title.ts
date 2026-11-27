@@ -79,7 +79,12 @@ export async function suggestTitle(
       tokensOut: result.tokensOut,
       model: result.endpoint || null,
     };
-    if (result.stopReason !== 'stop') return { title: null, ...metrics };
+    // Checked before parsing (§35.6.2): no usable answer is `no_output`, never
+    // a JSON error about empty text.
+    if (result.stopReason !== 'stop' || !result.text.trim()) {
+      l.debug({ err: `no_output: ${result.stopReason}` }, 'title suggestion failed');
+      return { title: null, ...metrics };
+    }
     const parsed = TitleOutput.safeParse(JSON.parse(result.text.trim()));
     if (!parsed.success) return { title: null, ...metrics };
     return { title: cleanTitle(parsed.data.title), ...metrics };

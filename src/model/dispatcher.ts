@@ -51,6 +51,14 @@ export interface DispatchResult {
    */
   empty?: boolean;
   /**
+   * The server that serves this tool, set by the dispatcher for an external
+   * (MCP) tool and only for one (§35.2). The loop counts an external tool's
+   * §20.9 futility streak under it: a server's tools keep their bare names, so
+   * `name.split('.')[0]` would split one approach into as many streaks as the
+   * server has tools. Absent for every bundled tool.
+   */
+  source?: string;
+  /**
    * The namespace a granted-but-closed call paged in on its way through
    * (§21.2.4). Recorded on the trace so "why did the toolset change" has an
    * answer; absent on every call that needed no such thing.

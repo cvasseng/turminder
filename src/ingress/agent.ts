@@ -120,10 +120,17 @@ export class IngressAgent {
           budgets: { maxTurns: 1, timeoutS: config.settings.budgetTimeoutS },
           jsonSchema: schemaFor(names),
         });
-        if (result.stopReason !== 'stop') {
+        // An endpoint failure keeps the endpoint's own cause (§35.6.2): it is
+        // not "no output", and the message is what a person acts on.
+        if (result.stopReason === 'error') {
           throw new Error(
             `ingress run stopped early: ${result.stopReason} ${result.error ?? ''}`,
           );
+        }
+        // Checked before parsing (§35.6.2): any other run with no usable
+        // answer says why, rather than failing as a JSON error about empty text.
+        if (result.stopReason !== 'stop' || !result.text.trim()) {
+          throw new Error(`no_output: ${result.stopReason}`);
         }
         const parsed = IngressOutput.parse(JSON.parse(result.text.trim()));
         const verdicts = reconcile(parsed.verdicts, names);

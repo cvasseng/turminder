@@ -16,6 +16,7 @@ import {
 import { emptyDispatcher, type DispatchResult, type ToolDispatcher } from './dispatcher.js';
 import {
   compactRung,
+  cutNewestRound,
   elideStaleResults,
   stubBulkArgs,
   type CompactionRung,
@@ -126,6 +127,31 @@ const MIN_OUTPUT_ROOM = 1024;
 const CONTEXT_RETRIES = 1;
 /** `length` finishes answered by compacting and asking again (App. A). */
 const LENGTH_RETRIES = 1;
+/**
+ * A response whose only tool calls could not be parsed is answered with a note
+ * and asked again once (§35.6.1); a clean response restores it, as the marker
+ * guard's budget is restored, so a slip late in a long run is treated like one
+ * at its start.
+ */
+const MALFORMED_CALL_RETRIES = 1;
+/**
+ * Rung 4 (§35.6.4): the newest round's results are cut, largest first, but
+ * never below this many characters each.
+ */
+const NEWEST_ROUND_FLOOR_CHARS = 2000;
+
+/**
+ * The corrective retries (§35.6.1): a model call the loop rejects and asks
+ * again. Each has its own App. A bound; none of them spends a turn.
+ */
+type RetryKind = 'context' | 'length' | 'marker' | 'malformed' | 'silent';
+const RETRY_BOUNDS: Record<RetryKind, number> = {
+  context: CONTEXT_RETRIES,
+  length: LENGTH_RETRIES,
+  marker: MARKER_RETRIES,
+  malformed: MALFORMED_CALL_RETRIES,
+  silent: SILENT_TURN_RETRIES,
+};
 /** §20.4's App. A default, for compaction on a run that passed no elision. */
 const DEFAULT_ELIDE_THRESHOLD_CHARS = 2000;
 
@@ -155,7 +181,11 @@ export type StopReason =
   /** The working set no longer fits the window, even compacted (§20.11). */
   | 'context_full'
   /** The answer ran into the window twice (§20.11). */
-  | 'output_cut';
+  | 'output_cut'
+  /** The §20.8 guard left nothing usable of the last allowed attempt (§35.6.2). */
+  | 'marker_rejected'
+  /** The last allowed attempt's tool calls could not be parsed (§35.6.2). */
+  | 'malformed_call';
 
 export interface AgentRunRequest {
   selector: ModelSelector;
@@ -329,6 +359,9 @@ export async function runAgent(
         };
   const onOuterAbort = () => controller.abort(req.abortSignal?.reason ?? new Error('aborted'));
   req.abortSignal?.addEventListener('abort', onOuterAbort, { once: true });
+  // A listener added to a signal that has already fired never runs: a Stop
+  // that arrived before the run began must still end it (§35.6.5).
+  if (req.abortSignal?.aborted) onOuterAbort();
 
   let turns = 0;
   let tokensIn = 0;
@@ -347,16 +380,40 @@ export async function runAgent(
   // not a model that lost the thread.
   // `settled` is whether the last two results were identical — the only
   // condition under which a repeat may be answered from the cache.
+  // `same` is what a cached answer keeps of the dispatch it repeats (§35.6.3).
   const repeats = new Map<
     string,
-    { count: number; output: unknown; ok: boolean; settled: boolean }
+    { count: number; output: unknown; ok: boolean; settled: boolean; same: SameCall }
   >();
   /** Writes per (tool, target) — the args minus their bulk content (§20.7). */
   const writes = new Map<string, number>();
-  // Fabrication-guard retries spent on the current assistant response (§20.8).
-  let markerRetries = 0;
-  // Silent-turn nudges spent this run (§20.10) — never restored.
-  let silentRetries = 0;
+  /**
+   * Corrective retries spent (§35.6.1). The marker guard's and the
+   * malformed-call note's are per assistant response, restored by a clean one
+   * (§20.8); the others are per run and never restored.
+   */
+  const retriesSpent: Record<RetryKind, number> = {
+    context: 0,
+    length: 0,
+    marker: 0,
+    malformed: 0,
+    silent: 0,
+  };
+  /**
+   * The one decision every corrective retry goes through (§35.6.1): is this
+   * kind's own App. A bound still unspent? If so the retry is taken and the
+   * rejected call is refunded, so it never counts toward `max_turns` — a
+   * one-turn caller (ingress, titles, distillation) gets its retries like
+   * everyone else. When the bound is spent nothing is refunded: the caller
+   * ends the run with its own stop reason, or (the marker strip) keeps the
+   * turn as a real one.
+   */
+  const retryOrStop = (kind: RetryKind): boolean => {
+    if (retriesSpent[kind] >= RETRY_BOUNDS[kind]) return false;
+    retriesSpent[kind] += 1;
+    turns -= 1;
+    return true;
+  };
   // Consecutive empty results per tool namespace (§20.9), reset by any
   // non-empty result from that namespace.
   const futile = new Map<string, number>();
@@ -393,8 +450,6 @@ export async function runAgent(
   // The run's chars-per-token ratio (§20.11): starts at the default, and
   // each call that reports usage re-measures it, never above the default.
   let charsPerToken = CHARS_PER_TOKEN;
-  let contextRetries = 0;
-  let lengthRetries = 0;
   // The cut turn's `tokens_out`, while a §20.11 note is owed to the next call.
   let cutTokensOut: number | null = null;
   // After a refusal or a cut-off output the next call compacts at least once,
@@ -414,6 +469,9 @@ export async function runAgent(
 
   try {
     for (;;) {
+      // A run already stopped makes no further call — not even its first
+      // (§35.6.5). The catch below names the stop, as it does mid-call.
+      if (controller.signal.aborted) throw controller.signal.reason;
       if (turns >= budgets.maxTurns) {
         stopReason = 'max_turns';
         break;
@@ -488,6 +546,7 @@ export async function runAgent(
             req.maxOutputTokens ?? Infinity,
           );
         let room = W - est - windowMargin(W);
+        let owed: { note: ModelMessage; tokensOut: number } | null = null;
         if (cutTokensOut !== null) {
           // Appended at the tail in the user role, like §20.8's correction, so
           // the prefix is untouched; run-local, never persisted. `<k>` is the
@@ -501,8 +560,47 @@ export async function runAgent(
           est = estimate();
           room = W - est - windowMargin(W);
           note.content = lengthNote(cutTokensOut, bound(room));
+          owed = { note, tokensOut: cutTokensOut };
           cutTokensOut = null;
         }
+        /**
+         * Rung 4 (§35.6.4): the newest round is bounded too. Rungs 1–3 never
+         * touch the results the model has not answered yet, so three large
+         * reads in one round used to end the run however much the older
+         * rounds gave up. Cut them instead, largest first, at whole items
+         * where they are lists, each to no less than the floor, until the
+         * room is met — each cut result says it was cut and how to narrow
+         * the call. Measured afresh after each pass, because the estimate is
+         * what decides, not the characters.
+         */
+        while (room < MIN_OUTPUT_ROOM) {
+          const before = est;
+          // Removed characters are credited at no more than the last call's
+          // own measured average — the same rule as `estimateTokens`.
+          const credit = Math.max(
+            charsPerToken,
+            lastCall && lastCall.tokensIn > 0 ? lastCall.chars / lastCall.tokensIn : 0,
+          );
+          const replaced = cutNewestRound(
+            messages,
+            Math.ceil((MIN_OUTPUT_ROOM - room) * credit),
+            NEWEST_ROUND_FLOOR_CHARS,
+            neverElide,
+          );
+          if (!replaced) break;
+          est = estimate();
+          room = W - est - windowMargin(W);
+          trace.append('error', {
+            message: 'compacted',
+            rung: 4,
+            estimate_before: before,
+            estimate_after: est,
+            window: W,
+          });
+          l.info({ rung: 4, replaced, before, after: est, window: W }, 'cut the newest round');
+        }
+        // The promised `<k>` is what this call sends, after every rung.
+        if (owed) owed.note.content = lengthNote(owed.tokensOut, bound(room));
         if (room < MIN_OUTPUT_ROOM) {
           stopReason = 'context_full';
           error = `context window full: ${est} of ${W} tokens`;
@@ -581,9 +679,6 @@ export async function runAgent(
         // The gateway has already recorded it as the observed size.
         learnedWindow = limit;
         contextWindow = limit;
-        // A refused call is not a turn: `max_turns` counts calls that
-        // returned, so a one-turn run (ingress) still gets its retry.
-        turns -= 1;
         // The refusal proves the estimate was low; when it says by how much,
         // that is the number to measure the rungs from.
         if (refused.contextPromptTokens) {
@@ -597,14 +692,16 @@ export async function runAgent(
             );
           }
         }
-        const retry = contextRetries < CONTEXT_RETRIES;
+        const retry = retryOrStop('context');
+        // A refused call is not a turn even when the run ends on it: `max_turns`
+        // counts calls that returned (§20.11).
+        if (!retry) turns -= 1;
         trace.append('error', {
           message: 'context_overflow',
           limit,
           outcome: retry ? 'retried' : 'gave_up',
         });
         if (retry) {
-          contextRetries += 1;
           forceCompaction = true;
           l.warn({ endpoint, limit }, 'call refused for length; compacting and retrying once');
           continue;
@@ -616,6 +713,9 @@ export async function runAgent(
       // Settled: from here until the next call, nothing the model does is
       // late — tools, forms and confirmations run on their own budgets (§9).
       disarmStall();
+      // Settled, so no longer in flight: whatever ends the run from here on
+      // must not salvage this turn's text a second time.
+      streamedThisTurn = '';
       lastCall = { tokensIn: turn.tokensIn, chars: sentChars };
       if (measurable) charsPerToken = measuredRatio(charsPerToken, sentChars, turn.tokensIn);
 
@@ -641,7 +741,7 @@ export async function runAgent(
        */
       if (turn.finishReason === 'length' && windowBound) {
         req.onRetract?.();
-        const retry = lengthRetries < LENGTH_RETRIES;
+        const retry = retryOrStop('length');
         trace.append('error', {
           message: 'output_cut',
           tokens_out: turn.tokensOut,
@@ -659,7 +759,6 @@ export async function runAgent(
             : 'output cut off twice',
         );
         if (retry) {
-          lengthRetries += 1;
           cutTokensOut = turn.tokensOut;
           forceCompaction = true;
           continue;
@@ -678,8 +777,7 @@ export async function runAgent(
        */
       const markers = reservedMarkers(turn.text);
       let responseText = turn.text;
-      if (markers.length && markerRetries < MARKER_RETRIES) {
-        markerRetries += 1;
+      if (markers.length && retryOrStop('marker')) {
         trace.append('error', {
           message: 'reserved_marker_in_output',
           markers,
@@ -724,12 +822,20 @@ export async function runAgent(
         // The budget is one retry per assistant *response* (App. A), so a clean
         // one restores it: a model that slips at turn 9 gets the same chance it
         // got at turn 1.
-        markerRetries = 0;
+        retriesSpent.marker = 0;
       }
       // Already reasoning-stripped by the gateway (§20.1), so nothing this
       // loop accumulates — and nothing it persists — can carry think content.
       text = responseText;
       if (responseText.trim()) spoken.push(responseText.trim());
+      if (markers.length && !responseText.trim() && !turn.toolCalls.length) {
+        // The guard rejected the last allowed attempt and the strip left
+        // nothing to deliver and nothing to run: the run has no answer, and
+        // says why rather than passing for a clean finish (§35.6.2).
+        stopReason = 'marker_rejected';
+        error = 'reserved marker rejected';
+        break;
+      }
 
       /**
        * A name the rendered definitions did not contain still goes to the
@@ -781,6 +887,10 @@ export async function runAgent(
             outcome = {
               // A cached error is still an error on the trace (§20.7).
               ok: seen.ok,
+              // Still the same call (§35.6.3): its redacted trace args, its
+              // stored bulk content and its emptiness ride along; only the
+              // output is wrapped, and no effect — nothing new happened.
+              ...seen.same,
               output: {
                 repeated_call: true,
                 note:
@@ -811,6 +921,7 @@ export async function runAgent(
               seen.settled = identical;
               seen.output = outcome.output;
               seen.ok = outcome.ok;
+              seen.same = sameCall(outcome);
               if (identical) {
                 outcome = {
                   ...outcome,
@@ -827,6 +938,7 @@ export async function runAgent(
                 output: outcome.output,
                 ok: outcome.ok,
                 settled: false,
+                same: sameCall(outcome),
               });
             }
           }
@@ -870,7 +982,9 @@ export async function runAgent(
            * ones. The data always arrives — the wrapper adds pressure, never
            * a refusal — and the first non-empty result clears it.
            */
-          const namespace = call.toolName.split('.')[0] ?? call.toolName;
+          // An external tool counts under its server (§35.2.5), whatever its
+          // bare name looks like; a bundled one under its namespace.
+          const namespace = outcome.source ?? call.toolName.split('.')[0] ?? call.toolName;
           let streak = futile.get(namespace) ?? 0;
           streak = outcome.empty ? streak + 1 : 0;
           futile.set(namespace, streak);
@@ -976,6 +1090,18 @@ export async function runAgent(
             duration_ms: 0,
           } satisfies ToolCallTrace);
         }
+        /**
+         * A response whose only calls were unparsable did nothing; the note
+         * asks again, and that is a corrective retry like any other (§35.6.1).
+         * One that also ran valid calls was a real turn, and the note just
+         * rides along with its results. With the retry spent, the run ends
+         * saying why rather than passing for a finish (§35.6.2).
+         */
+        if (!valid.length && !retryOrStop('malformed')) {
+          stopReason = 'malformed_call';
+          error = 'malformed tool call';
+          break;
+        }
         messages.push({
           role: 'user',
           content:
@@ -983,6 +1109,10 @@ export async function runAgent(
             `(${invalid.map((c) => `${c.toolName || 'unknown'}: ${c.error ?? 'invalid arguments'}`).join('; ')}). ` +
             `Tool arguments must be JSON matching the tool's schema. Retry, or answer without the tool.`,
         });
+      } else {
+        // A response with nothing unparsable restores the budget, as a clean
+        // one restores the marker guard's.
+        retriesSpent.malformed = 0;
       }
 
       if (!valid.length && !invalid.length) {
@@ -993,19 +1123,16 @@ export async function runAgent(
          * mistaken for one: the guard has already dealt with that turn.
          */
         if (turn.finishReason === 'stop' && !turn.text.trim() && !turn.toolCalls.length) {
-          // Only with a turn and token budget left — the loop-top checks —
-          // so a nudge never buys a call the budgets would refuse anyway.
-          const nudge =
-            silentRetries < SILENT_TURN_RETRIES &&
-            turns < budgets.maxTurns &&
-            promptTokens + tokensOut < budgets.maxTokens;
+          // Only with token budget left — the loop-top check — so a nudge
+          // never buys a call the budget would refuse anyway. The turn it
+          // costs is refunded (§35.6.1), so `max_turns` no longer bars it.
+          const nudge = promptTokens + tokensOut < budgets.maxTokens && retryOrStop('silent');
           trace.append('error', {
             message: 'silent_turn',
             outcome: nudge ? 'nudged' : 'gave_up',
             reasoning_chars: turn.reasoningChars,
           });
           if (nudge) {
-            silentRetries += 1;
             l.warn(
               { turn: turns, reasoning_chars: turn.reasoningChars },
               'model turn ended with reasoning only; nudging once',
@@ -1044,6 +1171,9 @@ export async function runAgent(
     } else {
       stopReason = 'error';
       error = errMessage(e);
+      // An endpoint that failed mid-stream still said what it said, like a
+      // stream that timed out or stalled (§35.6.6).
+      salvage();
       // Named even when the very first turn never got far enough to set
       // `endpoint` above (X1b) — a caller reporting this failure to a person
       // needs to say which endpoint it was.
@@ -1141,6 +1271,10 @@ function runOutcome(
       return { outcome: 'failed', reason: 'context window full' };
     case 'output_cut':
       return { outcome: 'failed', reason: 'output cut off' };
+    case 'marker_rejected':
+      return { outcome: 'failed', reason: 'reserved marker rejected' };
+    case 'malformed_call':
+      return { outcome: 'failed', reason: 'malformed tool call' };
     case 'error': {
       const cause = (result.error ?? 'it did not answer').replace(/\s+/g, ' ').trim();
       const short = cause.length <= 80 ? cause : `${cause.slice(0, 79)}…`;
@@ -1150,6 +1284,26 @@ function runOutcome(
 }
 
 type ToolMessage = Extract<ModelMessage, { role: 'tool' }>;
+
+/** What a §20.7 cached answer keeps of the dispatch it repeats (§35.6.3). */
+type SameCall = Pick<DispatchResult, 'traceArgs' | 'bulkArgs' | 'empty' | 'source'>;
+
+/**
+ * The parts of a dispatch that describe the *call* rather than this answer to
+ * it. A cached repeat that dropped them recorded the raw, unredacted args on
+ * the trace, left its bulk content in the transcript and broke a futility
+ * streak it belonged to (and, for an external tool, counted it under the
+ * wrong namespace).
+ */
+function sameCall(r: DispatchResult): SameCall {
+  return {
+    ...(r.traceArgs !== undefined ? { traceArgs: r.traceArgs } : {}),
+    ...(r.bulkArgs ? { bulkArgs: r.bulkArgs } : {}),
+    ...(r.empty !== undefined ? { empty: r.empty } : {}),
+    // So a cached repeat of an external tool stays in its server's streak.
+    ...(r.source !== undefined ? { source: r.source } : {}),
+  };
+}
 
 /**
  * The prompt estimate (§20.11): the previous call's reported `tokens_in` plus

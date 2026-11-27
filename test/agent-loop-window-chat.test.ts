@@ -67,16 +67,22 @@ describe('the window budget in chat (§20.11, §9)', () => {
 
   it('ends context_full with the verbatim banner, keeping what was said', async () => {
     // A long pasted message (~25k tokens with the base prompt and tools), then
-    // a 19k-character file read: the latest round, which no rung touches, and
-    // with it there is no room left to answer.
+    // eight 19k-character file reads in one round: the latest round, which
+    // rungs 1–3 never touch, and which rung 4 (§35.6.4) may cut only to 2000
+    // characters a result — still no room left to answer.
     const server = countingFetch();
     h = await bootService({ onboarded: true, gateway: { fetch: server.fetch } });
-    h.service.files.write('notes/big.md', 'A line of notes. '.repeat(1120), 'seed');
+    for (let i = 1; i <= 8; i++) {
+      h.service.files.write(`notes/big${i}.md`, 'A line of notes. '.repeat(1120), 'seed');
+    }
     const failures: string[] = [];
     h.service.chat.onStream({ failed: (e) => failures.push(e.message) });
     h.fake.script({
       text: 'Looking.',
-      toolCalls: [{ name: 'files.read', args: { path: 'notes/big.md' } }],
+      toolCalls: Array.from({ length: 8 }, (_, i) => ({
+        name: 'files.read',
+        args: { path: `notes/big${i + 1}.md` },
+      })),
     });
     const sent = h.service.chat.send({ text: 'Please read this. '.repeat(3600) });
     await h.service.queue.drain();
@@ -90,6 +96,12 @@ describe('the window budget in chat (§20.11, §9)', () => {
     const turns = h.service.repos.conversations.history(sent.conversationId);
     expect(turns.at(-1)?.text).toBe('Looking.');
     expect(server.refused()).toBe(0);
+    // Rung 4 ran and was not enough: the floor, not the ladder, ended it.
+    const rungs = h.service.repos.trace
+      .forEvent(sent.eventId)
+      .filter((t) => t.kind === 'error' && (t.data as any).message === 'compacted')
+      .map((t) => (t.data as any).rung);
+    expect(rungs).toContain(4);
   });
 
   it('shows the banner, not the bare run error, when nothing was said', async () => {

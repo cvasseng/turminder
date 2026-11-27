@@ -301,14 +301,21 @@ describe('the window is a budget (§20.11)', () => {
     expect(fake.requests.at(-1)!.body.max_tokens).toBe(300);
   });
 
-  it('ends context_full when even rung 3 leaves under 1024 tokens of room', async () => {
-    // A ~14k-token prompt, then a 55k-character read in the latest round —
-    // which no rung may touch, and which alone leaves no room to answer.
+  it('ends context_full when even rung 4 leaves under 1024 tokens of room', async () => {
+    // A ~14k-token prompt, then twenty-four 20k-character reads in the latest
+    // round — which rungs 1–3 never touch, and which rung 4 may cut only to
+    // 2000 characters each (§35.6.4): still no room to answer.
     const server = enforcingFetch(32768);
     const gw = windowGateway(url, { contextSize: 32768, fetch: server.fetch });
-    fake.script({ text: 'Looking.', toolCalls: [{ name: 'lookup', args: { q: 'x' } }] });
+    fake.script({
+      text: 'Looking.',
+      toolCalls: Array.from({ length: 24 }, (_, i) => ({
+        name: 'lookup',
+        args: { q: `part ${i}` },
+      })),
+    });
     const disp = new RecordingDispatcher({
-      lookup: () => ({ rows: 'row data '.repeat(6100) }),
+      lookup: () => ({ rows: 'row data '.repeat(2200) }),
     });
     const trace = new MemoryTraceSink();
     const r = await runAgent(gw, {
@@ -322,9 +329,70 @@ describe('the window is a budget (§20.11)', () => {
     expect(r.error).toMatch(/^context window full: \d+ of 32768 tokens$/);
     // Only the first call was made; the second never left.
     expect(fake.requests.filter((q) => q.path.endsWith('/chat/completions'))).toHaveLength(1);
-    expect(errors(trace, 'compacted').map((c) => c.rung)).toEqual([1, 2, 3]);
+    // Rung 4 runs until it can free nothing more; every result is at its floor.
+    const rungs = errors(trace, 'compacted').map((c) => c.rung);
+    expect(rungs.slice(0, 4)).toEqual([1, 2, 3, 4]);
+    expect(rungs.slice(4).every((n) => n === 4)).toBe(true);
     expect(r.assistantText).toBe('Looking.');
     expect(server.refused).toBe(0);
+  });
+
+  it('cuts three 20k results in one round on a small window instead of failing (rung 4)', async () => {
+    // §35.6.4: rungs 1–3 leave the newest round alone, and three 20k reads
+    // in it overflow a 16k window by themselves. Cut largest first, at whole
+    // items where the result is a list, never below 2000 characters each.
+    const server = enforcingFetch(16384);
+    const gw = windowGateway(url, { contextSize: 16384, fetch: server.fetch });
+    fake.script(
+      {
+        toolCalls: [
+          { name: 'feed', args: { q: 'a' } },
+          { name: 'lookup', args: { q: 'b' } },
+          { name: 'notes', args: { q: 'c' } },
+        ],
+      },
+      { text: 'Here is the summary.' },
+    );
+    const items = (word: string) =>
+      Array.from({ length: 200 }, (_, i) => ({ n: i, text: `${word} `.repeat(16) }));
+    const disp = new RecordingDispatcher({
+      feed: () => ({ items: items('feed') }),
+      lookup: () => ({ rows: items('lookup') }),
+      notes: () => ({ text: 'note text '.repeat(2000) }),
+    });
+    const trace = new MemoryTraceSink();
+    const r = await runAgent(gw, { ...base, dispatcher: disp, trace });
+
+    expect(r.stopReason).toBe('stop');
+    expect(r.text).toBe('Here is the summary.');
+    expect(server.refused).toBe(0);
+    const rung4 = errors(trace, 'compacted').filter((c) => c.rung === 4);
+    expect(rung4.length).toBeGreaterThan(0);
+    expect(rung4[0]).toMatchObject({ window: 16384 });
+    expect(rung4.at(-1).estimate_after).toBeLessThan(rung4[0].estimate_before);
+
+    const second = fake.requests.filter((q) => q.path.endsWith('/chat/completions'))[1]!.body;
+    const results = second.messages
+      .filter((m: any) => m.role === 'tool')
+      .map((m: any) => JSON.parse(m.content));
+    expect(results).toHaveLength(3);
+    for (const v of results) {
+      // Every cut result says so and how to narrow the call; none is a marker.
+      expect(typeof v).toBe('object');
+      expect(v._truncated).toBeTruthy();
+      // Cut to a 2000-character cap, at whole items for a list — never below
+      // it by more than the item that did not fit.
+      expect(JSON.stringify(v).length).toBeGreaterThan(1800);
+    }
+    // Lists are cut at whole items, with the §20.3 hint.
+    const feed = results.find((v: any) => Array.isArray(v.items));
+    expect(feed._truncated.field).toBe('items');
+    expect(feed._truncated.total).toBe(200);
+    expect(feed._truncated.hint).toMatch(/narrow the call/);
+    // The trace still has what the tools really returned (§20.3).
+    const rows = trace.ofKind('tool_call') as any[];
+    expect(rows[0].result_excerpt).toHaveLength(1000);
+    expect(second.max_tokens).toBeGreaterThanOrEqual(1024);
   });
 
   it('does not measure the tokenizer on a request carrying an image', async () => {

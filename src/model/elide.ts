@@ -1,5 +1,6 @@
 import type { ModelMessage } from 'ai';
 import { ELIDED_PREFIX, markerSafe, STORED_PREFIX } from '../core/markers.js';
+import { capResult } from '../tools/budget.js';
 
 /**
  * Mid-run elision of stale large tool results (§20.4) and of bulk-content tool
@@ -189,6 +190,7 @@ export type CompactionRung = 1 | 2 | 3;
  * The index of the latest tool round — the results the model has not yet
  * answered — or -1 when the run has made no call. Rungs 1 and 2 never touch
  * it, and rung 3 elides only what is older: the model is about to read it.
+ * Only rung 4 (`cutNewestRound`) reaches it, and cuts rather than elides.
  */
 function latestRound(messages: ModelMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -292,6 +294,148 @@ export function compactRung(
     }
   }
   return replaced;
+}
+
+/**
+ * Rung 4 of §20.11's compaction (§35.6.4), in place: the newest round's
+ * results — the ones rungs 1–3 never touch, because the model has not
+ * answered them yet — cut largest first with §20.3's whole-item truncation,
+ * each to no less than `floorChars`, until `neededChars` have been freed.
+ * Returns how many results it cut.
+ *
+ * Cut, not elided: the model still has to answer this round, so it keeps
+ * whole items and a `_truncated` hint telling it to narrow the call, rather
+ * than a marker saying the data is gone. A cut that would not make a result
+ * smaller is not made, so a pass that frees nothing returns 0 and the caller
+ * stops asking.
+ */
+export function cutNewestRound(
+  messages: ModelMessage[],
+  neededChars: number,
+  floorChars: number,
+  neverElide: ReadonlySet<string> = new Set(),
+): number {
+  const latest = latestRound(messages);
+  if (latest < 0) return 0;
+  const message = messages[latest]!;
+  if (!Array.isArray(message.content)) return 0;
+  const parts = message.content
+    .filter((p) => p.type === 'tool-result')
+    // A bare string result is cut as an excerpt like any other; a marker
+    // string is already as small as it gets.
+    .filter(
+      (p) =>
+        p.output?.type === 'json' &&
+        !isElidedMarker(p.output.value) &&
+        !isStoredMarker(p.output.value),
+    )
+    // A skill body in the newest round is the newest delivered, which rung 2
+    // keeps whole; cut to an excerpt, the once-per-run dedupe would no longer
+    // see it and the next fetch would deliver it a second time.
+    .filter(
+      (p) =>
+        !isSkillResult(
+          p.toolName,
+          unwrapped((p.output as { value: unknown }).value),
+          neverElide,
+        ),
+    )
+    .map((p) => ({ part: p, size: serializedLength((p.output as { value: unknown }).value) }))
+    .sort((a, b) => b.size - a.size);
+  let remaining = neededChars;
+  let cut = 0;
+  for (const { part, size } of parts) {
+    if (remaining <= 0) break;
+    const target = Math.max(floorChars, size - remaining);
+    if (target >= size) continue;
+    const output = part.output as { value: unknown };
+    const shorter = cutResult(output.value, target);
+    const after = serializedLength(shorter);
+    if (after >= size) continue;
+    output.value = shorter as never;
+    remaining -= size - after;
+    cut += 1;
+  }
+  return cut;
+}
+
+/**
+ * One result cut to about `maxChars` (§20.3's form). An excerpt that is
+ * already an excerpt is shortened rather than excerpted again, so a second
+ * pass does not wrap one serialization inside another.
+ */
+function cutResult(value: unknown, maxChars: number): unknown {
+  // The loop's own wrappers (§20.7, §20.9) keep their note: what is cut is
+  // the real result inside, by as much as the whole must shrink.
+  if (isWrapper(value)) {
+    const overhead = serializedLength(value) - serializedLength(value.result);
+    return { ...value, result: cutResult(value.result, Math.max(0, maxChars - overhead)) };
+  }
+  const v = value as { _truncated?: unknown; excerpt?: unknown } | null;
+  if (v && v._truncated === true && typeof v.excerpt === 'string') {
+    const over = serializedLength(value) - maxChars;
+    return { ...v, excerpt: v.excerpt.slice(0, Math.max(0, v.excerpt.length - over)) };
+  }
+  const prior = listCut(value);
+  if (!prior) return capResult(value, maxChars).output;
+  /**
+   * A list the hub already cut (§20.3) is cut again from what it kept, but
+   * its marker keeps the tool's own count: rebuilt from the shorter list
+   * alone it would tell the model "3 of 6 shown" about a listing of 23, and
+   * "narrow the call" would look like it had nearly worked.
+   */
+  const { _truncated: _old, ...rest } = value as Record<string, unknown>;
+  const recut = capResult(rest, maxChars).output;
+  const now = listCut(recut);
+  // Nothing to cut without dropping the marker itself: leave it as it was.
+  if (!now) return value;
+  if (now.field !== prior.field) return recut;
+  const leaf = (field: string) => field.split('.').pop()!;
+  const dropped = prior.dropped && prior.dropped.count > 0 ? prior.dropped : null;
+  const hint =
+    now.hint
+      .replace(/^(\d+) of \d+ /, `$1 of ${prior.total} `)
+      .replace(/; \d+ more \S+ not shown$/, '') +
+    (dropped ? `; ${dropped.count} more ${leaf(dropped.field)} not shown` : '');
+  return {
+    ...(recut as Record<string, unknown>),
+    _truncated: { ...now, total: prior.total, hint, ...(dropped ? { dropped } : {}) },
+  };
+}
+
+/** The §20.3 whole-item marker on a result, when it carries one. */
+function listCut(value: unknown): {
+  field: string;
+  kept: number;
+  total: number;
+  hint: string;
+  dropped?: { field: string; count: number };
+} | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const t = (value as { _truncated?: unknown })._truncated as
+    Record<string, unknown> | undefined;
+  if (!t || typeof t !== 'object') return null;
+  if (typeof t.field !== 'string' || typeof t.total !== 'number' || typeof t.hint !== 'string')
+    return null;
+  return t as never;
+}
+
+/** A §20.7 or §20.9 wrapper: a note, and the real output in `result`. */
+function isWrapper(value: unknown): value is Record<string, unknown> & { result: unknown } {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    'result' in value &&
+    ('repeated_call' in value || 'repeated_write' in value || 'futile_streak' in value)
+  );
+}
+
+/** The real output under any number of the loop's wrappers. */
+function unwrapped(value: unknown): unknown {
+  let v = value;
+  while (isWrapper(v)) v = v.result;
+  return v;
 }
 
 /**

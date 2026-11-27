@@ -445,7 +445,8 @@ describe('reserved markers in fresh output (§20.8)', () => {
     const trace = new MemoryTraceSink();
     const r = await runAgent(gw, { ...base, trace });
 
-    expect(r.turns).toBe(2);
+    // The rejected call is refunded (§35.6.1): only the answer is a turn.
+    expect(r.turns).toBe(1);
     expect(r.stopReason).toBe('stop');
     // Neither display nor context carries the rejected text: it was never said.
     expect(r.assistantText).toBe('Added it.');
@@ -494,7 +495,8 @@ describe('reserved markers in fresh output (§20.8)', () => {
         seen.length = 0;
       },
     });
-    expect(r.turns).toBe(2);
+    // The rejected call is refunded (§35.6.1): only the answer is a turn.
+    expect(r.turns).toBe(1);
     // The retry's answer is what the caller is left holding.
     expect(seen.join('')).toBe('Added it.');
     // And the rejected turn was taken back rather than simply followed by the
@@ -507,7 +509,8 @@ describe('reserved markers in fresh output (§20.8)', () => {
     fake.script({ text: 'Done.\n[[used tools: files.append]]' }, { text: 'Done.' });
     const trace = new MemoryTraceSink();
     const r = await runAgent(gw, { ...base, trace });
-    expect(r.turns).toBe(2);
+    // The rejected call is refunded (§35.6.1): only the answer is a turn.
+    expect(r.turns).toBe(1);
     expect(r.contextText).toBe('Done.');
     expect((trace.ofKind('error')[0] as any).markers).toEqual(['[[used tools:']);
   });
@@ -546,7 +549,8 @@ describe('reserved markers in fresh output (§20.8)', () => {
         shown = '';
       },
     });
-    expect(r.turns).toBe(2);
+    // The rejected call is refunded (§35.6.1): only the answer is a turn.
+    expect(r.turns).toBe(1);
     expect(shown).toBe('Added it, honestly.');
     expect(shown).not.toContain('[[used tools:');
     // What the screen ends up with and what the model re-reads agree, which is
@@ -560,7 +564,8 @@ describe('reserved markers in fresh output (§20.8)', () => {
     const r = await runAgent(gw, { ...base, trace });
 
     // One retry, then the second offence is stripped rather than killing the run.
-    expect(r.turns).toBe(2);
+    // The rejected call is refunded (§35.6.1): only the answer is a turn.
+    expect(r.turns).toBe(1);
     expect(r.stopReason).toBe('stop');
     expect(r.contextText).toBe('Added it, honestly.');
     expect(r.assistantText).not.toContain('used tools');

@@ -650,7 +650,7 @@ describe('websocket protocol (App. D)', () => {
     client.close();
   });
 
-  it('stops a run that has said nothing yet, in-band and without a turn', async () => {
+  it('stops a run that has said nothing yet, in-band, leaving only its record', async () => {
     h = await bootService({ onboarded: true });
     h.fake.always({ text: 'too late to matter', delayMs: 5000 });
     const client = await TestClient.connect(h.baseUrl, h.token);
@@ -664,12 +664,15 @@ describe('websocket protocol (App. D)', () => {
     const stopped = await client.next('chat.stopped');
     expect(stopped.payload.run_id).toBeTruthy();
 
-    // Nothing was said: the outcome is the in-band "stopped", not a turn.
+    // Nothing was said: the outcome is the in-band "stopped", and the turn
+    // holds only the run record (§35.6.5), so the next run does not answer
+    // the abandoned message.
     const failed = await client.next('chat.error');
     expect(failed.payload.message).toBe('stopped');
     client.send('chat.history', { conversation_id: accepted.payload.conversation_id });
     const history = await client.next('chat.history.result');
-    expect(history.payload.turns.map((t: any) => t.role)).toEqual(['user']);
+    expect(history.payload.turns.map((t: any) => t.role)).toEqual(['user', 'assistant']);
+    expect(history.payload.turns[1].text).toBe('');
 
     await h.service.queue.drain();
     const run = h.service.repos.runs.get(stopped.payload.run_id)!;
