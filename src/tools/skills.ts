@@ -5,7 +5,7 @@ import { loadMarkdownFile } from '../core/config.js';
 import { SkillFrontmatterSchema } from '../core/config-schemas.js';
 import type { AssetInvalidReporter, DataHome } from '../core/datadir.js';
 import { log } from '../core/logger.js';
-import type { ToolDefinition } from './types.js';
+import { toolError, type ToolDefinition } from './types.js';
 
 const l = log('skills');
 
@@ -141,10 +141,14 @@ export function skillTools(loader: SkillLoader): ToolDefinition[] {
         loader.reload();
         const skill = loader.get(args.name);
         if (!skill) {
-          return {
-            error: 'not_found',
-            available: loader.roster().map((s) => s.name),
-          };
+          const available = loader.roster().map((s) => s.name);
+          return toolError(
+            'not_found',
+            `no skill named "${args.name}"; ${
+              available.length ? `use one of: ${available.join(', ')}.` : 'there are no skills.'
+            }`,
+            { available },
+          );
         }
         return { name: skill.name, description: skill.description, content: skill.body };
       },

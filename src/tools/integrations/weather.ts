@@ -4,7 +4,7 @@ import { errMessage } from '../../core/errors.js';
 import type { Config } from '../../core/config.js';
 import { USER_AGENT } from '../../core/version.js';
 import type { MetaRepo } from '../../db/repos/meta.js';
-import type { ToolDefinition } from '../types.js';
+import { toolError, type ToolDefinition } from '../types.js';
 import { localParts, pad } from './time.js';
 
 const l = log('tool:weather');
@@ -178,9 +178,7 @@ export function weatherTools(deps: WeatherDeps): ToolDefinition[] {
     const key = `weather:geocode:${query.trim().toLowerCase()}`;
     const cached = deps.meta.json<{ at: number; place: Place | null } | null>(key, null);
     if (cached && clock() - cached.at < GEOCODE_TTL_MS) {
-      return (
-        cached.place ?? { error: 'unknown_location', message: `nothing found for "${query}"` }
-      );
+      return cached.place ?? toolError('unknown_location', `nothing found for "${query}"`);
     }
 
     await nominatim.wait(NOMINATIM_MIN_INTERVAL_MS);
@@ -193,13 +191,13 @@ export function weatherTools(deps: WeatherDeps): ToolDefinition[] {
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
-      return { error: 'geocoding_failed', message: `Nominatim returned HTTP ${res.status}` };
+      return toolError('geocoding_failed', `Nominatim returned HTTP ${res.status}`);
     }
     const body = (await res.json()) as { lat: string; lon: string; display_name: string }[];
     const first = body[0];
     if (!first) {
       deps.meta.setJson(key, { at: clock(), place: null });
-      return { error: 'unknown_location', message: `nothing found for "${query}"` };
+      return toolError('unknown_location', `nothing found for "${query}"`);
     }
     const place: Place = {
       name: first.display_name,
@@ -261,13 +259,13 @@ export function weatherTools(deps: WeatherDeps): ToolDefinition[] {
       };
     }
     if (res.status === 403) {
-      return {
-        error: 'forecast_refused',
-        message: 'api.met.no refused the request — the User-Agent must identify this client',
-      };
+      return toolError(
+        'forecast_refused',
+        'api.met.no refused the request — the User-Agent must identify this client',
+      );
     }
     if (!res.ok) {
-      return { error: 'forecast_failed', message: `api.met.no returned HTTP ${res.status}` };
+      return toolError('forecast_failed', `api.met.no returned HTTP ${res.status}`);
     }
 
     const body = (await res.json()) as MetResponse;
@@ -299,10 +297,10 @@ export function weatherTools(deps: WeatherDeps): ToolDefinition[] {
       async execute(args: { location?: string; lat?: number; lon?: number; days?: number }) {
         const hasCoords = typeof args.lat === 'number' && typeof args.lon === 'number';
         if (!hasCoords && !args.location?.trim()) {
-          return {
-            error: 'invalid_arguments',
-            detail: 'give either a location name or both lat and lon',
-          };
+          return toolError(
+            'invalid_arguments',
+            'give either a location name or both lat and lon',
+          );
         }
 
         let place: Place;
@@ -320,21 +318,21 @@ export function weatherTools(deps: WeatherDeps): ToolDefinition[] {
             place = found;
           }
         } catch (e) {
-          return { error: 'geocoding_failed', message: errMessage(e) };
+          return toolError('geocoding_failed', errMessage(e));
         }
 
         let result;
         try {
           result = await forecast(place.lat, place.lon);
         } catch (e) {
-          return { error: 'forecast_failed', message: errMessage(e) };
+          return toolError('forecast_failed', errMessage(e));
         }
         if ('error' in result) return result;
 
         const timezone = deps.config.identity()?.frontmatter.timezone ?? 'UTC';
         const days = toDays(result.body, timezone, args.days ?? 2);
         if (!days.length) {
-          return { error: 'forecast_failed', message: 'the forecast contained no timeseries' };
+          return toolError('forecast_failed', 'the forecast contained no timeseries');
         }
         l.debug({ place: place.name, days: days.length, cached: result.cached }, 'forecast');
         return {

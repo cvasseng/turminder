@@ -2,7 +2,7 @@ import { jsonSchema, tool, type ToolSet } from 'ai';
 import { log } from '../core/logger.js';
 import type { DispatchCall, DispatchResult, ToolDispatcher } from '../model/dispatcher.js';
 import type { GrantedDispatcher } from './dispatcher.js';
-import type { ToolHandle } from './types.js';
+import { toolError, type ToolHandle } from './types.js';
 
 const l = log('tools');
 
@@ -218,33 +218,31 @@ export class PagedDispatcher implements ToolDispatcher {
       if (match) {
         return {
           ok: false,
-          output: {
-            error: 'namespace_unavailable',
+          output: toolError('namespace_unavailable', unavailableMessage(match), {
             name: match.name,
             status: match.status,
-            message: unavailableMessage(match),
-          },
+          }),
         };
       }
+      // What it could have asked for, not every namespace that exists: an
+      // already-open one is not an answer to "that name was wrong".
+      const available = this.closedNamespaces();
       return {
         ok: false,
-        output: {
-          error: 'unknown_namespace',
-          // What it could have asked for, not every namespace that exists: an
-          // already-open one is not an answer to "that name was wrong".
-          available: this.closedNamespaces(),
-          // Only when there is something to say (§21.2, App. F.12): a plain
-          // install with nothing down keeps the old shape byte for byte.
-          ...(down.length
-            ? {
-                unavailable: down,
-                message:
-                  'those exist but are not reachable right now — a dropped one ' +
-                  'reconnects on its own (try again shortly); one needing a sign-in ' +
-                  'needs setup.activate {integration: <name>} first.',
-              }
-            : {}),
-        },
+        output: toolError(
+          'unknown_namespace',
+          `there is no tool namespace ${namespace ? `"${namespace}"` : 'with that name'}; ` +
+            (available.length
+              ? `call tools.open with one of: ${available.join(', ')}.`
+              : 'every available namespace is already open.') +
+            // Only when there is something more to say (§21.2, App. F.12).
+            (down.length
+              ? ' Others exist but are not reachable right now — a dropped one ' +
+                'reconnects on its own (try again shortly); one needing a sign-in ' +
+                'needs setup.activate {integration: <name>} first.'
+              : ''),
+          { available, ...(down.length ? { unavailable: down } : {}) },
+        ),
       };
     }
     const names = tools.map((t) => t.name);

@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { BindRequest, EmbedBinder } from '../../embeds/binder.js';
 import type { EmbedStore } from '../../embeds/store.js';
 import type { RunGrants } from '../run-grants.js';
-import type { ToolContext, ToolDefinition } from '../types.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
 
 export interface EmbedsDeps {
   store: EmbedStore;
@@ -261,7 +261,7 @@ export function embedsTools(deps: EmbedsDeps): ToolDefinition[] {
         ctx: ToolContext,
       ) {
         if (!store.repo.get(args.embed_id)) {
-          return { error: 'not_found', message: `no embed with id ${args.embed_id}` };
+          return toolError('not_found', `no embed with id ${args.embed_id}`);
         }
         return binder.bind(args.embed_id, args.bindings, runGrants.get(ctx.runId), ctx.runId);
       },
@@ -277,7 +277,7 @@ export function embedsTools(deps: EmbedsDeps): ToolDefinition[] {
       }),
       async execute(args: { embed_id: string; names?: string[] }) {
         if (!store.repo.get(args.embed_id)) {
-          return { error: 'not_found', message: `no embed with id ${args.embed_id}` };
+          return toolError('not_found', `no embed with id ${args.embed_id}`);
         }
         return {
           embed_id: args.embed_id,

@@ -352,17 +352,17 @@ describe('docx reading (§23.5, App. F.14)', () => {
       // The wrong selector teaches (§23.5): the message names the right one.
       const wrong = await read.call({ path: 'report.docx', pages: '1-2' }, ctx);
       expect(wrong.output).toMatchObject({
-        error: 'bad_args',
+        error: 'invalid_arguments',
         message: expect.stringContaining('range'),
       });
       const alsoWrong = await read.call({ path: 'slides.pdf', range: '1-2' }, ctx);
       expect(alsoWrong.output).toMatchObject({
-        error: 'bad_args',
+        error: 'invalid_arguments',
         message: expect.stringContaining('pages'),
       });
       // Neither selector at all is the same class of mistake.
       expect((await read.call({ path: 'report.docx' }, ctx)).output).toMatchObject({
-        error: 'bad_args',
+        error: 'invalid_arguments',
       });
 
       const ranged = await read.call({ path: 'report.docx', range: '1-5' }, ctx);

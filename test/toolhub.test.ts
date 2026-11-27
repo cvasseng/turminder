@@ -105,11 +105,22 @@ describe('tool hub (§11.1)', () => {
         handlerName: 'filer',
       },
     );
+    // The model tries to claim provenance: unknown arguments are refused
+    // (§35.4.2), so nothing is emitted under a made-up parent.
+    const claimed = await dispatcher.dispatch({
+      toolCallId: '0',
+      name: 'events.emit',
+      args: { type: 'invoice.filed', payload: { n: 1 }, caused_by: 'made-up', depth: 0 },
+    });
+    expect(claimed.output).toMatchObject({
+      error: 'invalid_arguments',
+      fields: ['caused_by', 'depth'],
+      message: expect.stringContaining('Accepted arguments:'),
+    });
     const r = await dispatcher.dispatch({
       toolCallId: '1',
       name: 'events.emit',
-      // The model tries to claim provenance; it must be ignored.
-      args: { type: 'invoice.filed', payload: { n: 1 }, caused_by: 'made-up', depth: 0 },
+      args: { type: 'invoice.filed', payload: { n: 1 } },
     });
     expect(r.ok).toBe(true);
     const emitted = h.repos.events.get((r.output as any).event_id)!;

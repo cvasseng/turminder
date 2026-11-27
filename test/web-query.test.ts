@@ -209,14 +209,14 @@ describe('web.query arguments', () => {
   it('insists on something to select or search for', async () => {
     const up = serving(PRICES);
     const result = await query(up, { url: URL_UNDER_TEST });
-    expect(result.error).toBe('bad_args');
+    expect(result.error).toBe('invalid_arguments');
     expect(up.calls()).toBe(0);
   });
 
   it('refuses attr without a selector, because it has nothing to read from', async () => {
     const up = serving(PRICES);
     const result = await query(up, { url: URL_UNDER_TEST, attr: 'href' });
-    expect(result.error).toBe('bad_args');
+    expect(result.error).toBe('invalid_arguments');
     expect(up.calls()).toBe(0);
   });
 

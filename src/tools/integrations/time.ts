@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { Config } from '../../core/config.js';
-import type { ToolDefinition } from '../types.js';
+import { toolError, type ToolDefinition } from '../types.js';
 
 export interface TimeDeps {
   config: Config;
@@ -110,10 +110,7 @@ export function timeTools(deps: TimeDeps): ToolDefinition[] {
         try {
           local = localParts(at, timezone);
         } catch {
-          return {
-            error: 'invalid_timezone',
-            message: `"${timezone}" is not an IANA timezone name`,
-          };
+          return toolError('invalid_timezone', `"${timezone}" is not an IANA timezone name`);
         }
         const { week } = isoWeek(local.year, local.month, local.day);
         return {

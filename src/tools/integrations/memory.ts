@@ -3,7 +3,7 @@ import { MemoryTypeSchema } from '../../core/config-schemas.js';
 import type { TraceRepo } from '../../db/repos/trace.js';
 import type { MemoryAgent } from '../../memory/agent.js';
 import type { ProjectScope } from '../../projects/scope.js';
-import type { ToolContext, ToolDefinition } from '../types.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
 
 /**
  * The `memory` integration (App. F.1). Every write goes through the memory
@@ -98,12 +98,12 @@ export function memoryTools(
         else if (args.project === null) project = null;
         else if (loaded.includes(args.project)) project = args.project;
         else {
-          return {
-            error: 'not_loaded',
-            message: loaded.length
+          return toolError(
+            'not_loaded',
+            loaded.length
               ? `"${args.project}" is not loaded here; loaded: ${loaded.join(', ')}`
               : `"${args.project}" is not loaded here — load it first, or pass project: null to remember this generally`,
-          };
+          );
         }
         return agent.save({ ...args, project }, trace.sink({ runId: ctx.runId }));
       },
@@ -121,7 +121,14 @@ export function memoryTools(
       effect: (args: { name: string }) => `updated memory ${args.name}`,
       async execute(args: { name: string; content?: string; description?: string }) {
         const result = await agent.update(args.name, args);
-        return result ?? { error: 'not_found', name: args.name };
+        return (
+          result ??
+          toolError(
+            'not_found',
+            `no memory named "${args.name}"; check the name against the memory index or use memory.search.`,
+            { name: args.name },
+          )
+        );
       },
     },
     {

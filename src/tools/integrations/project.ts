@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { ConversationsRepo } from '../../db/repos/conversations.js';
 import type { ProjectStore } from '../../projects/store.js';
-import type { ToolContext, ToolDefinition } from '../types.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
 
 export interface ProjectDeps {
   projects: ProjectStore;
@@ -42,19 +42,17 @@ export function projectTools(deps: ProjectDeps): ToolDefinition[] {
       async execute(args: { name: string }, ctx: ToolContext) {
         const project = deps.projects.get(args.name);
         if (!project) {
-          return {
-            error: 'unknown_project',
-            message: `there is no project named "${args.name}"`,
+          return toolError('unknown_project', `there is no project named "${args.name}"`, {
             available: deps.projects.roster().map((p) => p.name),
-          };
+          });
         }
         if (!ctx.conversationId) {
           // Loading is a fact about a conversation; a run without one would
           // report success and change nothing anyone could see.
-          return {
-            error: 'no_conversation',
-            message: 'projects load into a conversation, and this run has none',
-          };
+          return toolError(
+            'no_conversation',
+            'projects load into a conversation, and this run has none',
+          );
         }
         deps.conversations.loadProject(ctx.conversationId, project.name);
         return {

@@ -26,6 +26,20 @@ export interface ToolContext {
 
 export const META_KEY = 'turminder';
 
+/**
+ * An expected failure, as a tool returns it (§35.4.1): a snake_case `error`
+ * code, a `message` that says what to do next, and any extra keys beside them.
+ * Built here so no failure goes out without a message.
+ */
+export function toolError<E extends Record<string, unknown> = Record<string, never>>(
+  code: string,
+  message: string,
+  extra?: E,
+): { error: string; message: string } & E {
+  if (!message.trim()) throw new Error(`toolError(${code}): a message is required`);
+  return { error: code, message, ...(extra ?? ({} as E)) };
+}
+
 /** How a bundled integration is authored (§11.1). Validated with zod at the edge. */
 export interface ToolDefinition<A = any> {
   /** `<integration>.<verb>` (App. F). */

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { log } from '../../core/logger.js';
 import type { EventIntake } from '../../ingress/intake.js';
-import type { ToolContext, ToolDefinition } from '../types.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
 
 const l = log('tool:events');
 
@@ -38,7 +38,11 @@ export function eventsTools(intake: EventIntake): ToolDefinition[] {
         });
         if (result.status === 'rejected') {
           l.warn({ type: args.type, reason: result.reason }, 'emit rejected');
-          return { error: 'loop_rejected', reason: result.reason };
+          return toolError(
+            'loop_rejected',
+            `the event was not emitted: ${result.reason}. Do not emit it again; change what you emit or stop.`,
+            { reason: result.reason },
+          );
         }
         return { event_id: result.event.id, status: result.status };
       },

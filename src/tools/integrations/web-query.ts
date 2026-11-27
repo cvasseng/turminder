@@ -4,7 +4,7 @@ import { log } from '../../core/logger.js';
 import { jsRenderedNote } from './web-fetch.js';
 import { errMessage } from '../../core/errors.js';
 import type { Settings } from '../../core/config.js';
-import type { ToolDefinition } from '../types.js';
+import { toolError, type ToolDefinition } from '../types.js';
 import { fetchPage, PageCache } from './web-fetch.js';
 
 const l = log('tool:web');
@@ -155,17 +155,16 @@ export function webQueryTools(deps: WebQueryDeps): ToolDefinition[] {
         max_matches?: number;
       }) {
         if (!args.selector && !args.find) {
-          return {
-            error: 'bad_args',
-            message:
-              'give a selector, a find string, or both — web.query returns the parts of a page you name, not the page',
-          };
+          return toolError(
+            'invalid_arguments',
+            'give a selector, a find string, or both — web.query returns the parts of a page you name, not the page',
+          );
         }
         if (args.attr && !args.selector) {
-          return {
-            error: 'bad_args',
-            message: 'attr reads an attribute off matched elements, so it needs a selector',
-          };
+          return toolError(
+            'invalid_arguments',
+            'attr reads an attribute off matched elements, so it needs a selector',
+          );
         }
 
         const page = await fetchPage(args.url, QUERY_MAX_HTML_CHARS, {
@@ -181,7 +180,7 @@ export function webQueryTools(deps: WebQueryDeps): ToolDefinition[] {
           try {
             scoped = $(args.selector);
           } catch (e) {
-            return { error: 'bad_selector', message: errMessage(e) };
+            return toolError('bad_selector', errMessage(e));
           }
         } else {
           // No selector: the page itself is the scope, which is what a bare

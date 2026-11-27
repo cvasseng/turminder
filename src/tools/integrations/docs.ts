@@ -12,7 +12,7 @@ import type { ChromiumPrinter, TransientDocs } from '../../docs/print.js';
 import { renderHtmlDocument, renderMarkdownDocument } from '../../docs/render.js';
 import { FileStoreError, type FileStore } from '../../files/store.js';
 import { didYouMean, PathRejected } from '../paths.js';
-import type { ToolDefinition } from '../types.js';
+import { toolError, type ToolDefinition } from '../types.js';
 
 const l = log('tool:docs');
 
@@ -33,8 +33,8 @@ export interface DocsDeps {
 
 /** Store errors are outcomes the model reasons about, not exceptions (F.8). */
 function asError(e: unknown): { error: string; message: string } {
-  if (e instanceof FileStoreError) return { error: e.code, message: e.message };
-  if (e instanceof PathRejected) return { error: 'path_rejected', message: e.reason };
+  if (e instanceof FileStoreError) return toolError(e.code, e.message);
+  if (e instanceof PathRejected) return toolError('path_rejected', e.reason);
   throw e;
 }
 
@@ -52,10 +52,11 @@ function formatOf(storePath: string): 'pdf' | 'docx' | null {
   return null;
 }
 
-const unsupported = (storePath: string) => ({
-  error: 'unsupported_format' as const,
-  message: `${storePath} is neither a PDF nor a .docx — those are the formats this build reads`,
-});
+const unsupported = (storePath: string) =>
+  toolError(
+    'unsupported_format',
+    `${storePath} is neither a PDF nor a .docx — those are the formats this build reads`,
+  );
 
 /**
  * The `docs` integration (App. F.14, §23.4–23.5): PDFs in, PDFs out.
@@ -121,12 +122,12 @@ export function docsTools(deps: DocsDeps): ToolDefinition[] {
         const given = format === 'pdf' ? args.pages : args.range;
         const other = format === 'pdf' ? args.range : args.pages;
         if (!given) {
-          return {
-            error: 'bad_args',
-            message: other
+          return toolError(
+            'invalid_arguments',
+            other
               ? `${args.path} is a ${format === 'pdf' ? 'PDF' : 'docx'}, so it takes \`${wanted}\`, not \`${format === 'pdf' ? 'range' : 'pages'}\``
               : `docs.read needs \`${wanted}\` for a ${format === 'pdf' ? 'PDF' : 'docx'}`,
-          };
+          );
         }
         let abs: string;
         try {
@@ -152,20 +153,16 @@ export function docsTools(deps: DocsDeps): ToolDefinition[] {
         `rendered ${result.out_path ?? args.out_path} from ${args.source}`,
       async execute(args: { source: string; out_path: string }) {
         if (!/\.pdf$/i.test(args.out_path)) {
-          return {
-            error: 'bad_out_path',
-            message: 'out_path must end in .pdf',
-          };
+          return toolError('bad_out_path', 'out_path must end in .pdf');
         }
         const missing = printer.available();
         if (missing) return missing;
         const origin = deps.origin();
         if (!origin) {
-          return {
-            error: 'not_serving',
-            message:
-              'PDF export prints a served page, and this process is not serving HTTP right now',
-          };
+          return toolError(
+            'not_serving',
+            'PDF export prints a served page, and this process is not serving HTTP right now',
+          );
         }
 
         const source = await resolveSource(args.source);
@@ -213,7 +210,7 @@ export function docsTools(deps: DocsDeps): ToolDefinition[] {
       await binder.refresh(source);
       const html = embeds.html(row);
       if (html === null) {
-        return { error: 'content_missing', message: `embed ${source} has no file` };
+        return toolError('content_missing', `embed ${source} has no file`);
       }
       embeds.repo.markServed(source);
       // A deck paginates itself, in reveal's own print mode (§23.3). Detected
@@ -226,10 +223,10 @@ export function docsTools(deps: DocsDeps): ToolDefinition[] {
       };
     }
     if (!/\.(md|html?)$/i.test(source)) {
-      return {
-        error: 'unknown_source',
-        message: 'source must be an embed id, or a store path ending in .md or .html',
-      };
+      return toolError(
+        'unknown_source',
+        'source must be an embed id, or a store path ending in .md or .html',
+      );
     }
     let text: string | null;
     try {
@@ -243,11 +240,11 @@ export function docsTools(deps: DocsDeps): ToolDefinition[] {
         files.list().map((f) => f.path),
         source,
       );
-      return {
-        error: 'not_found',
-        message: `no readable text file at ${source}`,
-        ...(guesses.length ? { did_you_mean: guesses } : {}),
-      };
+      return toolError(
+        'not_found',
+        `no readable text file at ${source}`,
+        guesses.length ? { did_you_mean: guesses } : {},
+      );
     }
     const html = /\.md$/i.test(source)
       ? renderMarkdownDocument(text)

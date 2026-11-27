@@ -897,6 +897,7 @@ describe('PagedDispatcher (§21.2.6)', () => {
     expect(result.ok).toBe(false);
     expect(result.output).toEqual({
       error: 'unknown_namespace',
+      message: expect.stringContaining('tools.open with one of: home-assistant'),
       available: ['home-assistant'],
     });
     expect(opened).toEqual([]);
@@ -957,14 +958,18 @@ describe('PagedDispatcher (§21.2.6)', () => {
     });
   });
 
-  it('keeps the plain unknown_namespace shape byte-identical when nothing is down', async () => {
+  it('keeps the plain unknown_namespace shape (no unavailable key) when nothing is down', async () => {
     const { paged } = build();
     const result = await paged.dispatch({
       toolCallId: '1',
       name: OPEN_TOOL,
       args: { namespace: 'vault' },
     });
-    expect(Object.keys(result.output as object).sort()).toEqual(['available', 'error']);
+    expect(Object.keys(result.output as object).sort()).toEqual([
+      'available',
+      'error',
+      'message',
+    ]);
   });
 
   it('rejects a missing or non-string namespace without throwing', async () => {

@@ -3,7 +3,7 @@ import { FileStoreError, type FileStore } from '../../files/store.js';
 import type { FilesIndex } from '../../rag/files-index.js';
 import type { ProjectScope } from '../../projects/scope.js';
 import { didYouMean, PathRejected } from '../paths.js';
-import type { ToolContext, ToolDefinition } from '../types.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
 
 export interface FilesDeps {
   store: FileStore;
@@ -28,15 +28,11 @@ function asError(
         suggest.store.list().map((f) => f.path),
         suggest.attempted,
       );
-      return {
-        error: e.code,
-        message: e.message,
-        ...(guesses.length ? { did_you_mean: guesses } : {}),
-      };
+      return toolError(e.code, e.message, guesses.length ? { did_you_mean: guesses } : {});
     }
-    return { error: e.code, message: e.message };
+    return toolError(e.code, e.message);
   }
-  if (e instanceof PathRejected) return { error: 'path_rejected', message: e.reason };
+  if (e instanceof PathRejected) return toolError('path_rejected', e.reason);
   throw e;
 }
 

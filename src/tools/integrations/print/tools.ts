@@ -5,7 +5,7 @@ import { errMessage } from '../../../core/errors.js';
 import type { SystoolRegistry } from '../../../core/systools.js';
 import { mimeForPath, type FileStore } from '../../../files/store.js';
 import { PathRejected } from '../../paths.js';
-import type { ConfirmLines, ToolDefinition } from '../../types.js';
+import { toolError, type ConfirmLines, type ToolDefinition } from '../../types.js';
 import type { MetaRepo } from '../../../db/repos/meta.js';
 import { STATUS_CACHE_MS } from './constants.js';
 import { CertificateChanged, deviceFetch } from './transport.js';
@@ -50,21 +50,22 @@ interface Failure {
  */
 function asFailure(e: unknown): Failure {
   if (e instanceof CertificateChanged) {
-    return {
-      error: 'certificate_changed',
-      message:
-        'the device presented a different certificate than the one recorded when it was added; nothing was sent',
-      expected: e.expected,
-      seen: e.seen,
-      hint: 'if the printer was reset or replaced, add it again in setup — that records the new certificate',
-    };
+    return toolError(
+      'certificate_changed',
+      'the device presented a different certificate than the one recorded when it was added; nothing was sent',
+      {
+        expected: e.expected,
+        seen: e.seen,
+        hint: 'if the printer was reset or replaced, add it again in setup — that records the new certificate',
+      },
+    );
   }
-  if (e instanceof IppError) return { error: e.code, message: e.message };
+  if (e instanceof IppError) return toolError(e.code, e.message);
   if (e instanceof EsclError) {
-    return { error: e.code === 'busy' ? 'scanner_busy' : e.code, message: e.message };
+    return toolError(e.code === 'busy' ? 'scanner_busy' : e.code, e.message);
   }
-  if (e instanceof PathRejected) return { error: 'path_rejected', message: e.reason };
-  return { error: 'unreachable', message: errMessage(e) };
+  if (e instanceof PathRejected) return toolError('path_rejected', e.reason);
+  return toolError('unreachable', errMessage(e));
 }
 
 /** Everything a tool needs about the device it was pointed at, or the refusal. */
@@ -131,12 +132,11 @@ async function busyWith(
       if (!printer) return null;
       const state = await printer.state();
       if (state.state === 'processing' || state.queued_jobs > 0) {
-        return {
-          error: 'device_busy',
-          message: `${device.name} is printing right now, and starting a scan would abort the page mid-sheet — try again when it has finished`,
-          busy_with: 'printing',
-          queued_jobs: state.queued_jobs,
-        };
+        return toolError(
+          'device_busy',
+          `${device.name} is printing right now, and starting a scan would abort the page mid-sheet — try again when it has finished`,
+          { busy_with: 'printing', queued_jobs: state.queued_jobs },
+        );
       }
       return null;
     }
@@ -144,11 +144,11 @@ async function busyWith(
     if (!scanner) return null;
     const status = await scanner.status();
     if (status.scanning) {
-      return {
-        error: 'device_busy',
-        message: `${device.name} is scanning right now — printing would interrupt it`,
-        busy_with: 'scanning',
-      };
+      return toolError(
+        'device_busy',
+        `${device.name} is scanning right now — printing would interrupt it`,
+        { busy_with: 'scanning' },
+      );
     }
     return null;
   } catch (e) {
@@ -297,22 +297,22 @@ export function printTools(deps: PrintToolsDeps): ToolDefinition[] {
         if ('error' in picked) return picked;
         const device = picked.device;
         if (!device.print) {
-          return { error: 'no_printer', message: `${device.name} cannot print` };
+          return toolError('no_printer', `${device.name} cannot print`);
         }
 
         const range = parsePages(args.pages);
-        if (range && 'error' in range) return { error: 'bad_args', message: range.error };
+        if (range && 'error' in range) return toolError('invalid_arguments', range.error);
 
         let document: Buffer;
         try {
           const abs = deps.files.resolve(args.path);
           if (fs.statSync(abs).isDirectory()) {
-            return { error: 'is_directory', message: `${args.path} is a directory` };
+            return toolError('is_directory', `${args.path} is a directory`);
           }
           document = fs.readFileSync(abs);
         } catch (e) {
-          if (e instanceof PathRejected) return { error: 'path_rejected', message: e.reason };
-          return { error: 'not_found', message: `${args.path} is not in the workspace` };
+          if (e instanceof PathRejected) return toolError('path_rejected', e.reason);
+          return toolError('not_found', `${args.path} is not in the workspace`);
         }
 
         const payload = await prepare(
@@ -380,8 +380,7 @@ export function printTools(deps: PrintToolsDeps): ToolDefinition[] {
         const picked = pick(deps, args.device);
         if ('error' in picked) return picked;
         const printer = printerFor(picked.device, clientDeps());
-        if (!printer)
-          return { error: 'no_printer', message: `${picked.device.name} cannot print` };
+        if (!printer) return toolError('no_printer', `${picked.device.name} cannot print`);
         try {
           return { device: picked.device.name, ...(await printer.job(args.job_id)) };
         } catch (e) {
@@ -402,8 +401,7 @@ export function printTools(deps: PrintToolsDeps): ToolDefinition[] {
         const picked = pick(deps, args.device);
         if ('error' in picked) return picked;
         const printer = printerFor(picked.device, clientDeps());
-        if (!printer)
-          return { error: 'no_printer', message: `${picked.device.name} cannot print` };
+        if (!printer) return toolError('no_printer', `${picked.device.name} cannot print`);
         try {
           await printer.cancel(args.job_id);
           return { device: picked.device.name, job_id: args.job_id, cancelled: true };
@@ -412,7 +410,7 @@ export function printTools(deps: PrintToolsDeps): ToolDefinition[] {
           // A job the printer has already finished is not cancellable, and it
           // reports that the same way as a job that never existed.
           if (failure.error === 'rejected') {
-            return { error: 'not_cancellable', message: failure.message, job_id: args.job_id };
+            return toolError('not_cancellable', failure.message, { job_id: args.job_id });
           }
           return failure;
         }
@@ -462,7 +460,7 @@ export function printTools(deps: PrintToolsDeps): ToolDefinition[] {
         const picked = pick(deps, args.device);
         if ('error' in picked) return picked;
         const device = picked.device;
-        if (!device.scan) return { error: 'no_scanner', message: `${device.name} cannot scan` };
+        if (!device.scan) return toolError('no_scanner', `${device.name} cannot scan`);
 
         const settings = deps.settings();
         const source =
@@ -475,29 +473,29 @@ export function printTools(deps: PrintToolsDeps): ToolDefinition[] {
           resolutions_dpi: device.scan.resolutions_dpi,
         };
         if (device.scan.sources.length && !device.scan.sources.includes(source)) {
-          return {
-            error: 'unsupported_setting',
-            message: `${device.name} has no ${source === 'adf' ? 'document feeder' : 'flatbed'}`,
-            supported,
-          };
+          return toolError(
+            'unsupported_setting',
+            `${device.name} has no ${source === 'adf' ? 'document feeder' : 'flatbed'}`,
+            { supported },
+          );
         }
         const wanted = format === 'pdf' ? 'application/pdf' : 'image/jpeg';
         if (device.scan.formats.length && !device.scan.formats.includes(wanted)) {
-          return {
-            error: 'unsupported_setting',
-            message: `${device.name} does not scan to ${format.toUpperCase()}`,
-            supported,
-          };
+          return toolError(
+            'unsupported_setting',
+            `${device.name} does not scan to ${format.toUpperCase()}`,
+            { supported },
+          );
         }
         if (
           device.scan.resolutions_dpi.length &&
           !device.scan.resolutions_dpi.includes(resolution)
         ) {
-          return {
-            error: 'unsupported_setting',
-            message: `${device.name} scans at ${device.scan.resolutions_dpi.join(', ')} dpi`,
-            supported,
-          };
+          return toolError(
+            'unsupported_setting',
+            `${device.name} scans at ${device.scan.resolutions_dpi.join(', ')} dpi`,
+            { supported },
+          );
         }
 
         const busy = await busyWith(device, deps, clientDeps, 'printing');
@@ -578,7 +576,7 @@ export function printTools(deps: PrintToolsDeps): ToolDefinition[] {
             note: 'setup.printers adds one of these — it shows the user a form first',
           };
         } catch (e) {
-          return { error: 'discovery_failed', message: errMessage(e) };
+          return toolError('discovery_failed', errMessage(e));
         }
       },
     },
