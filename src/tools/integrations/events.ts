@@ -6,6 +6,25 @@ import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
 const l = log('tool:events');
 
 /**
+ * Namespaces the system itself emits (App. B), refused to both `events.emit`
+ * and a `schedule.create` `event_type` (§6.2, §35.3.2). The trust class,
+ * payload and keys of those belong to the sources that emit them, and nothing
+ * a model names can earn a `user_fields` entry. `notification.` is here
+ * because a forged `notification.action` is a forged click.
+ */
+export const RESERVED_EVENT_PREFIXES = [
+  'system.',
+  'chat.',
+  'watch.',
+  'file.',
+  'email.',
+  'embed.',
+  'page.',
+  'integration.',
+  'notification.',
+] as const;
+
+/**
  * `events.emit` (App. F.4). Provenance — `caused_by`, depth, and the emitting
  * run — is stamped here from the run context, never from the model's arguments.
  */
@@ -28,6 +47,14 @@ export function eventsTools(intake: EventIntake): ToolDefinition[] {
         args: { type: string; payload: Record<string, unknown>; serialization_key?: string },
         ctx: ToolContext,
       ) {
+        const reserved = RESERVED_EVENT_PREFIXES.find((p) => args.type.startsWith(p));
+        if (reserved) {
+          return toolError(
+            'reserved_event_type',
+            `"${reserved}" is reserved for events the system itself emits (App. B) — pick your own namespace, like "digest.due".`,
+            { prefix: reserved },
+          );
+        }
         const result = intake.submit({
           type: args.type,
           source: ctx.handlerName ? `handler.${ctx.handlerName}` : 'agent',

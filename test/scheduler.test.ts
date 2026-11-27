@@ -451,6 +451,57 @@ describe('schedule tools (App. F.2)', () => {
     expect((badRule.output as any).error).toBe('invalid_arguments');
   });
 
+  it('says what went wrong in every refusal (§35.4.1)', async () => {
+    h = await bootService({ onboarded: true, runScheduler: false });
+    const bad = (await dispatch(h, 'schedule.create', { fire_at: 'next tuesday', note: 'x' }))
+      .output as any;
+    expect(bad).toEqual({
+      error: 'invalid_arguments',
+      message: 'fire_at is not an ISO timestamp',
+      detail: 'fire_at is not an ISO timestamp',
+    });
+    const badType = (
+      await dispatch(h, 'schedule.create', {
+        fire_at: isoPlusSeconds(3600),
+        note: 'x',
+        event_type: 'NotAType',
+      })
+    ).output as any;
+    expect(badType).toMatchObject({ error: 'invalid_arguments', message: badType.detail });
+    const reserved = (
+      await dispatch(h, 'schedule.create', {
+        fire_at: isoPlusSeconds(3600),
+        note: 'x',
+        event_type: 'chat.message',
+      })
+    ).output as any;
+    expect(reserved).toMatchObject({
+      error: 'reserved_event_type',
+      prefix: 'chat.',
+      message: expect.stringContaining('"chat." is reserved'),
+    });
+    const ghost = (await dispatch(h, 'schedule.cancel', { schedule_id: 'nope' })).output as any;
+    expect(ghost).toEqual({
+      error: 'not_found',
+      message: 'there is no schedule with id nope',
+      schedule_id: 'nope',
+    });
+    const created = (
+      await dispatch(h, 'schedule.create', { fire_at: isoPlusSeconds(3600), note: 'spent' })
+    ).output as any;
+    await dispatch(h, 'schedule.cancel', { schedule_id: created.schedule_id });
+    const again = (await dispatch(h, 'schedule.cancel', { schedule_id: created.schedule_id }))
+      .output as any;
+    expect(again).toMatchObject({
+      error: 'not_active',
+      status: 'cancelled',
+      message: expect.stringContaining('cancelled'),
+    });
+    const missing = (await dispatch(h, 'schedule.trigger', { schedule_id: 'nope' }))
+      .output as any;
+    expect(missing).toMatchObject({ error: 'not_found', message: expect.any(String) });
+  });
+
   it('is granted to chat by default', async () => {
     h = await bootService({ onboarded: true, runScheduler: false });
     h.fake.always({ text: 'noted' });
@@ -993,6 +1044,7 @@ describe('a schedule needs a consumer (§6.2, F.2)', () => {
     // The guard says no, the tool says so as a value, and nothing spins.
     expect(refused.error).toBe('loop_rejected');
     expect(refused.reason).toBe('depth_exceeded');
+    expect(refused.message).toContain('depth_exceeded');
     // The row is written and left alone — a rejected event is kept for the
     // audit trail and never processed (App. C.2), so what proves the loop was
     // stopped is its status, not its absence.

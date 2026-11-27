@@ -3,6 +3,7 @@ import { FakeLlama } from './fake-llama.js';
 import { gatewayFor, RecordingDispatcher } from './model-stack.js';
 import { runAgent } from '../src/model/agent-loop.js';
 import { MemoryTraceSink } from '../src/model/types.js';
+import type { DispatchCall, DispatchResult } from '../src/model/dispatcher.js';
 import type { ModelGateway } from '../src/model/gateway.js';
 
 describe('agent loop', () => {
@@ -35,6 +36,168 @@ describe('agent loop', () => {
     expect(r.tokensOut).toBe(3);
     expect(r.endpoint).toBe('fake');
     expect(trace.ofKind('llm_call')).toHaveLength(1);
+  });
+
+  it('a fatal result ends the run after recording it, and answers the rest of the batch unrun (§35.3.3)', async () => {
+    fake.script(
+      {
+        toolCalls: [
+          { name: 'first', args: { q: 'a' } },
+          { name: 'gate', args: { q: 'b' } },
+          { name: 'after', args: { q: 'c' } },
+        ],
+      },
+      { text: 'must never be asked for' },
+    );
+    const disp = new RecordingDispatcher(
+      {
+        first: () => ({ ok: 1 }),
+        gate: () => ({ error: 'confirm_interrupted', message: 'went down' }),
+        after: () => ({ ran: true }),
+      },
+      { fatal: { gate: 'confirm_interrupted' } },
+    );
+    const trace = new MemoryTraceSink();
+    const r = await runAgent(gw, { ...base, dispatcher: disp, trace });
+
+    expect(r.stopReason).toBe('error');
+    expect(r.error).toBe('confirm_interrupted');
+    // No further model call, and nothing after the fatal call dispatched.
+    expect(fake.requests).toHaveLength(1);
+    expect(disp.calls.map((c) => c.name)).toEqual(['first', 'gate']);
+    // The fatal result is traced like any other.
+    const traced = trace.ofKind('tool_call') as any[];
+    expect(traced.map((t) => t.tool)).toEqual(['first', 'gate']);
+    expect(traced[1].result_excerpt).toContain('confirm_interrupted');
+    // Well-formed: every call in the assistant message has exactly one result.
+    const assistant = r.messages.filter((m) => m.role === 'assistant').at(-1)!;
+    const callIds = (assistant.content as any[])
+      .filter((p) => p.type === 'tool-call')
+      .map((p) => p.toolCallId);
+    const tool = r.messages.at(-1)!;
+    expect(tool.role).toBe('tool');
+    const results = tool.content as any[];
+    expect(results.map((p) => p.toolCallId)).toEqual(callIds);
+    expect(results[1].output.value).toMatchObject({ error: 'confirm_interrupted' });
+    expect(results[2].output.value).toMatchObject({ error: 'confirm_interrupted' });
+    expect(JSON.stringify(results[2])).not.toContain('ran');
+  });
+
+  /**
+   * The recording fake, plus the one thing a confirm does to the loop: it
+   * reports a wait on a human, which may outlast the run's own budget, and
+   * ends early when the run's signal aborts (§35.3.3).
+   */
+  class WaitingDispatcher extends RecordingDispatcher {
+    constructor(
+      tools: Record<string, (args: any) => unknown>,
+      private readonly waits: Record<string, number>,
+      private readonly busy: Record<string, number> = {},
+    ) {
+      super(tools);
+    }
+    override async dispatch(call: DispatchCall): Promise<DispatchResult> {
+      const sleep = (ms: number) =>
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, ms);
+          call.signal?.addEventListener('abort', () => (clearTimeout(t), resolve()), {
+            once: true,
+          });
+        });
+      const wait = this.waits[call.name];
+      if (wait !== undefined) {
+        call.onConfirmWait?.(true);
+        await sleep(wait);
+        call.onConfirmWait?.(false);
+        if (call.signal?.aborted) {
+          this.calls.push(call);
+          return { ok: false, output: { error: 'stopped', message: 'stopped while waiting' } };
+        }
+      }
+      const busy = this.busy[call.name];
+      if (busy !== undefined) await sleep(busy);
+      return super.dispatch(call);
+    }
+  }
+
+  it('pauses timeout_s while a confirm waits, and resumes it with what was left (§35.3.3)', async () => {
+    fake.script(
+      {
+        toolCalls: [
+          { name: 'slow', args: { q: 'a' } },
+          { name: 'gate', args: { q: 'b' } },
+          { name: 'slow2', args: { q: 'c' } },
+        ],
+      },
+      { text: 'never reached in time' },
+    );
+    let resumedAt = 0;
+    const disp = new WaitingDispatcher(
+      { slow: () => ({}), gate: () => ({}), slow2: () => ({}) },
+      { gate: 1500 },
+      { slow: 700, slow2: 3000 },
+    );
+    const gateWaitEnds = () => (resumedAt = Date.now());
+    const origDispatch = disp.dispatch.bind(disp);
+    disp.dispatch = async (call) => {
+      const r = await origDispatch(call);
+      if (call.name === 'gate') gateWaitEnds();
+      return r;
+    };
+    const r = await runAgent(gw, { ...base, dispatcher: disp, budgets: { timeoutS: 1 } });
+    const endedAt = Date.now();
+    // The 1.5 s wait on a human did not use up the 1 s budget: what ran after
+    // it ran, and the gated call itself completed.
+    expect(disp.calls.map((c) => c.name)).toEqual(['slow', 'gate', 'slow2']);
+    // The 0.7 s spent before the wait still counted: the run timed out about
+    // 0.3 s after the wait, not a whole budget later.
+    expect(r.stopReason).toBe('timeout');
+    expect(endedAt - resumedAt).toBeLessThan(800);
+  });
+
+  it('Stop stops the batch: calls after the abort are answered unrun (§35.3.3)', async () => {
+    fake.script(
+      {
+        toolCalls: [
+          { name: 'gate', args: { q: 'a' } },
+          { name: 'write', args: { q: 'b' } },
+        ],
+      },
+      { text: 'never reached' },
+    );
+    const stop = new AbortController();
+    const disp = new WaitingDispatcher(
+      { gate: () => ({}), write: () => ({ wrote: true }) },
+      { gate: 5000 },
+    );
+    const trace = new MemoryTraceSink();
+    setTimeout(() => stop.abort(new Error('stopped_by_user')), 200);
+    const started = Date.now();
+    const r = await runAgent(gw, {
+      ...base,
+      dispatcher: disp,
+      trace,
+      abortSignal: stop.signal,
+    });
+
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(r.stopReason).toBe('aborted');
+    // The write was never dispatched, and it is not on the trace.
+    expect(disp.calls.map((c) => c.name)).toEqual(['gate']);
+    expect((trace.ofKind('tool_call') as any[]).map((t) => t.tool)).toEqual(['gate']);
+    expect(r.toolsUsed).toEqual(['gate']);
+    // Every call in the assistant message still has its result, in order.
+    const assistant = r.messages.filter((m) => m.role === 'assistant').at(-1)!;
+    const callIds = (assistant.content as any[])
+      .filter((p) => p.type === 'tool-call')
+      .map((p) => p.toolCallId);
+    const tool = r.messages.find((m) => m.role === 'tool')!;
+    const results = tool.content as any[];
+    expect(results.map((p) => p.toolCallId)).toEqual(callIds);
+    expect(results[1].output.value).toEqual({
+      error: 'stopped',
+      message: 'Not run: the run ended before this call.',
+    });
   });
 
   it('executes tool calls through the dispatcher and feeds results back', async () => {

@@ -320,26 +320,16 @@ function walk(dir: string): string[] {
   });
 }
 
-/**
- * Held back until A7 lands (it is editing these files); a follow-up deletes
- * this constant and the files then join the sweep.
- */
-export const PENDING_A7 = [
-  'src/tools/dispatcher.ts',
-  'src/tools/integrations/schedule.ts',
-  'src/tools/integrations/events.ts',
-];
-
-export const SWEPT_FILES = [...walk('src/tools'), 'src/chat/forms.ts'].filter(
-  (f) => !PENDING_A7.includes(f),
-);
+export const SWEPT_FILES = [...walk('src/tools'), 'src/chat/forms.ts'];
 
 describe('error results carry a message (§35.4.1)', () => {
-  it('sweeps all of src/tools/ and src/chat/forms.ts (less PENDING_A7)', () => {
+  it('sweeps all of src/tools/ and src/chat/forms.ts', () => {
     expect(SWEPT_FILES).toContain('src/tools/hub.ts');
     expect(SWEPT_FILES).toContain('src/tools/integrations/setup/templates.ts');
     expect(SWEPT_FILES).toContain('src/chat/forms.ts');
-    for (const f of PENDING_A7) expect(SWEPT_FILES).not.toContain(f);
+    expect(SWEPT_FILES).toContain('src/tools/dispatcher.ts');
+    expect(SWEPT_FILES).toContain('src/tools/integrations/schedule.ts');
+    expect(SWEPT_FILES).toContain('src/tools/integrations/events.ts');
   });
 
   it('has no {error} object literal without a message in the swept files', () => {

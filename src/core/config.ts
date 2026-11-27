@@ -385,7 +385,6 @@ export interface Settings {
   conversationArchiveDays: number;
   notifyTtlS: number;
   confirmTtlS: number;
-  confirmTimeoutS: number;
   scheduleGraceS: number;
   formTimeoutS: number;
   /** Transcript budget for one tool result (§20.3). */
@@ -482,7 +481,6 @@ export const DEFAULT_SETTINGS: Settings = {
   conversationArchiveDays: 30,
   notifyTtlS: 24 * 3600,
   confirmTtlS: 3600,
-  confirmTimeoutS: 3600,
   scheduleGraceS: 3600,
   formTimeoutS: 3600,
   toolResultMaxChars: 4000,
@@ -654,7 +652,11 @@ export function resolveSettings(
   }
   if (d.notify_ttl_s !== undefined) s.notifyTtlS = d.notify_ttl_s;
   if (d.confirm_ttl_s !== undefined) s.confirmTtlS = d.confirm_ttl_s;
-  if (d.confirm_timeout_s !== undefined) s.confirmTimeoutS = d.confirm_timeout_s;
+  if (d.confirm_timeout_s !== undefined) {
+    l.warn(
+      'data_defaults.confirm_timeout_s is retired and ignored; a confirmation now waits until its delivery expires (confirm_ttl_s)',
+    );
+  }
   if (d.schedule_grace_s !== undefined) s.scheduleGraceS = d.schedule_grace_s;
   if (d.form_timeout_s !== undefined) s.formTimeoutS = d.form_timeout_s;
   if (d.tool_result_max_chars !== undefined) s.toolResultMaxChars = d.tool_result_max_chars;

@@ -80,6 +80,23 @@ export class Outbox {
     return this.repos.deliveries.ack(deliveryId, device);
   }
 
+  get(deliveryId: string): Delivery | null {
+    return this.repos.deliveries.get(deliveryId);
+  }
+
+  /**
+   * A `confirm` answered by a click (§35.3.2): acked, and `acked_by` names the
+   * device that answered, whoever happened to ack it first.
+   */
+  answered(deliveryId: string, device: string): void {
+    this.repos.deliveries.answered(deliveryId, device);
+  }
+
+  /** Retract now, ahead of the TTL — a confirm nobody will answer (§35.3.4). */
+  expire(deliveryId: string): void {
+    this.repos.deliveries.expire(deliveryId);
+  }
+
   /** Expiry sweep; also runs on connect via the replay path. */
   startSweep(intervalMs = 60_000): void {
     if (this.sweepTimer) return;

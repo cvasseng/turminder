@@ -14,24 +14,8 @@ import type { EventIntake } from '../../ingress/intake.js';
 import { scheduleFirePayload } from '../../scheduler/loop.js';
 import type { ScheduleRow } from '../../db/repos/schedules.js';
 import { localParts, pad } from './time.js';
-import type { ToolContext, ToolDefinition } from '../types.js';
-
-/**
- * A schedule-defined `event_type` is a *label* for routing (§6.2) — it may not
- * claim a namespace App. B has already spoken for, because the trust class,
- * payload and both keys of those belong to the sources that emit them and
- * nothing a model names can earn a `user_fields` entry.
- */
-const RESERVED_PREFIXES = [
-  'system.',
-  'chat.',
-  'watch.',
-  'file.',
-  'email.',
-  'embed.',
-  'page.',
-  'integration.',
-] as const;
+import { RESERVED_EVENT_PREFIXES } from './events.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
 
 const EVENT_TYPE = /^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/;
 
@@ -242,29 +226,32 @@ export function scheduleTools(deps: ScheduleDeps): ToolDefinition[] {
         ctx: ToolContext,
       ) {
         const fireAt = parseIso(args.fire_at);
-        if (!fireAt)
-          return { error: 'invalid_arguments', detail: 'fire_at is not an ISO timestamp' };
+        if (!fireAt) {
+          const detail = 'fire_at is not an ISO timestamp';
+          return toolError('invalid_arguments', detail, { detail });
+        }
         if (args.rrule) {
           try {
             rrulestr(args.rrule, { dtstart: fireAt });
           } catch (e) {
-            return { error: 'invalid_arguments', detail: `rrule: ${(e as Error).message}` };
+            const detail = `rrule: ${(e as Error).message}`;
+            return toolError('invalid_arguments', detail, { detail });
           }
         }
         const eventType = args.event_type ?? 'timer.fired';
         if (!EVENT_TYPE.test(eventType)) {
-          return {
-            error: 'invalid_arguments',
-            detail: `event_type must look like "digest.due" (${EVENT_TYPE.source})`,
-          };
+          const detail = `event_type must look like "digest.due" (${EVENT_TYPE.source})`;
+          return toolError('invalid_arguments', detail, { detail });
         }
-        const reserved = RESERVED_PREFIXES.find((p) => eventType.startsWith(p));
+        // A schedule-defined type is a *label* for routing (§6.2), never a
+        // way into a namespace the system speaks for.
+        const reserved = RESERVED_EVENT_PREFIXES.find((p) => eventType.startsWith(p));
         if (reserved) {
-          return {
-            error: 'reserved_event_type',
-            prefix: reserved,
-            message: `"${reserved}" is reserved for events the system itself emits (App. B) — pick your own namespace, like "digest.due".`,
-          };
+          return toolError(
+            'reserved_event_type',
+            `"${reserved}" is reserved for events the system itself emits (App. B) — pick your own namespace, like "digest.due".`,
+            { prefix: reserved },
+          );
         }
 
         const row = repos.schedules.create({
@@ -348,8 +335,14 @@ export function scheduleTools(deps: ScheduleDeps): ToolDefinition[] {
         if (!cancelled) {
           const existing = repos.schedules.get(args.schedule_id);
           return existing
-            ? { error: 'not_active', status: existing.status, schedule_id: args.schedule_id }
-            : { error: 'not_found', schedule_id: args.schedule_id };
+            ? toolError(
+                'not_active',
+                `this schedule is already ${existing.status}; there is nothing to cancel`,
+                { status: existing.status, schedule_id: args.schedule_id },
+              )
+            : toolError('not_found', `there is no schedule with id ${args.schedule_id}`, {
+                schedule_id: args.schedule_id,
+              });
         }
         return { schedule_id: args.schedule_id, cancelled: true };
       },
@@ -362,14 +355,17 @@ export function scheduleTools(deps: ScheduleDeps): ToolDefinition[] {
       args: z.object({ schedule_id: z.string().min(1) }),
       async execute(args: { schedule_id: string }, ctx: ToolContext) {
         const row = repos.schedules.get(args.schedule_id);
-        if (!row) return { error: 'not_found', schedule_id: args.schedule_id };
-        if (row.status !== 'active') {
-          return {
-            error: 'not_active',
-            status: row.status,
+        if (!row) {
+          return toolError('not_found', `there is no schedule with id ${args.schedule_id}`, {
             schedule_id: args.schedule_id,
-            message: `this schedule is ${row.status}; create a new one rather than firing a finished booking`,
-          };
+          });
+        }
+        if (row.status !== 'active') {
+          return toolError(
+            'not_active',
+            `this schedule is ${row.status}; create a new one rather than firing a finished booking`,
+            { status: row.status, schedule_id: args.schedule_id },
+          );
         }
 
         const firedAt = nowIso();
@@ -398,7 +394,11 @@ export function scheduleTools(deps: ScheduleDeps): ToolDefinition[] {
           emitted_by_run: ctx.runId,
         });
         if (result.status === 'rejected') {
-          return { error: 'loop_rejected', reason: result.reason, schedule_id: row.id };
+          return toolError(
+            'loop_rejected',
+            `the schedule was not fired: ${result.reason}. Do not fire it again; change what you are doing or stop.`,
+            { reason: result.reason, schedule_id: row.id },
+          );
         }
 
         // Deliberately nothing else: no `markFired`, no advance, no status

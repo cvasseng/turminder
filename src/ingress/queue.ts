@@ -18,6 +18,13 @@ export interface WorkQueueOptions {
   retryBackoffS: number[];
   maxConcurrent?: number;
   pollMs?: number;
+  /**
+   * Requeue events left `processing` or `matched` by a process that died
+   * (§4.4). Off unless asked for: only `serve` recovers orphans (§35.3.7), and
+   * a one-shot command's queue would otherwise steal the live service's
+   * in-flight events.
+   */
+  recoverOrphans?: boolean;
   /** Called once an event has exhausted its retries (§13.2). */
   onDeadLetter?: (event: EventRecord, error: string, attempts: number) => void;
 }
@@ -53,8 +60,10 @@ export class WorkQueue {
   start(): void {
     if (this.running) return;
     this.running = true;
-    const requeued = this.repos.events.requeueOrphaned();
-    if (requeued) l.warn({ requeued }, 'requeued events interrupted by a previous run');
+    if (this.opts.recoverOrphans) {
+      const requeued = this.repos.events.requeueOrphaned();
+      if (requeued) l.warn({ requeued }, 'requeued events interrupted by a previous run');
+    }
     this.schedule(0);
   }
 

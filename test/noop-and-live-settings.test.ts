@@ -484,7 +484,7 @@ describe('an external tool reports its server (§35.2.5)', () => {
       [external],
       { confirm: ['github.*'] },
       ctx,
-      async () => false,
+      async () => 'denied' as const,
     ).dispatch({ toolCallId: 'c2', name: 'create_issue', args: {} });
     expect(denied.denied).toBe('confirm_denied');
     expect(denied.source).toBe('github');

@@ -992,7 +992,12 @@ describe('PagedDispatcher (§21.2.6)', () => {
     const result = await paged.dispatch({ toolCallId: '1', name: 'secret.thing', args: {} });
     expect(result).toEqual({
       ok: false,
-      output: { error: 'unknown_tool' },
+      // The message (§35.3.3) is the inner dispatcher's, passed through as-is.
+      output: {
+        error: 'unknown_tool',
+        message:
+          'secret.thing exists but you have not been granted it — ask with setup.request_access {tools: ["secret.thing"]}.',
+      },
       denied: 'not_granted',
     });
     expect(result.implicitOpen).toBeUndefined();

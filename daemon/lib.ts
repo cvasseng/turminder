@@ -149,16 +149,10 @@ export class Daemon {
       return;
     }
 
-    // Ack: the user has seen it, whatever they clicked.
-    this.send('ack', { delivery_id: delivery.delivery_id });
-    if (typeof delivery.seq === 'number' && delivery.seq > this.lastSeen) {
-      this.lastSeen = delivery.seq;
-      this.opts.onLastSeen?.(this.lastSeen);
-    }
-
     const action = outcome.action;
     if (action) {
-      // A clicked button re-enters the loop as an event (§7.3).
+      // A clicked button re-enters the loop as an event (§7.3) — sent before
+      // the ack, so the answer is what settles a confirm (§35.3.1).
       this.emit('notification.action', {
         delivery_id: delivery.delivery_id,
         action,
@@ -166,6 +160,21 @@ export class Daemon {
           ? { run_id: delivery.payload.run_id }
           : {}),
       });
+    } else if (delivery.intent === 'confirm') {
+      // Seen is not answered (§35.3.5): a native notification that closed or
+      // timed out leaves the question open, and an ack would take it off every
+      // other surface's pending list while the run still waits. Not cursored
+      // either; `seen` keeps this process from showing it twice.
+      this.log('confirm closed without an answer; leaving it unacked', delivery.delivery_id);
+      return;
+    }
+
+    // Ack: the user has seen it — whatever they clicked, and for a confirm,
+    // only once they clicked something.
+    this.send('ack', { delivery_id: delivery.delivery_id });
+    if (typeof delivery.seq === 'number' && delivery.seq > this.lastSeen) {
+      this.lastSeen = delivery.seq;
+      this.opts.onLastSeen?.(this.lastSeen);
     }
   }
 }

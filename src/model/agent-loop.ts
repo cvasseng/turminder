@@ -280,6 +280,11 @@ export interface AgentRunResult {
   reasoningChars: number;
   stopReason: StopReason;
   error?: string;
+  /**
+   * Set when a dispatch result ended the run (§35.3.3) — the same value as
+   * `error`, kept apart so the record can tell it from an endpoint failure.
+   */
+  fatal?: string;
   endpoint: string;
   /**
    * The effective window the run budgeted against (§20.11): observed, else
@@ -320,11 +325,33 @@ export async function runAgent(
 
   const controller = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => {
+  const onTimeout = () => {
     if (controller.signal.aborted) return;
     timedOut = true;
     controller.abort(new Error(`agent run exceeded timeout_s=${budgets.timeoutS}`));
-  }, budgets.timeoutS * 1000);
+  };
+  let timerDeadline = Date.now() + budgets.timeoutS * 1000;
+  let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(
+    onTimeout,
+    budgets.timeoutS * 1000,
+  );
+  /**
+   * `timeout_s` does not count while a confirm waits on a human (§35.3.3): the
+   * card's own `expires_at` is that wait's one deadline (§35.1.3). Paused with
+   * the time that was left, resumed with exactly that.
+   */
+  let pausedLeftMs: number | null = null;
+  const onConfirmWait = (waiting: boolean) => {
+    if (waiting && pausedLeftMs === null) {
+      clearTimeout(timer);
+      timer = undefined;
+      pausedLeftMs = Math.max(0, timerDeadline - Date.now());
+    } else if (!waiting && pausedLeftMs !== null) {
+      timerDeadline = Date.now() + pausedLeftMs;
+      timer = setTimeout(onTimeout, pausedLeftMs);
+      pausedLeftMs = null;
+    }
+  };
   /**
    * The stall clock (§9), when the caller asked for one. Armed by the gateway's
    * first tick (the call has left the queue), reset by every tick after it, and
@@ -436,6 +463,7 @@ export async function runAgent(
   let endpoint = '';
   let stopReason: StopReason;
   let error: string | undefined;
+  let fatalError: string | undefined;
 
   /**
    * The window budget (§20.11). `W` is re-read every turn — observed beats
@@ -862,9 +890,28 @@ export async function runAgent(
         });
       }
 
+      // Set by a result that ends the run (§35.3.3).
+      let fatal: string | null = null;
       if (valid.length) {
         const results: ToolMessage['content'] = [];
         for (const call of valid) {
+          // A fatal result, or a Stop that landed mid-batch (§35.3.3): the run
+          // is over, so nothing more is dispatched — pressing Stop at a confirm
+          // must not let the write after it run. Still answered, because every
+          // tool call in the transcript is paired with a result.
+          const unrun = fatal ?? (controller.signal.aborted ? 'stopped' : null);
+          if (unrun) {
+            results.push({
+              type: 'tool-result' as const,
+              toolCallId: call.toolCallId,
+              toolName: call.toolName,
+              output: {
+                type: 'json' as const,
+                value: { error: unrun, message: 'Not run: the run ended before this call.' },
+              },
+            });
+            continue;
+          }
           const startedAt = Date.now();
           req.onActivity?.({ kind: 'tool_call', tool: call.toolName, args: call.input });
           // The circling backstop (§20.7): an identical call repeated within a
@@ -910,6 +957,7 @@ export async function runAgent(
                 // turn: a form still waiting when the run ends is closed
                 // rather than left on screen to write for nobody (§19.1).
                 signal: controller.signal,
+                onConfirmWait,
               });
             } catch (e) {
               // A dispatcher that throws is a bug, but the run should survive it.
@@ -1074,8 +1122,15 @@ export async function runAgent(
             toolName: call.toolName,
             output: { type: 'json' as const, value: delivered as never },
           });
+          if (outcome.fatal) fatal = outcome.fatal;
         }
         messages.push({ role: 'tool', content: results });
+      }
+      if (fatal) {
+        stopReason = 'error';
+        error = fatal;
+        fatalError = fatal;
+        break;
       }
 
       if (invalid.length) {
@@ -1218,6 +1273,7 @@ export async function runAgent(
     messages,
   };
   if (error) result.error = error;
+  if (fatalError) result.fatal = fatalError;
   return result;
 }
 
@@ -1234,7 +1290,10 @@ export async function runAgent(
  * did not simply finish, whatever the run row says.
  */
 export function runRecord(
-  result: Pick<AgentRunResult, 'stopReason' | 'error' | 'calls' | 'assistantText' | 'text'>,
+  result: Pick<
+    AgentRunResult,
+    'stopReason' | 'error' | 'fatal' | 'calls' | 'assistantText' | 'text'
+  >,
 ): RunRecord {
   const effects: string[] = [];
   const used: string[] = [];
@@ -1247,8 +1306,13 @@ export function runRecord(
 
 /** §20.2's mapping from the loop's stop reason to the record's outcome. */
 function runOutcome(
-  result: Pick<AgentRunResult, 'stopReason' | 'error' | 'assistantText' | 'text'>,
+  result: Pick<AgentRunResult, 'stopReason' | 'error' | 'fatal' | 'assistantText' | 'text'>,
 ): Pick<RunRecord, 'outcome' | 'reason'> {
+  // Ended by a dispatch result, not by the endpoint (§35.3.3): the service went
+  // down under a waiting confirm, the one fatal result there is in v1.
+  if (result.stopReason === 'error' && result.fatal) {
+    return { outcome: 'failed', reason: 'interrupted by restart' };
+  }
   switch (result.stopReason) {
     case 'stop':
       // Finished cleanly and said nothing — a §20.10 silent turn that gave up,

@@ -116,6 +116,20 @@ export class DeliveriesRepo {
   }
 
   /**
+   * A confirm settled by a click (§35.3.2). Unlike `ack`, an earlier ack does
+   * not keep its device: the answer is the fact `acked_by` must record. An
+   * expired confirm stays expired.
+   */
+  answered(id: string, device: string): void {
+    this.db
+      .prepare(
+        `UPDATE deliveries SET status = 'acked', acked_at = ?, acked_by = ?
+          WHERE id = ? AND status IN ('queued','delivered','acked')`,
+      )
+      .run(nowIso(), device, id);
+  }
+
+  /**
    * Unacked, unexpired deliveries after a device's cursor (§7.3). Anything
    * already past its TTL is settled here rather than replayed — a stale
    * "meeting in 10 minutes" is anti-useful as a toast — into `missed` or
@@ -162,7 +176,7 @@ export class DeliveriesRepo {
    * Past its TTL (§7.1). A `notify` no channel ever received becomes `missed`
    * — the TTL bounds interrupting, not existing. Everything else becomes
    * `expired`: a delivered notify was shown, and a `confirm` nobody answered
-   * is a deny (§11.3), never something to approve late.
+   * timed out (§35.3.3) — never something to approve late.
    */
   expire(id: string): void {
     this.db
@@ -173,6 +187,22 @@ export class DeliveriesRepo {
           WHERE id = ? AND status IN ('queued','delivered')`,
       )
       .run(id);
+  }
+
+  /**
+   * Retract every live `confirm` these runs left behind (App. D.3): the runs
+   * are gone after a crash, so a button on one would answer nobody. Same
+   * status as `expire()` gives a confirm. Returns how many.
+   */
+  expireConfirmsForRuns(runIds: readonly string[]): number {
+    if (!runIds.length) return 0;
+    const stmt = this.db.prepare(
+      `UPDATE deliveries SET status = 'expired'
+        WHERE intent = 'confirm' AND created_by_run = ? AND status IN ('queued','delivered')`,
+    );
+    let changed = 0;
+    for (const id of runIds) changed += stmt.run(id).changes;
+    return changed;
   }
 
   /** Sweeps everything past its TTL, exactly as `expire()`; returns how many. */

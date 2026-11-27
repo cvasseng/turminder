@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import YAML from 'yaml';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   Config,
   DEFAULT_SETTINGS,
@@ -10,6 +10,7 @@ import {
   resolveSettings,
 } from '../src/core/config.js';
 import { ConfigError } from '../src/core/errors.js';
+import { logger } from '../src/core/logger.js';
 import { openDataHome, type DataHome } from '../src/core/datadir.js';
 import { tmpDir, write } from './helpers.js';
 
@@ -55,6 +56,28 @@ retention_days: 7
     expect(s.retentionDays).toBe(7);
     // untouched keys keep their defaults
     expect(s.retryAttempts).toBe(3);
+  });
+
+  it('loads a file still carrying the retired confirm_timeout_s, warns, and ignores it (§35.1.3)', () => {
+    write(
+      home.path('config', 'turminder.yaml'),
+      `data_defaults:
+  confirm_ttl_s: 120
+  confirm_timeout_s: 5
+`,
+    );
+    config.reload();
+    const warn = vi.spyOn(logger, 'warn');
+    try {
+      const s = config.settings;
+      expect(s.confirmTtlS).toBe(120);
+      expect('confirmTimeoutS' in s).toBe(false);
+      expect(warn.mock.calls.map((c) => String(c.at(-1)))).toEqual(
+        expect.arrayContaining([expect.stringContaining('confirm_timeout_s is retired')]),
+      );
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('names the file and the key on a validation error', () => {

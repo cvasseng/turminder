@@ -33,7 +33,11 @@ export const DataDefaultsSchema = z.strictObject({
   conversation_archive_days: z.number().int().nonnegative().optional(),
   notify_ttl_s: z.number().int().positive().optional(),
   confirm_ttl_s: z.number().int().positive().optional(),
-  confirm_timeout_s: z.number().int().positive().optional(),
+  /**
+   * Retired (§35.1.3): the delivery's `expires_at` is the one confirm deadline.
+   * Still accepted so an older file loads; `resolveSettings` warns and ignores it.
+   */
+  confirm_timeout_s: z.unknown().optional(),
   schedule_grace_s: z.number().int().nonnegative().optional(),
   form_timeout_s: z.number().int().positive().optional(),
   tool_result_max_chars: z.number().int().positive().optional(),

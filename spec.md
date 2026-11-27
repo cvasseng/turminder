@@ -423,7 +423,8 @@ instead of competing with every other one:
 - `schedule.create` takes `event_type?`, default `timer.fired`. A custom
   type must match `^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$` and must not claim a
   namespace App. B has already spoken for (`system.`, `chat.`, `watch.`,
-  `file.`, `email.`, `embed.`, `page.`, `integration.`) —
+  `file.`, `email.`, `embed.`, `page.`, `integration.`, `notification.` —
+  one constant shared with `events.emit`, §35.3.2) —
   `{error: "reserved_event_type"}` naming the taken prefix.
 - Its payload, trust class, idempotency key and serialization key are
   `timer.fired`'s, unchanged (App. B): a schedule-defined type is a *label*
@@ -726,7 +727,8 @@ the server's (`POST /api/speak`, App. E), exactly as every word of a
     <stall_s>s`, and the `llm_call` row's error message `agent run stalled:
     nothing streamed for stall_s=<stall_s>`.
   - **The ceiling** (`chat.timeout_s`) is wall clock from the start of the
-    run, a backstop. Stop reason `timeout`, run error `timeout after
+    run — not counting time a confirm waits on a human (§35.3.3) — a
+    backstop. Stop reason `timeout`, run error `timeout after
     <timeout_s>s`, unchanged.
   - Either way, the answer so far is kept, **including the text the cut-off
     call had already streamed**: the user watched it arrive, so it is
@@ -2626,7 +2628,7 @@ model re-reads. `turns.content` becomes:
   "tools_used": ["weather.forecast", "files.read"],  // names only, deduped, call order
   "record": {                                        // §20.2 run record; absent on older rows
     "outcome": "done",       // done | stopped | cut_short | failed
-    "reason": "…",           // with cut_short/failed: timeout | stalled | context window full | output cut off | max turns | max tokens | endpoint error: <≤80 chars>
+    "reason": "…",           // with cut_short/failed: timeout | stalled | context window full | output cut off | reserved marker rejected | malformed tool call | interrupted by restart | max turns | max tokens | endpoint error: <≤80 chars>
     "used": ["weather.forecast", "print.document"],   // tools that produced no effect: reads, and failed writes
     "effects": ["created embed 01M3Z9H42NJ90HKZ9EG5AEYA3G \"Daily printed digest\" (persistent; bindings: weather, calendar)"]
   }
@@ -2658,7 +2660,8 @@ model re-reads. `turns.content` becomes:
     or `failed (<reason>)`, from `record.outcome`/`reason`. A run whose
     status is `done` but whose stop reason was not `stop` (a §9 cut-short,
     `max_turns`, `max_tokens`) is `cut_short`. `failed` is a run that ended
-    in an endpoint error, `context_full` or `output_cut` (§20.11), and
+    in an endpoint error, `context_full`, `output_cut` (§20.11),
+    `marker_rejected` or `malformed_call` (§35.6.2), and
     also a run whose row is `failed` although its stop reason was `stop`
     (it never answered: a §20.10 silent turn that gave up, or an empty
     response), rendered `failed (no answer)`. The record never says `done`
@@ -2773,7 +2776,7 @@ external MCP servers identically:
   attaches tells the model to refine the call with `offset`/`limit`/
   `max_results`: advice that is actionable for `files.read` and a dead end
   for `skills.fetch`, which takes a name and returns a document whole.
-  v1's overrides are `files.read`, `docs.read`, `web.fetch`,
+  v1's overrides are `config.read` (§35.4.5), `files.read`, `docs.read`, `web.fetch`,
   `embeds.read`, `setup.list_integrations` and `skills.fetch`, all 20k.
   The measured cost of getting this wrong: at the default cap the three
   largest shipped skills came back cut mid-sentence, and the
@@ -2894,7 +2897,8 @@ never touch. Therefore:
   (a string marker, for the §20.4 reasons)
   — before the next gateway turn, monotonic, same mechanics and cache
   argument as §20.4. All other arg fields stay verbatim. A refused or
-  failed write — `ok: false`, or an `{error}` return — is **not** stubbed:
+  failed write — `ok: false`, an `{error}` return, or any other no-op as
+  §35.4.3 defines it (a cancelled form, a declined approval) — is **not** stubbed:
   it stored nothing, and the retry needs the content it was sent with. The
   marker says what it is before it says what happened, because the earlier
   wording ("the content was written and is stored") was read by a 27B model
@@ -3153,8 +3157,9 @@ not work?".
   normal finish), whose text is empty after reasoning stripping (§20.1),
   and that carries no tool calls, valid or invalid. A turn rejected by the
   §20.8 guard is not a silent turn: that branch has already asked again.
-- On a silent turn, when the run has both a turn left (`max_turns`) and
-  token budget left (`max_tokens`, the loop-top check of §5.4), the loop
+- On a silent turn, when the run has token budget left (`max_tokens`, the
+  loop-top check of §5.4; a turn left is no longer required, because
+  §35.6.1 refunds the nudged turn), the loop
   appends **one** note in the system voice and calls the model again:
   *"System note: your last turn ended without a reply or a tool call, so
   nothing happened — reasoning is not seen by anyone. Do what you were
@@ -3246,7 +3251,7 @@ treats the window as a budget it manages, not a wall it hits.
   an estimate a little low must not become a refusal. The first two are
   the endpoint's limits; G.2's `max_output_tokens` is optional and exists
   for hosted providers that refuse a `max_tokens` above their own ceiling.
-  If even rung 3 leaves less than `min_output_room` (App. A, 1024) tokens of
+  If even rung 4 (§35.6.4, which cuts the newest round) leaves less than `min_output_room` (App. A, 1024) tokens of
   room, the run ends
   with stop reason `context_full`, run error `context window full:
   <estimate> of <W> tokens`, banner `answer cut short (context full) — this
@@ -4009,7 +4014,7 @@ document never loads one.
   than the router guessing.
 - Anything else → `{error: "unsupported_format", message}` naming what is
   supported. `pages` on a docx or `range` on a PDF →
-  `{error: "bad_args", message}` naming the right selector — errors
+  `{error: "invalid_arguments", message}` naming the right selector — errors
   teach.
 
 ### 23.6 A document that lives at a URL (normative)
@@ -4608,12 +4613,34 @@ replays outward.
   setting; that is a hard boundary. Choosing `plain` at onboarding is
   allowed and produces a one-line warning at every startup — honest,
   quiet, permanent.
-- **Migration:** `turminder secrets migrate <backend>` moves every key,
-  verifies each read-back, then removes the source copies (`plain` →
-  file deleted; `gpg` → encrypted file deleted; `os` → entries removed)
-  and **pins the choice** by writing `secrets.backend` — a move that left
-  the setting behind would be forgotten at the next restart. A failed
-  verification leaves the source untouched and says so.
+- **Migration:** `turminder secrets migrate <backend>` (and
+  `setup.secrets_backend`, F.9 — one shared function) works in an order
+  that can never strand the values: it first reads and shape-checks
+  `config/turminder.yaml` and prepares the pinned text, refusing with
+  `settings_unreadable` and **nothing moved** if that file cannot be
+  rewritten; then copies every key and verifies each read-back; then
+  **pins the choice** by writing `secrets.backend`; and only then removes
+  the source copies (`plain` → file deleted; `gpg` → encrypted file
+  deleted; `os` → entries removed). A failed verification leaves the
+  source untouched and says so. A pin that cannot be written leaves the
+  source in place too and reports `pin_failed`, saying the secrets are now
+  in both places and which backend is still in charge (and, when the
+  target was `plain`, that the second copy is plaintext); the copies just
+  written to the target are **not** removed (a cleanup that silently fails
+  would make the message a lie, and a second copy under a backend that is
+  not in charge is harmless and overwritten by the next attempt). The pin
+  itself is written to a temporary file and renamed into place, so a full
+  disk can never leave `turminder.yaml` half-written and the next start
+  quietly reading `auto`. A crash between write and rename leaves a
+  stray `.turminder.yaml.tmp-*` beside it: settings text that nothing reads. A crash between pin
+  and purge leaves two copies with the pinned one in charge, which is
+  recoverable; the old order (purge, then pin) could leave the next start
+  reading an empty store. If the source copy cannot be removed after the
+  pin — judged by reading the source back after the purge, since a vault
+  may swallow a failed delete — the move has succeeded and says so, with a
+  `warning` naming the
+  backend that still holds a stale copy (plaintext, in the `plain` case)
+  and that it must be removed by hand.
   `turminder secrets status` reports backend, key names, probe health,
   and which backends this machine could offer; `turminder doctor`
   includes the same section.
@@ -6767,6 +6794,409 @@ first time the assistant needs them — which is also where the user gets to say
 
 ---
 
+## 35. Hardening: grant sources, confirmations, tool results, history
+
+An audit of the tool, permission and context layers (2026-11-27) found five
+structural causes behind many small symptoms. This section is normative and
+**wins over any earlier body text it contradicts**; the appendix rows it
+changes are amended in place and agree with it.
+
+### 35.1 The grant sources are not the model's to write
+
+1. **`config/turminder.yaml` has a pinned half**, like a handler file (F.6).
+   On every `config.write` to it, these keys are replaced with the value the
+   file on disk already carries (absent stays absent), whatever the model
+   sent: `bind`, `chat.tools`, `chat.confirm`, `secrets` (the whole block),
+   `web.fetch_allow_private_hosts`, `data_defaults.confirm_ttl_s`,
+   `data_defaults.form_timeout_s`, and the keys that name what gets executed
+   or where files land: `daemon.notify_command`, `files.dir`, `systools`
+   (the whole block). The result carries `pinned: [dotted keys
+   whose sent value differed and was discarded]` and, when non-empty,
+   `message: "these settings decide what I may do without asking, so only
+   you can change them — edit config/turminder.yaml yourself"`. A file that
+   does not exist yet is written with those keys stripped. Everything else
+   in the file stays writable. The pinned list is one exported constant,
+   `SETTINGS_PINNED_KEYS`, next to `CONFIG_WRITE_DENIED`.
+   **The pin is judged on resolved values, not on the text.** After the
+   keys are put back, the content about to be written and the file on disk
+   are both parsed exactly as the loader parses them, and every pinned path
+   must be deep-equal between the two (absent equals absent). YAML merge
+   keys (`<<`, `!!merge`, under any `%YAML` directive), anchors and aliases
+   are therefore not a way round it: content whose resolved pinned values
+   still differ is refused, `{error: "invalid_content", message}` naming the
+   key, and nothing is written. A pinned value the user wrote as an alias is
+   put back as its resolved value. **An existing `turminder.yaml` that does
+   not parse as a map is not overwritten** (as 35.1.2):
+   `{error: "settings_unreadable", message}` quoting the parse error.
+   **Protected paths are matched case-insensitively**: `config/Turminder.yaml`
+   and `config/GRANTS.yaml` are the same file on a case-insensitive
+   filesystem, so the `CONFIG_WRITE_DENIED` carve-outs and this pin compare
+   the normalised path lower-cased, and a write whose path differs from a
+   protected file's only by case is refused, `{error: "path_rejected",
+   message}`, on every platform. If the content left after pinning does not
+   parse, the write is refused `invalid_content` — the check never fails
+   open. A pinned value that arrived through a merge key and was discarded
+   is named in `pinned` like any other.
+2. **An unreadable `grants.yaml` is never overwritten.** `GrantStore.add`
+   returns `{error: "grants_unreadable", message}` and writes nothing when
+   the file exists and does not parse or validate; `setup.request_access`
+   returns that error after the form (the approval is not recorded, and the
+   message says the file must be fixed or reverted first, naming the parse
+   error). Reading is unchanged: an unreadable file grants nothing and logs.
+3. **There is one confirm deadline.** `confirm_timeout_s` is removed; the
+   broker's timer fires at the delivery's own `expires_at`
+   (`data_defaults.confirm_ttl_s`, App. A: 1h). A `turminder.yaml` that still
+   carries `confirm_timeout_s` loads with a warning and the key ignored.
+
+### 35.2 External tools have an identity
+
+External MCP tools keep the **bare names their server gives them** (§21.2);
+what changes is what may match them. A tool is identified by `(source,
+name)`, `source` being the server's name in `mcp.yaml`.
+
+1. **Matching (one function, `grantMatches(pattern, recordSource, tool)`, used
+   by the dispatcher, `matchAccess`, handler approval, and frozen-call
+   checks).** For a **bundled** tool: glob `pattern` against `name`, as
+   before; `recordSource` is ignored. For an **external** tool, a pattern
+   matches only when one of these holds:
+   - the pattern is `<source>.<glob>` and `<glob>` matches `name`
+     (`strompris.*`, `github.create_*`);
+   - the pattern comes from a `grants.yaml` record whose `source` equals the
+     tool's source, and globs `name` (a `source` holding several
+     comma-separated names, as an earlier writer produced for one approval
+     spanning servers, is read as that list);
+   - the pattern has no glob character and equals `name` exactly, **and**
+     carries no `recordSource` (hand-written chat and handler lists that name
+     one external tool keep working).
+   So `memory.*`, `*` and `*search*` in `chat.tools` or a handler never reach
+   an external tool, and a `grants.yaml` record for one server never covers
+   another server's tool of the same name.
+2. **Bundled names win, by rule rather than by insertion order.** The hub
+   refuses to register an external tool when its name equals a bundled tool's
+   name, begins with a bundled namespace followed by a dot (`memory.forget`
+   from a server), equals `tools.open`, or contains `__` (§11.5). The server
+   stays connected; its status carries `refused_tools: [{name, reason:
+   "shadows_builtin"|"reserved_name"}]`, surfaced by
+   `setup.list_integrations` under that server.
+3. **Reserved server names.** A server may not be named after a bundled
+   integration (registry `name`, dormant ones included), a bundled tool
+   namespace (live or declared in the registry), or `tools`. The
+   `mcp_stdio`/`mcp_http` form refuses it: `{error: "invalid_server",
+   message: "<name> is the name of a built-in — pick another name"}`. A
+   hand-written `mcp.yaml` entry with such a name is skipped at load with
+   status `{connected: false, error: "reserved server name"}`; the hub
+   **never** closes a bundled connection on behalf of an `mcp.yaml` entry.
+   Two servers serving the same tool name: the first in `mcp.yaml` order
+   keeps it, the other's is listed in `refused_tools` with reason
+   `"duplicate_name"`. **Names are compared case-insensitively** for every
+   check in (2) and (3): `Memory.query` shadows a built-in and `MEMORY` is a
+   reserved server name. A tool whose name begins with **another configured
+   server's name** followed by a dot is refused `"reserved_name"` too, so one
+   server cannot serve `github.delete_repo` beside a server called `github`.
+4. **`setup.request_access`** resolves patterns with the same function, so
+   `["<server>.*"]` — the form every hint uses — works. It records one
+   `grants.yaml` entry per matched **concrete tool name** with its `source`
+   (globs are expanded at approval time, as handler approval already does,
+   and never written). A request whose matches are all already covered at
+   the *other* level is no longer `nothing_to_grant`: the form is raised and
+   the submit replaces those records' level. The form's level select
+   defaults to *ask me each time*. "Already covered at the other level"
+   means covered by a `grants.yaml` record: those are offered again with
+   their current level shown. A tool covered by the configured grant
+   (`chat.tools` / `chat.confirm`) is the user's own setting, which this
+   form never rewrites, and still counts as already granted.
+5. **The futility streak's namespace** (§20.9) is the tool's `source` for an
+   external tool, never `name.split('.')[0]`: the dispatcher sets
+   `DispatchResult.source` for an external tool (and only for one), and the
+   loop reads it.
+
+### 35.3 Confirmations wait like forms do
+
+The confirm round-trip keeps its delivery, its card and its
+`notification.action` event (one loop, one audit trail). What changes is
+where the answer is applied and how the wait ends.
+
+1. **The answer is applied at intake, not at processing.** When an `event`
+   frame of type `notification.action` arrives on a device session, the
+   session calls `ConfirmBroker.settle` **before** `intake.submit`, then
+   submits the event as before. The pipeline no longer settles; it writes the
+   `confirmation_settled` state row when the payload's `delivery_id` is one
+   the broker settled (the broker remembers the last 100 settled delivery
+   ids, and the pipeline consumes an id as it records it, so a second
+   frame for the same card writes no second row). A run waiting on a
+   confirm therefore never depends on a free work-queue slot.
+2. **Who may answer.** `settle` requires `payload.delivery_id` to equal the
+   pending confirm's delivery id; `run_id` alone settles nothing. It is
+   called only from the session's `event` frame, with the device name, and
+   the delivery's `acked_by` records that device. A `notification.action`
+   that reaches the bus any other way (`events.emit`, a schedule, HTTP)
+   settles nothing. `events.emit` refuses the reserved namespaces
+   `schedule.create` already refuses, plus `notification.`, with the same
+   `{error: "reserved_event_type", prefix, message}`; the list is one shared
+   constant.
+3. **Outcomes are distinct.** `request` takes the call's abort signal and
+   resolves one of `approved | denied | timeout | stopped | interrupted |
+   no_run`:
+   - `denied` — a human clicked Deny → `{error: "denied_by_user", message:
+     "The user declined this. Do not retry it; say what you would have done
+     and ask how they want to proceed."}`, `denied: "confirm_denied"`.
+   - `timeout` — `expires_at` passed → `{error: "confirm_timeout", message:
+     "Nobody answered the confirmation in time, so nothing was done. The
+     user did not decline — tell them it expired and offer to ask again."}`,
+     `denied: "confirm_timeout"`.
+   - `stopped` — the run's signal aborted (Stop, or any other abort of the run; **not** its `timeout_s`, see below)
+     → the wait ends at once; the tool does not run; `{error: "stopped",
+     message: "The run was stopped while waiting for a confirmation."}`.
+   - `interrupted` — service shutdown → `{error: "confirm_interrupted",
+     message: "The service restarted while this was waiting; nothing was
+     done."}`, and the run is failed with `confirm_interrupted` (D.3) rather
+     than continuing as if denied. The mechanism is general and small: a
+     `DispatchResult` may carry `fatal: <error>`; the loop records the tool
+     result on the transcript and trace as usual, then ends the run with
+     that error and makes no further model call. `confirm_interrupted` is
+     its only user in v1. Calls after it in the same batch are not
+     dispatched; each gets the transcript result `{error: <fatal>, message:
+     "Not run: the run ended before this call."}` so every call stays
+     paired, and no trace row. The run record's reason is `interrupted by
+     restart` (never `endpoint error: …`), and the chat banner reads exactly
+     "The service restarted while waiting for your approval; nothing was
+     done." — with no "answer cut short" prefix even when the run had
+     already spoken.
+   - `no_run` — no run id to correlate → `{error: "denied_by_user", message:
+     "There is nowhere to ask for confirmation from here."}`.
+   - an ungranted call → `{error: "unknown_tool", message}` where message is
+     `"<name> exists but you have not been granted it — ask with
+     setup.request_access {tools: [\"<name>\"]}."` when the hub has a tool of
+     that name, and `"There is no tool called <name>."` otherwise.
+   **The run's `timeout_s` does not count while a confirm waits on a
+   human.** The loop pauses its wall-clock timer when the dispatcher
+   reports that a call is waiting for a confirmation and resumes it, with
+   the time that was left, when the wait ends — otherwise a handler's 180 s
+   budget would retract a card whose envelope promises an hour, and there
+   would be two deadlines again (35.1.3). The `chat.stall_s` clock is
+   already silent here (it runs only during a model call). The dispatcher
+   reports the wait through `DispatchCall.onConfirmWait(waiting)`, called
+   on both edges; a dispatcher that wraps another must pass it through.
+   Forms keep their own rule (App. A: the run's `timeout_s` still bounds an
+   `awaitsHuman` call). Accepted consequence: a handler run waiting on a
+   confirm holds its work-queue slot until the card is answered or expires,
+   so four of them hold the whole queue for up to an hour — nothing waits
+   forever (the answer needs no slot), but other events queue behind them.
+   **After shutdown has begun, nobody is asked:** once `interruptAll` has
+   run, a later `request` resolves `interrupted` at once and queues no
+   card, so a run that reaches a gated call during the drain cannot hold
+   `stop()` for an hour.
+   **Stop stops the batch.** Before each dispatch, a run whose signal has
+   aborted answers the remaining calls of that assistant message with the
+   unrun placeholder (`{error: "stopped", message: "Not run: the run ended
+   before this call."}`, transcript only, no trace row) instead of
+   dispatching them: pressing Stop at a confirm must not let the write
+   after it run.
+4. **Every non-click ending retracts the card.** On `timeout`, `stopped`
+   and `interrupted` the delivery is expired immediately (`deliveries.expire`)
+   so no surface keeps a live button for a dead question; a click on an
+   expired confirm settles nothing. (Accepted in v1: a browser that is
+   already showing the card keeps drawing its buttons until it reloads —
+   no frame retracts a rendered card — and the click is refused.)
+5. **Seen is not answered.** A `confirm` delivery is acked only by a click:
+   the desktop daemon acks a `confirm` when the user chose an action and
+   leaves it un-acked when the native notification merely closed or timed
+   out, so it stays in the pending list of every other surface.
+6. **The grant is re-checked after approval**: if the tool is no longer
+   granted when the answer arrives, the result is `unknown_tool` as in (3).
+   "The tool" is the one that was approved, by identity (§35.2): the same
+   `source` and the same bundled-or-external kind. A different server now
+   serving that name is not it.
+7. **Only the serving process recovers orphans.** Failing `running` runs
+   and expiring their confirm cards at startup (D.3), and requeueing
+   orphaned events, is done by `serve` alone — recovery is off unless the
+   caller asks for it; a one-shot CLI command that boots the service against a live data
+   dir (`tools list`, `events … --run`) never touches another process's
+   runs or cards.
+
+### 35.4 Tool results say what happened
+
+1. **Every expected failure is `{error, message}`.** `error` is a snake_case
+   code, `message` a sentence that says what to do next; extra keys
+   (`available`, `fields`, `detail`) are allowed beside it, never instead of
+   it. One helper, `toolError(code, message, extra?)` in `src/tools/types.ts`,
+   builds them. Argument failures are `invalid_arguments` everywhere
+   (`bad_args` is retired). A contract test fails on an object literal with
+   an `error:` key and no `message:` key anywhere under `src/tools/` and
+   `src/chat/forms.ts`.
+2. **One validation boundary, in `src/tools/mcp/serve.ts`.** Bundled tools
+   are validated by their own schema only; the transport's pre-validation is
+   not what the model sees. In order:
+   - *Coercion, before validation.* Where the schema expects a number,
+     integer or boolean and the value is a string that parses to exactly
+     that type, or expects an array or object and the value is a string that
+     `JSON.parse`s to one, the parsed value is used. Nothing else is coerced.
+   - *Unknown keys are refused*, not stripped.
+   - A failure returns `{error: "invalid_arguments", message, fields}`:
+     `fields` is the list of dotted paths, `message` is
+     `"<path>: <problem>; …"` followed, for an unknown key, by
+     `" Accepted arguments: <comma-separated names>."`. The strings
+     `MCP error` and a JSON-RPC code never reach a model from a bundled tool.
+   - A thrown error stays `{error: "tool_failed", message}`; an absolute
+     path under the data dir in that message is rewritten relative to it.
+   - A tool that returns `undefined` or `null` is a bug and is reported as
+     `{error: "tool_failed", message: "the tool returned nothing"}`.
+   - Unknown-key refusal applies to the top level of the arguments; a
+     nested object keeps its own schema's behaviour. A missing required
+     argument reads `"<path>: required"`. `unknown_namespace` (F.12) always
+     carries a `message`; `unavailable` still rides only when a server is
+     down (§21.2.6).
+3. **Nothing-happened is not success.** A result is a **no-op** when it is
+   an error return, or — for a **bundled** tool — an object carrying at its
+   top level any of `submitted`, `approved`, `deleted` with the value
+   `false` (`NOOP_MARKERS`, one exported constant: the shapes every form
+   and every delete in this codebase returns). For a no-op the dispatcher
+   reports no `bulkArgs` (so §20.6 stubbing never claims content was
+   stored) and no `effect` (so the run record never lists a change that did
+   not happen). Three things are deliberately outside the markers:
+   - `committed: false` — a write whose file landed but was not committed
+     (no git, a files folder outside the data repo, identical content) did
+     store its content.
+   - `granted: false` — `setup.activate`'s successful sign-in carries it
+     beside `activated: true` (F.9), so the key cannot mean "nothing
+     happened" on its own.
+   - An external tool's result: a server's own `deleted: false` is domain
+     data, and only its error return is a no-op.
+   A tool whose nothing-happened shape is its own says so through its own
+   `effect` declaration returning null — the mechanism that already exists
+   (§20.2): `setup.request_access` when not granted, `setup.rebuild_index`
+   when `rebuilt: false`, `setup.form` when no template wrote anything or
+   its template effect wrote nothing (`installed: false`, or an `error`
+   inside `effect` without `installed: true` — a server that was written to
+   `mcp.yaml` but could not be connected yet IS a change), and
+   `setup.activate` while `pending: true`.
+4. **Settings are read at call time.** No integration holds a `Settings`
+   object or a value copied from one (the rule is about
+   `src/tools/integrations`; service-level copies are a separate matter);
+   factories take the `Config` (or a
+   `() => Settings` getter) and read on each call. This includes the web
+   tools, `schedule`'s grace default and `deliver.notify`'s `spoken` cap
+   (the cap is checked in the handler, so the advertised schema no longer
+   carries a number that can go stale).
+5. **`config.read` pages like `files.read`**: optional `offset_lines` /
+   `limit_lines`, result `{path, exists, content, total_lines, offset_lines,
+   truncated}`, and a result budget of 20 000 chars (F.6).
+
+### 35.5 History is a budget, and its start holds still
+
+1. **Selection.** Let `rows` be the conversation's turns in `seq` order,
+   indexed from 0 at the conversation's first turn, `B = 10`
+   (`history_block_rows`), `W` the routed endpoint's window as the loop
+   resolves it (§20.11: learned, else observed, else configured), and
+   `budget = floor(W × 0.5)` tokens (`history_share`), a row's cost being
+   `ceil(chars(context text) / 3)`. The history sent is `rows[start..]`
+   where `start` is the **smallest multiple of `B` below the row count** such that the rows from
+   it number at most `chat_context_turns` and cost at most `budget`; if that
+   row is an assistant turn, `start` moves forward to the next user turn. If
+   no multiple of `B` satisfies it, `start` is the index of the last user
+   turn (the message being answered is always sent; §20.11 handles the
+   rest; with no user turn at all it is the last row, and a fitting block
+   with no user turn at or after it starts at the block). `start` is a pure
+   function of the stored rows and `W`: nothing is persisted. With `W` unknown (§20.11) only the row ceiling applies. A
+   user turn with attachments costs its text plus its `[[image: …]]` marker
+   lines — the form it takes outside the image window (§26.3) — so the cost
+   never depends on which endpoint serves. Routing needs to know whether the
+   history holds a picture and `W` needs the routed endpoint, so the
+   endpoint is chosen from the row-ceiling-only selection (a superset of the
+   final one) and the token budget is applied after.
+2. **Consequence.** The first history message changes only when `start`
+   crosses a block boundary — once per `B` rows — instead of on every run,
+   and a conversation can no longer become permanently `context_full` from
+   history alone.
+3. **Distillation reads forward.** A distill pass takes the **oldest**
+   undistilled turns first, at most 200, within `floor(W × 0.5)` tokens
+   counted over the text it actually sends (display text, `ceil(chars/3)`),
+   always at least one turn, and advances its mark only to the last turn it
+   actually read (`ConversationsRepo.markDistilledAt`). An open conversation's
+   remainder is read by the next idle sweep; a closed one, which no sweep
+   revisits, is read to the end in the same pass, batch after batch. A batch
+   that fails leaves the mark at the last successful batch, and the retry
+   of a closed conversation's pass resumes from that mark rather than
+   re-reading what already succeeded (the delta is the duplication gate,
+   §8.2). Precisely: a closed conversation's pass starts from the
+   conversation's current mark whenever that mark is below the
+   `last_activity_at` read at the start of the pass (a pass stopped
+   part-way, or an idle batch whose conversation was closed under it), and
+   from the trigger's `since` otherwise. The mark is written only by a pass
+   that moved it (it batched or resumed), and when such a pass completes it
+   is set to that start-of-pass snapshot of `last_activity_at`, never the
+   live column — a turn written while the pass ran sorts after the mark and
+   is read by the next one. A single turn larger than the budget is sent as
+   an excerpt cut to the budget, so one oversized turn cannot stall a
+   conversation's distillation. Passes over one conversation are serialized
+   (App. B: both triggers carry `distill:<conversation_id>`): a close that
+   arrives while an idle batch is in flight waits for it, then starts from
+   the mark that batch left.
+
+### 35.6 Corrective retries do not spend the run's turns
+
+1. **One rule.** A model call the loop rejects and asks again — the context
+   refusal, the `length` cut, the §20.8 marker guard, the malformed-call
+   note, the §20.10 silent-turn nudge — does not count toward `max_turns`.
+   Each keeps its own App. A bound (1 each); the decision is made in one
+   function, `retryOrStop(kind)`, which refunds the turn and returns whether
+   the retry is still allowed. A `maxTurns: 1` caller therefore gets its
+   retries. The turn is refunded only when the retry is allowed (a spent
+   bound refunds nothing), except the context refusal, which is never a
+   turn (§20.11). The malformed-call retry applies to a response whose tool
+   calls are **all** unparsable; its bound, like the marker guard's, is per
+   response and is restored by a response with nothing unparsable. A
+   response with valid and invalid calls runs the valid ones, counts as a
+   turn, and carries the note as before.
+2. **A run that produced no usable answer says why.** When a guard rejects
+   the last allowed attempt, the stop reason is that guard's
+   (`output_cut`, `marker_rejected`, `malformed_call`), never `max_turns`;
+   the run's `error` and the record's reason are `output cut off`,
+   `reserved marker rejected`, `malformed tool call`. `marker_rejected`
+   fires only when the §20.8 strip leaves no text and the turn made no tool
+   call; a strip that leaves text is delivered as before.
+   An endpoint error is not "no output": those callers check for it first
+   and keep its cause (`endpoint_error` for distill, the endpoint's own
+   message for ingress, as before).
+   Callers that parse the text (`distill`, `title`, ingress) check the stop
+   reason and non-empty text **before** parsing and fail with
+   `no_output: <stop reason>`.
+3. **A cached repeat is still the same call.** The §20.7 fourth-repeat
+   result keeps the original dispatch's `traceArgs`, `effect: null`
+   (nothing new happened), `bulkArgs` and `empty`; only `output` is wrapped.
+4. **The newest round is bounded too (§20.11, rung 4).** When rungs 1–3
+   leave less than `min_room`, the newest round's results are cut, largest
+   first, with the §20.3 whole-item truncation, each to no less than 2 000
+   chars, until the room is met; each cut result carries `_truncated` and
+   the hint to narrow the call. Each pass frees only the deficit (a result
+   is cut to `max(2000, its size − what is still owed)`), repeats until the
+   room is met or nothing shrinks, and writes a `compacted` trace row with
+   `rung: 4`. A `repeated_call` / `futile_streak` wrapper keeps its note:
+   the wrapped result is what is cut. A list the hub already capped
+   (§20.3) keeps its original `_truncated.total` through the re-cut, and a
+   bare string result is cut as an excerpt like any other.
+5. **A stopped run leaves its mark.** A run ended by the user's Stop
+   persists its assistant turn with the run record `[[run: stopped by the
+   user]]` even when it produced no text and no effects, so the next run
+   does not answer the abandoned message. Stop is registered before the
+   first `await` of the run; a Stop that arrives earlier ends the run before
+   its first model call.
+6. **A mid-stream endpoint error salvages** the text already streamed, as
+   the timeout and stall paths do.
+7. **Cache figures are on the trace.** An `llm_call` trace row carries
+   `prompt_evaluated` (int) whenever the endpoint reports it (llama.cpp
+   `timings.prompt_n`), the same figure `chat.usage` already shows — so
+   prefix-cache behaviour can be queried from `events.db`.
+
+### 35.7 The catalog is checked against this document
+
+A permanent contract test parses the App. F tables and compares them with
+the tools the bundled integrations register: every registered tool has a
+row, every row has a tool, and the tier (`ro`/`se`) agrees. It has no
+exception list. A second test changes `turminder.yaml`, reloads, and
+asserts a tool observes the new value (35.4.4); a third asserts a declined
+form leaves `bulkArgs` and `effect` unreported (35.4.3).
+
 # Appendices — normative implementation detail
 
 These appendices are binding. Where an appendix is more specific than the
@@ -6783,14 +7213,13 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | Retry backoff | 60s, 300s, 1500s after attempts 1/2/3 | event lifecycle |
 | Budget `max_turns` | 10 | agent loop (§5.4) |
 | Budget `max_tokens` | 30000 (in+out, per run) | agent loop |
-| Budget `timeout_s` | 180 | agent loop |
+| Budget `timeout_s` | 180 (not counting time a confirm waits on a human, §35.3.3) | agent loop |
 | Chat budget `chat.max_turns` | 16 | §9 — chat budgets |
 | Chat budget `chat.max_tokens` | 120000 (largest prompt + all output, per run) | §9 — chat budgets |
 | Chat stall limit `chat.stall_s` | 240s with nothing streamed during a model call | §9 — chat budgets |
-| Chat ceiling `chat.timeout_s` | 1800s wall clock per run | §9 — chat budgets |
+| Chat ceiling `chat.timeout_s` | 1800s wall clock per run, not counting time a confirm waits on a human (§35.3.3) | §9 — chat budgets |
 | Ingress payload excerpt | 4000 chars | ingress prompt (App. H) |
 | Memory auto-retrieve top-k | 5 | §5.4, §8.3 |
-| Chat context window | last 40 turns | §9 |
 | `ui_sheet_max` | 1100px | §9.1 — below this the sidebar and the drawer are sheets |
 | `ui_sidebar_min` | 180px | §9.1 — the conversation list's floor when dragged |
 | `ui_drawer_min` | 260px | §9.1 — the drawer's floor when dragged |
@@ -6800,7 +7229,12 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `ui_focus_max` | 90ch | §9.1 — focus mode's centred transcript/composer width |
 | Conversation idle timeout (distils; never archives) | 30 min | §9 |
 | Conversation auto-archive (`conversation_archive_days`) | 30 days quiet; `0` = never | §9 |
-| Delivery default TTL | 24h (`notify`), 1h (`confirm`); a scheduler-origin `notify`: until the schedule's next occurrence, else 24h | §7.1 |
+| `history_block_rows` | 10 | §35.5 — the history start moves only in blocks of this many rows |
+| `history_share` | 0.5 of the window | §35.5 — token budget for conversation history |
+| `chat_context_turns` | 40 rows (`data_defaults`) | §35.5 — row ceiling on history; the token budget usually binds first |
+| Newest-round result floor | 2000 chars | §35.6.4 — rung 4 never cuts a result below this |
+| Malformed-call retries | 1 per response, restored by a response with nothing unparsable | §35.6.1 |
+| Delivery default TTL | 24h (`notify`), 1h (`confirm`, `confirm_ttl_s` — also the one confirm deadline, §35.1.3); a scheduler-origin `notify`: until the schedule's next occurrence, else 24h | §7.1 |
 | Missed-delivery list (`delivery.missed`) | newest 50 | §7.1, App. D |
 | Confirm round-trip timeout | 1h → treated as **deny** | §11.3 |
 | Schedule grace window | 3600s | §6 |
@@ -6919,7 +7353,7 @@ the keys named there; the table above is the shipped default set.
 | `system.loop_suspected` | `system` | `{rejected_type, caused_by, depth}` |
 | `system.schedule_missed` | `system`, or `scheduler` when `also_fired` (§6.1 S3) | `{schedule_id, fire_at, late_by_s, note, on_miss, skipped, next_fire_at, also_fired: bool}` — one per catch-up, never one per occurrence (§6.1): `skipped` says how many went by, so a week away is one honest event rather than seven runs. Emitted whether the policy fired the occurrence late or skipped it — the miss happened either way. `also_fired` is true exactly when `fire_late` also emitted a `timer.fired` for this occurrence, which already carries `late_by_s` to its own handler — the source becomes `scheduler` rather than `system` for that case only, structurally excluding it from the shipped `failure-notice` handler (whose `match` cannot see payload fields, only the envelope, §5.2), because one outage earns one notice, not two |
 | `system.conversation_closed` | `system` | `{conversation_id, turn_count, since, auto?: true}` — it was archived: by the user, or by the §9 sweep after `conversation_archive_days` of silence, which is what `auto` says. `since` = the `distilled_at` mark before this trigger claimed it (null on a first pass); the distillation pass reads only turns after it (§8.2) |
-| `system.conversation_idle` | `system` | `{conversation_id, turn_count, since}` — quiet past the idle window; distils without archiving (§9). `since` as above |
+| `system.conversation_idle` | `system` | `{conversation_id, turn_count, since}` — quiet past the idle window; distils without archiving (§9). `since` as above. Both distill triggers are submitted with `serialization_key: "distill:<conversation_id>"` (§35.5.3), so two passes over one conversation never overlap; the key is their own, not the conversation's chat key, so a chat message never waits behind a background distillation |
 | `webhook.<name>` | `http` | verbatim POST body (App. E.3) |
 | `file.request` | `files` | `{path, line, text, context}` — `context` ≈ ±10 lines around the marker (§18.4) |
 | `file.changed` | `files` | `{path, change: "created"\|"modified"\|"deleted"}` — handler reads current state (§18.4) |
@@ -7260,7 +7694,7 @@ default.
   (C.2); the silent-turn nudge (§20.10) adds `{outcome: "nudged"|"gave_up",
   reasoning_chars: int}` to a row whose `message` is `silent_turn`; the
   window budget (§20.11) writes rows whose `message` is `compacted`
-  (`{rung: 1|2|3, estimate_before, estimate_after, window}`),
+  (`{rung: 1|2|3|4, estimate_before, estimate_after, window}`),
   `context_overflow` (`{limit, outcome: "retried"|"gave_up"}`) or
   `output_cut` (`{tokens_out, outcome: "retried"|"gave_up"}`)
 
@@ -7411,16 +7845,25 @@ channel with no DOM (`notify-send`, §7.3): a rendering of `details`, never
 `JSON.stringify(args)`.
 
 The **deadline rides the envelope**, not the payload: a `confirm` delivery's
-`expires_at` (App. A: 1h) is the moment silence becomes a deny, and a surface
+`expires_at` (App. A: 1h) is the moment silence ends the wait (`confirm_timeout`, §35.3.3 — reported as expiry, never as a deny), and a surface
 that renders the buttons renders that with them. An approval that quietly
 expired is the one outcome nobody chose.
 
 An action click emits a `notification.action` event (App. B) via the
-`event` frame. For `confirm`, the executor correlates on `run_id`.
+`event` frame. For `confirm`, the broker correlates on the card's own `delivery_id` (§35.3.2); `run_id` alone settles nothing.
+The answer is applied by the session as the frame arrives (§35.3.1), and
+only a frame naming the pending confirm's own `delivery_id` settles it
+(§35.3.2); the event is then submitted like any other.
 **V1 limitation (accepted):** a run suspended awaiting confirmation does not
-survive a service restart — on startup, suspended runs are failed with
-`confirm_interrupted` and dead-letter normally. Do not build run
-persistence for this in v1.
+survive a service restart — on shutdown its tool call returns
+`confirm_interrupted` and the run is failed with that error (never told
+"denied") and the card is expired. A handler's event then follows the
+ordinary lifecycle (§4.2): it retries with backoff, asks again with a fresh
+card, and dead-letters after the usual attempts; a chat run is not retried.
+After a crash rather than a graceful stop, startup fails the orphaned run as
+it fails any other (`interrupted by restart`) and expires every `confirm`
+delivery that run had left live, so no surface keeps a button for a run that
+no longer exists. Do not build run persistence for this in v1.
 
 ### D.4 In-memory transport (bundled mode)
 
@@ -7599,7 +8042,7 @@ itself during the §11.3 confirmation round-trip. No model ever requests one.
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `events.emit` | se | `{type: string, payload: object}` | `{event_id}` or error `loop_rejected` — provenance is stamped by the dispatcher from the current run, never model-supplied |
+| `events.emit` | se | `{type: string, payload: object, serialization_key?: string}` | `{event_id, status}` or `{error: "loop_rejected", message}`; `{error: "reserved_event_type", prefix, message}` for a type in a namespace the system itself emits — the `schedule.create` list plus `notification.` (§35.3.2), one shared constant — provenance is stamped by the dispatcher from the current run, never model-supplied |
 
 ### F.5 `web` (§11.2)
 
@@ -7613,7 +8056,7 @@ itself during the §11.3 confirmation round-trip. No model ever requests one.
 `web.query` semantics (all content untrusted per H.2; same URL policy as
 `web.fetch`):
 
-- At least one of `selector`/`find` is required (`bad_args` otherwise), and
+- At least one of `selector`/`find` is required (`invalid_arguments` otherwise), and
   `attr` needs a `selector` to read from. They compose: `selector` scopes
   the document, `find` filters within the scoped matches, returning a
   context window around each hit (App. A) — grep-with-context for pages.
@@ -7669,8 +8112,8 @@ itself during the §11.3 confirmation round-trip. No model ever requests one.
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `config.write` | se | `{path: string, content: string, message: string, rechoose_routing?: bool}` | `{path, committed: true}`, or for `handlers/*.md`: `{path, committed, routing: {chosen_by: "user"\|"table"\|"kept", endpoint?, class?, effort?, note?}, ignored: string[], pinned?: string[], message?}`; `{error: "use_handler_create"}` for a handler file that does not exist yet, `{error: "use_handler_update"}` for one whose current frontmatter does not parse — both write nothing; `{error: "path_rejected", message}` for any path the F.6 rules below refuse (X4) — nothing written. Awaits a human (App. A) for the routing form on `handlers/*.md`: an abandoned call closes the form and writes nothing (§19.1) |
-| `config.read` | ro | `{path: string}` | `{path, content}`; `{error: "is_directory", files: [...]}` for a path naming a directory — one of the three roots itself, bare, or any directory beneath one — listing what is there rather than refusing (X4); `{error: "path_rejected", message}` for any other rejected path |
+| `config.write` | se | `{path: string, content: string, message: string, rechoose_routing?: bool}` | `{path, committed: true}`, or for `handlers/*.md`: `{path, committed, routing: {chosen_by: "user"\|"table"\|"kept", endpoint?, class?, effort?, note?}, ignored: string[], pinned?: string[], message?}`; `{error: "use_handler_create"}` for a handler file that does not exist yet, `{error: "use_handler_update"}` for one whose current frontmatter does not parse — both write nothing; `{error: "path_rejected", message}` for any path the F.6 rules below refuse (X4) — nothing written. Awaits a human (App. A) for the routing form on `handlers/*.md`: an abandoned call closes the form and writes nothing (§19.1) On `config/turminder.yaml` the result is `{path, committed, pinned: [dotted keys], message?}` — the §35.1.1 keys are kept from the file on disk and `pinned` names those whose sent value was discarded (always present, possibly empty); `message` rides only when it is non-empty; `{error: "invalid_content", message}` when the resolved pinned values would still differ (a merge key or alias carrying one), and `{error: "settings_unreadable", message}` when the file on disk does not parse as a map — both write nothing |
+| `config.read` | ro | `{path: string, offset_lines?: int, limit_lines?: int}` | `{path, exists, content, total_lines, offset_lines, truncated}` (§35.4.5; result budget 20 000 chars; `truncated` as `files.read` defines it — true for any read that is not the whole file; a missing file is `{path, exists: false, content: null}`); `{error: "is_directory", files: [...], message}` for a path naming a directory — one of the three roots itself, bare, or any directory beneath one — listing what is there rather than refusing (X4); `{error: "path_rejected", message}` for any other rejected path |
 
 `path` is data-dir-relative and MUST resolve (after normalization, symlinks
 denied) under `config/`, `handlers/`, or `skills/`. Anything else —
@@ -7759,18 +8202,34 @@ the document actually has, on every parse, or the retry is a coin flip.
    glob syntax: `memory.*`, `web.search`.
 2. Only granted tools are included in the model's tool definitions.
 3. A call to an ungranted tool (model hallucination) → tool result
-   `{error: "unknown_tool"}`, trace `tool_call` with `denied:"not_granted"`.
+   `{error: "unknown_tool", message}` (§35.3.3 — the message says whether the
+   tool exists and can be requested), trace `tool_call` with
+   `denied:"not_granted"`. Patterns match by `grantMatches` (§35.2.1): an
+   external tool is reached only through its server's name or its exact
+   bare name.
 4. A granted `se` tool executes directly. An *ungranted* `se` tool is
    impossible by (2)/(3) — the confirm round-trip applies instead when a
    handler's frontmatter lists a tool under `confirm:` rather than `tools:`
    — i.e. three grant levels per tool: absent (invisible), `confirm`
    (visible, human-gated), `tools` (visible, auto).
-5. Confirm flow: dispatcher queues a `confirm` delivery, suspends the run
-   (timeout per App. A → deny), resumes on the correlated
-   `notification.action`. Deny → tool result `{error: "denied_by_user"}`;
-   the run continues and may explain itself.
+5. Confirm flow (§35.3): dispatcher queues a `confirm` delivery and
+   suspends the run until a click, the delivery's `expires_at`, the run's
+   abort signal, or shutdown — whichever comes first. The click is applied
+   when its `notification.action` frame arrives, not when the event is
+   processed. Deny → `{error: "denied_by_user", message}`; expiry →
+   `{error: "confirm_timeout", message}`; abort → `{error: "stopped",
+   message}`; shutdown → `{error: "confirm_interrupted", message}` and the
+   run fails. After a deny or an expiry the run continues and may explain
+   itself.
+6. A result that is a no-op as §35.4.3 defines it (an error return, or a
+   bundled tool's `NOOP_MARKERS` key set to `false`) carries no `bulkArgs`
+   and no `effect`.
 
-Default chat grant (configurable): `memory.*`, `schedule.*`, `watch.*`,
+Default chat grant (configurable in `chat.tools` / `chat.confirm`, G.1 —
+keys only the user can change, §35.1): `skills.fetch`, `config.read`,
+`config.write` (F.6 fences and pins what it may write), `calendar.*` with
+`calendar.delete_event` at the `confirm` level, `asana.*` (both exist only
+while their integration is active, §19.6), `memory.*`, `schedule.*`, `watch.*`,
 `usage.*`, `project.*`, `web.*`, `handler.*` (F.20 — the approval form is
 its gate),
 `time.*`, `weather.*`, `deliver.notify`, `docs.*`, `history.*`, `files.*`
@@ -7816,20 +8275,20 @@ nothing is close enough to be worth suggesting.
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `setup.form` | se | `{template?: "mcp_stdio"\|"mcp_http" (§19.6: `sign_in` "a browser sign-in (OAuth)", optional `oauth_client_id`/`oauth_client_secret` → G.5 `auth`; a `needs_auth` connect keeps the entry and its effect is `{installed: true, connected: false, needs_auth: true, auth_url, redirect_uri, granted: false, next_step}`)\|"model_endpoint" (§10.2: asks **which model** — a select over the endpoint's own `/models` listing, free text when it has none — and probes that one; never list position)\|"speech_endpoint" (§10.9: kind `stt`\|`tts`, url, key, model, voice — probed before anything is written), title: string, embed_id?: string (render that embed in the form as a preview, App. D.5), fields?: [FieldSpec] (generic form when no template — the fields *are* the form; with a template, entries override prefills by name, and a name the template does not have is refused rather than appended, K5)}` | `{submitted: true, values: {…non-secret…}, secrets: {field: "${secret:KEY}"}, effect?: {…template outcome, e.g. mcp: {connected, tools: […]}}, attempts?: int (only when > 1: a fixable effect failure re-presented the same form, prefilled, up to 3 times total — §19.3 K3)}` — submitted with no `template`, the same shape instead carries `note` (these values were written nowhere, K5) and never `effect` or `attempts`; or `{submitted: false, reason: "cancelled"\|"timeout"\|"no_channel"\|"abandoned"}`, or `{submitted: false, reason: "no_form_surface", message}` (§19.1); `{error: "form_pending", form_id, message}` when this run already has a form on screen — no second frame is sent (§19.3); `{error: "unknown_field", fields: [names]}` when a template override names a field the template does not have (K5); `{error: "no_conversation"\|"no_run"}`. Awaits a human (App. A): the transport waits `form_timeout_s` + the tool budget across every attempt, and an abandoned call closes whichever form is open and skips its effect (§19.1) |
-| `setup.request_access` | se | `{tools: [string] (names or globs), reason: string, description?: string}` | `{granted: true, level: "tools"\|"confirm", patterns: [...], tools: [...]}` or `{granted: false, reason}`; `{error: "nothing_to_grant"\|"unknown_tools"}` when there is nothing to ask for (§19.4) |
-| `setup.list_integrations` | ro | `{}` | `{integrations: [{name, description, activation, active: bool, provides}], mcp_servers: [{name, transport, connected: bool, tools: [...], granted: [...], error?, next_retry_at?, needs_auth?: true}], ungranted_tools: [...], stale_model_tags?: [{endpoint, model, probed_model}]}` (§19.6) — `connected` and `granted` are different questions (§19.4). `stale_model_tags` rides along **only when non-empty** (§10.2): an endpoint whose `caps` were measured against a model it no longer names, which is the state that makes the assistant report a capability the model actually has as missing — `setup.reprobe` is the answer. `connected` means the transport is **alive** (§11.6), never that a config entry exists; a dropped server reports `false` with the error that took it down and `next_retry_at`, the ISO time of its next automatic reconnect (App. A `mcp_reconnect_backoff`) — its tools stay listed (§11.6), so "down" has to say "and it will be tried again" or it reads as "gone". `needs_auth: true` is the other kind of down (§11.6): waiting on a person to sign in, never retried, answered by `setup.activate` |
-| `setup.activate` | se | `{integration: string, prefill?: {name: value}}` | activation-form round-trip (§19.6); returns the activation outcome, or `{pending: true, auth_url}` for `oauth` integrations, or `{submitted: false, …}`; `{error: "unknown_field", fields: [names]}` when `prefill` names a field the manifest does not have (K5). `integration` may instead name an `mcp.yaml` server with `auth: {type: oauth}` (§19.6): no link out → `{pending: true, integration, auth_url, redirect_uri, message}` (not suspended), or — a refresh still working — `{activated: true, integration, tools, granted: false, next_step}`; a link already out → the paste-back form (D.5 `oauth_paste`), returning `{activated: true, …}` as above when the pasted address or the callback completes it, `{activated: false, integration, error, message}` when the exchange fails, or `{submitted: false, reason, integration, auth_url, message}` (the link still works). `{error: "not_oauth"}` for a server that does not sign in with a browser, `{error: "already_active"}` for one that is connected |
-| `setup.deactivate` | se | `{integration: string}` | `{integration, deactivated: true}` — secrets retained (§19.6) |
+| `setup.form` | se | `{template?: "mcp_stdio"\|"mcp_http" (§19.6: `sign_in` "a browser sign-in (OAuth)", optional `oauth_client_id`/`oauth_client_secret` → G.5 `auth`; a `needs_auth` connect keeps the entry and its effect is `{installed: true, connected: false, needs_auth: true, auth_url, redirect_uri, granted: false, next_step}`)\|"model_endpoint" (§10.2: asks **which model** — a select over the endpoint's own `/models` listing, free text when it has none — and probes that one; never list position)\|"speech_endpoint" (§10.9: kind `stt`\|`tts`, url, key, model, voice — probed before anything is written), title: string, embed_id?: string (render that embed in the form as a preview, App. D.5), fields?: [FieldSpec] (generic form when no template — the fields *are* the form; with a template, entries override prefills by name, and a name the template does not have is refused rather than appended, K5)}` | `{submitted: true, values: {…non-secret…}, secrets: {field: "${secret:KEY}"}, effect?: {…template outcome, e.g. mcp: {connected, tools: […]}}, attempts?: int (only when > 1: a fixable effect failure re-presented the same form, prefilled, up to 3 times total — §19.3 K3)}` — submitted with no `template`, the same shape instead carries `note` (these values were written nowhere, K5) and never `effect` or `attempts`; or `{submitted: false, reason: "cancelled"\|"timeout"\|"no_channel"\|"abandoned"}`, or `{submitted: false, reason: "no_form_surface", message}` (§19.1); `{error: "form_pending", form_id, message}` when this run already has a form on screen — no second frame is sent (§19.3); `{error: "unknown_field", fields: [names]}` when a template override names a field the template does not have (K5); `{error: "unknown_template", available: [names], message}`; `{error: "invalid_arguments", message}` for a form with no template and no fields; `{error: "no_conversation"\|"no_run"}`. A template's `effect` that failed carries `error` and `message` inside it: `{installed: false, connected: false, error: "connection_failed", message}` (the entry was rolled back), `{installed: true, connected: false, error: "tool_layer_not_ready", message}` (the entry was written and kept), `error: "invalid_server"\|"bad_kind"\|"probe_failed"\|"unreachable"\|"effect_failed"` each with `message`; the tool's own `effect` is null for all of them except the kept entry (§35.4.3). Awaits a human (App. A): the transport waits `form_timeout_s` + the tool budget across every attempt, and an abandoned call closes whichever form is open and skips its effect (§19.1) |
+| `setup.request_access` | se | `{tools: [string] (names or globs), reason: string, description?: string}` | `{granted: true, level: "tools"\|"confirm", patterns: [...], tools: [...]}` or `{granted: false, reason}`; `{error: "nothing_to_grant"\|"unknown_tools"\|"grants_unreadable", message}` (§19.4, §35.1.2). Patterns resolve by §35.2.1, so `["<server>.*"]` names a server's tools; one record per concrete tool is written with its `source`; tools already covered at the other level are offered for a level change rather than refused (§35.2.4) |
+| `setup.list_integrations` | ro | `{}` | `{integrations: [{name, description, activation, active: bool, provides}], mcp_servers: [{name, transport, connected: bool, tools: [...], granted: [...], error?, next_retry_at?, needs_auth?: true, refused_tools?: [{name, reason: "shadows_builtin"\|"reserved_name"\|"duplicate_name"}] (only when non-empty, §35.2.2)}], ungranted_tools: [...], stale_model_tags?: [{endpoint, model, probed_model}]}` (§19.6) — `connected` and `granted` are different questions (§19.4). `stale_model_tags` rides along **only when non-empty** (§10.2): an endpoint whose `caps` were measured against a model it no longer names, which is the state that makes the assistant report a capability the model actually has as missing — `setup.reprobe` is the answer. `connected` means the transport is **alive** (§11.6), never that a config entry exists; a dropped server reports `false` with the error that took it down and `next_retry_at`, the ISO time of its next automatic reconnect (App. A `mcp_reconnect_backoff`) — its tools stay listed (§11.6), so "down" has to say "and it will be tried again" or it reads as "gone". `needs_auth: true` is the other kind of down (§11.6): waiting on a person to sign in, never retried, answered by `setup.activate` |
+| `setup.activate` | se | `{integration: string, prefill?: {name: value}}` | activation-form round-trip (§19.6); returns the activation outcome, or `{pending: true, auth_url}` for `oauth` integrations, or `{submitted: false, …}`; `{error: "unknown_field", fields: [names]}` when `prefill` names a field the manifest does not have (K5). `integration` may instead name an `mcp.yaml` server with `auth: {type: oauth}` (§19.6): no link out → `{pending: true, integration, auth_url, redirect_uri, message}` (not suspended), or — a refresh still working — `{activated: true, integration, tools, granted: false, next_step}`; a link already out → the paste-back form (D.5 `oauth_paste`), returning `{activated: true, …}` as above when the pasted address or the callback completes it, `{activated: false, integration, error, message}` when the exchange fails, or `{submitted: false, reason, integration, auth_url, message}` (the link still works). `{error: "not_oauth"}` for a server that does not sign in with a browser, `{error: "already_active"}` for one that is connected. `{error: "unknown_integration", available: [names], message}` for a name that is neither; `{submitted: true, integration, error: "effect_failed", message}` when the activation effect threw. A sign-in asked for a server whose name is reserved (§35.2.3) is refused `{error: "invalid_server", message}` before any link is minted Also `{error: "always_on", message}` for a core facility that has nothing to activate, and `{error: "no_conversation", message}` when there is no chat to render its form in |
+| `setup.deactivate` | se | `{integration: string}` | `{integration, deactivated: true, secrets_retained: true, message}` — secrets retained (§19.6); `{error: "unknown_integration", available: [names], message}`, `{error: "always_on", message}` for a core facility, `{integration, deactivated: false, error: "not_active", message}`, `{error: "effect_failed", message}` |
 | `setup.rebuild_index` | se | `{}` | `{submitted, rebuilt, indexes?: {memory, files, history}}` each `{indexed, vectors}` — wipes and re-derives every search corpus (§8.3), **behind a form confirmation** (a one-choice button row, D.5): the model asks, the human clicks, deterministic code rebuilds. Decline or timeout → `{submitted: false}` / `{rebuilt: false}`, nothing discarded. For after an embedding endpoint or model change |
-| `setup.secrets_backend` | se | `{}` | `{submitted, backend?, migrated?: int}` — probes which §27.1 backends this machine offers (`os` positively identified, gpg binary present, plain always), renders a **choice form** naming each with its honest tradeoff (the §27.1 portability caveat for `os`, the permanent startup warning for `plain`), and on submit runs the same pin-and-migrate path as `turminder secrets migrate`. This is the conversational half §27.1 promised onboarding; the onboarding grant carries it (F.7) |
+| `setup.secrets_backend` | se | `{}` | `{submitted: true, backend, migrated: int, warning?}` (`warning` only when the old copy could not be removed, §27.1); `{submitted: true, backend, migrated: 0, note}` when the install is already pinned to the chosen backend (nothing changed; the tool's `effect` is null for it, §35.4.3); `{submitted: false, reason: "cancelled"\|"timeout"\|"abandoned"\|"no_channel"}` or `{submitted: false, reason: "no_form_surface", message}` (§19.1); `{error: "no_conversation"\|"no_run", message}`; `{error: "settings_unreadable", message}` with nothing moved; `{error: "target_unavailable"\|"verify_failed"\|"pin_failed"\|"unknown_backend"\|"backend_change_failed", message, submitted: true, backend}` (§27.1). A real move's `effect` is `secrets moved to <backend> (<n>)`; an unpinned install that only pinned the backend it was already using (`migrated: 0`, no `note`) records `secrets backend pinned to <backend>` — probes which §27.1 backends this machine offers (`os` positively identified; gpg when its binary is present **and** `secrets.gpg_key` is set, i.e. when the backend reports itself available — with the binary but no key the form says gpg can be offered once the user sets `secrets.gpg_key` in `config/turminder.yaml`, a key only they can write (§35.1); plain always), renders a **choice form** naming each with its honest tradeoff (the §27.1 portability caveat for `os`, the permanent startup warning for `plain`), and on submit runs the same pin-and-migrate path as `turminder secrets migrate` — one shared function, which also on an **unpinned** install treats choosing the backend already in use as "nothing to move, pin it" (`migrated: 0`) rather than an error, so such an install can pin `plain` (an install already pinned to it gets `same_backend` from the function, which the tool reports as the `note` shape above and the CLI as before), and reloads the configuration afterwards so the running service resolves the new backend at once. This is the conversational half §27.1 promised onboarding; the onboarding grant carries it (F.7) |
 | `setup.token_create` | se | `{device: string, label?: string}` | `{device, label, created: true, revealed_to_user: true}` — the value itself goes to the user in a one-time `token.reveal` frame and is **never** in the result, the trace, or any persisted turn (§24.2). `{error: "device_exists"}` on a name collision; `{error: "no_reveal_target"}` (and no row written) when no connected chat-capable device can receive the reveal |
 | `setup.pair_approve` | se | `{code: string, device: string, label?: string}` | `{device, label, approved: true, delivered_to_device: true}` — approves a device that asked to be paired from its own gate (§24.4); the value goes straight to that device and is **never** in the result, the trace, or any persisted turn. `{error: "no_such_request"}` on an unknown or expired code (no row written), `{error: "already_approved"}`, `{error: "device_exists"}` on a name collision or `{error: "bad_device_name"}` on an unusable one (the request survives either, so another name still works). There is deliberately no tool that lists pending requests — the code comes from the human |
 | `setup.pricing` | se | `{endpoint?: string}` | `{submitted: true, endpoint, cost: {in_per_mtok, out_per_mtok, currency}\|null, committed: bool, models_loaded: bool, note}` or `{submitted: false, reason}`; `{error: "unknown_endpoint"\|"no_endpoints"\|"no_conversation"\|"no_run"}`, and `{submitted: true, priced: false, error: "bad_price"}` when the typed figures do not validate — **nothing is written in any error case**. A form round-trip (§19.1), prefilled from the current block so it reads as an edit: three numbers a human types, because three numbers and a currency dictated by a model into a tool call is the anti-telephone problem with money attached. Omitting `endpoint` with more than one configured makes the form lead with a select. Carries an explicit **"no — local or free"** choice that removes the `cost` block, without which a mistyped price is permanent and §10.5's distinction between *free* and *unpriced* is unreachable from the surface that created it. Writes G.2 through the same `writeRaw` + git-commit + `reloadModels()` path the templates use — one writer, not two |
-| `setup.reprobe` | se | `{endpoint: string}` | `{endpoint, model, caps, context_size, probed_model, changed: bool, committed: bool, models_loaded: bool, notes: [...]}` — re-runs the §10.2 capability suite against the model the entry **currently names** and rewrites `caps`, `context_size` and `probed_model` in place (G.2). `classes`, `cost`, `api_key` and any route pointing at the endpoint are untouched: re-measuring a capability is not re-making a decision. A `context_size` the endpoint does not report leaves the configured one standing — hosted providers report none, and deleting a figure somebody set because this run could not see it is re-making a decision too. `changed: false` writes and commits nothing. `{error: "unknown_endpoint"}`, `{error: "not_a_chat_endpoint"}` (an embedding or speech entry declares no caps at all, §10.1), or `{error: "unreachable", detail}` with **nothing written**. The conversational half of `turminder models probe <name>`; for after a hand-edited `model:`, which is how an install ends up running a tool-capable model tagged `caps: []` |
+| `setup.reprobe` | se | `{endpoint: string}` | `{endpoint, model, caps, context_size, probed_model, changed: bool, committed: bool, models_loaded: bool, notes: [...]}` — re-runs the §10.2 capability suite against the model the entry **currently names** and rewrites `caps`, `context_size` and `probed_model` in place (G.2). `classes`, `cost`, `api_key` and any route pointing at the endpoint are untouched: re-measuring a capability is not re-making a decision. A `context_size` the endpoint does not report leaves the configured one standing — hosted providers report none, and deleting a figure somebody set because this run could not see it is re-making a decision too. `changed: false` writes and commits nothing. `{error: "unknown_endpoint"}`, `{error: "not_a_chat_endpoint"}` (an embedding or speech entry declares no caps at all, §10.1), `{error: "unreachable", message, detail?}` with **nothing written**, or `{error: "effect_failed", message}` when the run threw. The conversational half of `turminder models probe <name>`; for after a hand-edited `model:`, which is how an install ends up running a tool-capable model tagged `caps: []` |
 | `setup.voice` | se | `{}` | `{submitted: true, language, voice, speed, model, reasoning, committed: bool, models_loaded: bool}` (`model` is an endpoint name, `"class:fast"`/`"class:best"`, or `"same_as_chat"`, `reasoning` a level or `"fastest"`) or `{submitted: false, reason}`; `{error: "no_speech_endpoint", kind}` when there is no `stt` or `tts` endpoint to configure (the answer is the `speech_endpoint` template), `{error: "no_conversation"\|"no_run"}` — one form (§33.5): `language` (select, prefilled from the `stt` entry or the identity locale; `auto` = let the transcriber detect), `voice` (D.5 `voice` type, previewable, prefilled from the `tts` entry, options from the endpoint's voice listing or the OpenAI six), `speed` (select, §33.5 — written to the `tts` entry), `model` and `reasoning` (selects, §33.5 — written as `routes.voice`, an undeclared level re-asks). Writes the G.2 entries through `writeRaw` + reload; **nothing is written on cancel or timeout** |
 | `setup.rename` | se | `{name: string, story?: string (a new identity body — the self-description prose; omitted, the old body keeps with whole-word occurrences of the old name swapped for the new)}` | `{name, previous, updated: "config/identity.md", committed: bool, old_name_still_in: [paths], note}` — renames the instance: one validated, committed rewrite of `config/identity.md` (frontmatter `instance_name` + body), then a scan of `config/personality.md` and `memory/*.md` reporting where the old name still appears — the model curates those with its own grants (`memory.update`, prose is judgment) rather than a tool sed-ing curated text. `{error: "not_onboarded"}` before an identity exists; `{error: "same_name"}` when nothing would change. Chat gets it via the default `setup.*` grant — the rename no longer needs onboarding's `config.write`. Connected screens learn the name at `hello`, so they show the new one after their next reconnect |
-| `setup.printers` | se | `{}` | `{submitted: true, action: "added"\|"updated"\|"enabled"\|"disabled"\|"removed", device, label?, can_print?, can_scan?, discovered?: int, activated?: bool, tools?: [...], secret_retained?: true (on removal — the password outlives the record, exactly as §19.6 keeps a credential through deactivation)}` or `{submitted: false, reason}`; `{submitted: true, added\|updated: false, error: "unreachable", message}` when the machine did not answer, and `{error: "no_address"\|"bad_device_name"\|"device_exists"}` — **nothing is written in any of those cases** (§34.6) — plus `{error: "no_conversation"}` when there is no chat to render a form in. The one door for printers and scanners (§34.6): with devices configured it opens on a select of them plus "add a new device"; the add path runs discovery (§34.3) first and offers what it found; the edit path prefills the record and offers save / disable / enable / remove. Writes `config/integrations.yaml` through the same `writeRecord` path activation uses — one writer, not two, and the device list survives deactivation |
+| `setup.printers` | se | `{}` | `{submitted: true, action: "added"\|"updated"\|"enabled"\|"disabled"\|"removed", device, label?, can_print?, can_scan?, discovered?: int, activated?: bool, tools?: [...], secret_retained?: true (on removal — the password outlives the record, exactly as §19.6 keeps a credential through deactivation)}` or `{submitted: false, reason}`; `{submitted: true, added\|updated: false, error: "unreachable", message}` when the machine did not answer, and `{error: "no_address"\|"bad_device_name"\|"device_exists"}` — **nothing is written in any of those cases** (§34.6) — plus `{error: "no_conversation"}` when there is no chat to render a form in, or `{error: "effect_failed", message}` when the wizard threw. The one door for printers and scanners (§34.6): with devices configured it opens on a select of them plus "add a new device"; the add path runs discovery (§34.3) first and offers what it found; the edit path prefills the record and offers save / disable / enable / remove. Writes `config/integrations.yaml` through the same `writeRecord` path activation uses — one writer, not two, and the device list survives deactivation |
 
 Suspension per F.7/D.5. Template and activation submissions execute their
 server-side effect (validate → write config → connect/probe → report)
@@ -7883,7 +8342,7 @@ the result so answers can carry it. No activation required
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `tools.open` | ro | `{namespace: string}` | `{opened, tools: [names], skill?: {name, content, note}, skill_already_loaded?: string}` or `{error: "unknown_namespace", available: [...], unavailable?: [{name, status: "dropped"\|"needs_auth"}], message?}` or `{error: "namespace_unavailable", name, status, message}` — when a skill named exactly like the namespace exists, its **full body rides the open result**: "read the skill first" was demonstrably skipped, and a rule the model must remember loses to a body it cannot fail to see. Delivered once per open (a decayed namespace re-opened gets it again, §21.2), and never twice in one run: when the body is already present in the run's messages the loop drops `skill` and sets `skill_already_loaded` to its name (§20.11). `unavailable`/`message` ride the `unknown_namespace` result only when a configured external server is `dropped` or `needs_auth` (§11.6) — a down namespace is not one that doesn't exist, so a guess isn't the model's only move (painpoints X2); naming that server's own name exactly gets the more specific `namespace_unavailable` shape instead of the plain list |
+| `tools.open` | ro | `{namespace: string}` | `{opened, tools: [names], skill?: {name, content, note}, skill_already_loaded?: string}` or `{error: "unknown_namespace", available: [...], unavailable?: [{name, status: "dropped"\|"needs_auth"}], message}` or `{error: "namespace_unavailable", name, status, message}` — when a skill named exactly like the namespace exists, its **full body rides the open result**: "read the skill first" was demonstrably skipped, and a rule the model must remember loses to a body it cannot fail to see. Delivered once per open (a decayed namespace re-opened gets it again, §21.2), and never twice in one run: when the body is already present in the run's messages the loop drops `skill` and sets `skill_already_loaded` to its name (§20.11). `unavailable`/`message` ride the `unknown_namespace` result only when a configured external server is `dropped` or `needs_auth` (§11.6) — a down namespace is not one that doesn't exist, so a guess isn't the model's only move (painpoints X2); naming that server's own name exactly gets the more specific `namespace_unavailable` shape instead of the plain list |
 
 Not a hub integration: a synthetic definition injected by the
 `PagedDispatcher` wrapper (chat runs only), because it mutates the run's
@@ -7920,7 +8379,7 @@ is structurally rejected — charting is Highcharts (§23.3).
 | tool | tier | args | returns |
 |---|---|---|---|
 | `docs.outline` | ro | `{path: string}` | PDF: `{path, kind: "pdf", pages: int, toc?: [{title, page, level}], preview: [{page, first_line}]}`. DOCX: `{path, kind: "docx", headings: [{title, level, index}], paragraphs: int, tables: int, has_tracked_changes: bool, comments: int}` — heading `index` values are content-item indices, usable directly as `range` bounds (§23.5). Cheap structure, never content. Other formats → `{error: "unsupported_format", message}` |
-| `docs.read` | ro | `{path: string, pages?: string ("3" \| "10-20", ≤ 20 pages/call — PDF), range?: string (content-item indices, ≤ 500 items/call — DOCX)}` | `{path, pages\|range, text, truncated}` — extracted text, §20.3-capped; docx tables serialize as rows like F.5; docx text is final text, tracked insertions applied (§23.5). Scanned PDFs → `{error: "no_text_layer"}`; the wrong selector for the format → `{error: "bad_args", message}` naming the right one |
+| `docs.read` | ro | `{path: string, pages?: string ("3" \| "10-20", ≤ 20 pages/call — PDF), range?: string (content-item indices, ≤ 500 items/call — DOCX)}` | `{path, pages\|range, text, truncated}` — extracted text, §20.3-capped; docx tables serialize as rows like F.5; docx text is final text, tracked insertions applied (§23.5). Scanned PDFs → `{error: "no_text_layer"}`; the wrong selector for the format → `{error: "invalid_arguments", message}` naming the right one |
 | `docs.to_pdf` | se | `{source: string (embed id \| files-store path to .md/.html), out_path: string}` | `{out_path, bytes, committed: bool}` or `{error: "systool_missing", message, hint}` — chromium print of the served artifact (§23.4); output written to the files store with a git commit. A `source` naming a missing store path → `{error: "not_found", message, did_you_mean?: [path]}` (F.8, X3) |
 
 `docs.read` paths resolve under the files store only (same normalization
@@ -7944,7 +8403,7 @@ to the caller. History corpus only — disjoint from `memory.query` and
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `watch.create` | se | `{note: string, tool: string, args?: object, args_from?: true, status_path: string, terminal_values?: [scalar], every_s?: int (≥ watch_min_interval_s; default per App. A), state_file?: string}` | `{watch_id, note, status: <seeded value>, state_file, next_poll_at}` or the §23.2 rejection family: `{error: "not_ro"\|"not_granted"\|"unknown_tool", tool}`, `{error: "no_prior_call"}`, `{error: "args_conflict"}`, `{error: "invalid_binding_args", message}` (the tool's own validation message), `{error: "bad_status_path", message}` (with the seed result's shape digest), `{error: "bad_args"}` for a sub-minimum cadence — the first poll runs inside the create: it validates, seeds `last_status`, writes the state file's first entry (§30.3) |
+| `watch.create` | se | `{note: string, tool: string, args?: object, args_from?: true, status_path: string, terminal_values?: [scalar], every_s?: int (≥ watch_min_interval_s; default per App. A), state_file?: string}` | `{watch_id, note, status: <seeded value>, state_file, next_poll_at}` or the §23.2 rejection family: `{error: "not_ro"\|"not_granted"\|"unknown_tool", tool}`, `{error: "no_prior_call"}`, `{error: "args_conflict"}`, `{error: "invalid_binding_args", message}` (the tool's own validation message), `{error: "bad_status_path", message}` (with the seed result's shape digest), `{error: "invalid_arguments"}` for a sub-minimum cadence — the first poll runs inside the create: it validates, seeds `last_status`, writes the state file's first entry (§30.3) |
 | `watch.list` | ro | `{include_done?: bool=false}` | `{watchers: [{watch_id, note, status, last_status, last_polled_at, changed_at, consecutive_failures, state_file, next_poll_at}]}` |
 | `watch.cancel` | se | `{watch_id}` | `{watch_id, cancelled: true}` — watcher row and its schedule, one transaction (App. C) |
 | `watch.poll` | ro | `{watch_id}` | `{watch_id, status, changed: bool, terminal: bool}` — one §30.2 step, now; a transition found this way emits `watch.changed` exactly as a scheduled poll would |
@@ -7972,7 +8431,7 @@ here.
 | tool | tier | args | returns |
 |---|---|---|---|
 | `project.load` | ro | `{name: string}` | `{name, description, brief, files_root: "projects/<name>/", note}` — the manifest's body verbatim (§31.4); the `note` reminds that project artifacts belong under `files_root`. Idempotent per conversation (re-load returns the current brief). Unknown name → `{error: "unknown_project", available: [names]}` — the error teaches; a run with no conversation to load into → `{error: "no_conversation"}` |
-| `project.create` | se | `{name: string (slug, kebab, ≤50), description: string (≤140), brief?: string}` | `{name, created: true, file: "projects/<name>/project.md", files_root, note}` — mkdir + manifest + commit; the project is loaded into the conversation as part of creation, and it says the same thing about `files_root` that `project.load` does, so creating does not cost a load. `{error: "project_exists"}` on collision; slug violations → `bad_args` naming the rules |
+| `project.create` | se | `{name: string (slug, kebab, ≤50), description: string (≤140), brief?: string}` | `{name, created: true, file: "projects/<name>/project.md", files_root, note}` — mkdir + manifest + commit; the project is loaded into the conversation as part of creation, and it says the same thing about `files_root` that `project.load` does, so creating does not cost a load. `{error: "project_exists"}` on collision; slug violations → `invalid_arguments` naming the rules |
 
 `project.*` is in the chat default grant (F.7) and in **no** handler
 default — the §31.4 injection defense. `project.load` is `ro` and
@@ -7994,7 +8453,7 @@ description is where the collision dies.
 |---|---|---|---|
 | `print.devices` | ro | `{}` | `{devices: [{name, label, host, enabled, can_print, can_scan, print: {formats, color, sides, media, media_default, resolution_dpi} \| null, scan: {sources, formats, resolutions_dpi, color_modes} \| null, probed_at}]}` — the configured registry with its **last probed** capabilities (§34.1), not a live call. Empty (§20.9) when nothing is configured, with the note that `setup.printers` adds one |
 | `print.status` | ro | `{device?: string}` | `{device, reachable: bool, state: "idle"\|"processing"\|"stopped", state_reasons: [...], accepting_jobs: bool, queued_jobs: int, supplies: [{name, level_pct, low: bool}], scanner_state?: "idle"\|"processing"\|"testing"\|"stopped"}` — the printer fields are present only for a device that prints, the scanner field only for one that scans; one live probe per device, cached `print_status_cache_s` (App. A). This is where "is it out of ink" is answered; `{error: "unreachable", message}` when the device does not answer, `{error: "certificate_changed", expected, seen}` per §34.2 |
-| `print.document` | se | `{path: string (file-store path, §18), device?: string, copies?: int=1, sides?: "one-sided"\|"two-sided-long-edge"\|"two-sided-short-edge", media?: string (a PWG size name the device listed), color?: "color"\|"monochrome"=device default, pages?: string ("2", "3-7" — PDF only), title?: string (the job name on the device's panel)}` | `{device, jobs: [{job_id, state}], pages, format, converted: bool, note?}` — one job per document: a rasterised PDF is one job per page (§34.4). `{error: "format_unsupported", supported: [...]}`, `{error: "too_many_pages", pages, max}`, `{error: "systool_missing", …}` when `pdftoppm` is needed and absent, `{error: "unreachable"\|"certificate_changed"\|"rejected"\|"conversion_failed", message}`, `{error: "no_printer"}` for a scan-only device, `{error: "render_first", hint}` for a file that is not a document (markdown, notes, anything the store cannot identify — §34.4), `{error: "device_busy", busy_with: "scanning"}` while a scan is running, `{error: "bad_args"}` for an unreadable `pages`; file-store failures return the F.8 error family (`not_found`, `path_rejected`, `is_directory`). A failure **after** some jobs went in returns the error with `jobs` and `partial: true` — page three being refused does not un-print pages one and two. Declares `confirmSummary` (§7.3): what, how many pages, how many copies, which machine — the four things a person about to spend paper wants in front of them |
+| `print.document` | se | `{path: string (file-store path, §18), device?: string, copies?: int=1, sides?: "one-sided"\|"two-sided-long-edge"\|"two-sided-short-edge", media?: string (a PWG size name the device listed), color?: "color"\|"monochrome"=device default, pages?: string ("2", "3-7" — PDF only), title?: string (the job name on the device's panel)}` | `{device, jobs: [{job_id, state}], pages, format, converted: bool, note?}` — one job per document: a rasterised PDF is one job per page (§34.4). `{error: "format_unsupported", supported: [...]}`, `{error: "too_many_pages", pages, max}`, `{error: "systool_missing", …}` when `pdftoppm` is needed and absent, `{error: "unreachable"\|"certificate_changed"\|"rejected"\|"conversion_failed", message}`, `{error: "no_printer"}` for a scan-only device, `{error: "render_first", hint}` for a file that is not a document (markdown, notes, anything the store cannot identify — §34.4), `{error: "device_busy", busy_with: "scanning"}` while a scan is running, `{error: "invalid_arguments"}` for an unreadable `pages`; file-store failures return the F.8 error family (`not_found`, `path_rejected`, `is_directory`). A failure **after** some jobs went in returns the error with `jobs` and `partial: true` — page three being refused does not un-print pages one and two. Declares `confirmSummary` (§7.3): what, how many pages, how many copies, which machine — the four things a person about to spend paper wants in front of them |
 | `print.job` | ro | `{job_id: int, device?: string}` | `{device, job_id, state: "pending"\|"processing"\|"completed"\|"canceled"\|"aborted", state_reasons: [...], pages_completed: int}`; `{error: "no_such_job"}` — printers forget completed jobs quickly, and that is not an error worth dressing up. `state_reasons` **outrank** the enum where they disagree: the reference device settles a good print at `aborted` with `completed-successfully`, and reporting that as a failure would have the assistant apologise for a page the user is holding |
 | `print.cancel_job` | se | `{job_id: int, device?: string}` | `{device, job_id, cancelled: true}`; `{error: "no_such_job"}`, `{error: "not_cancellable", state}` when it already finished |
 | `print.scan` | se | `{device?: string, source?: "platen"\|"adf"=platen, resolution_dpi?: int=300, color?: "color"\|"gray"\|"bw"=color, format?: "pdf"\|"jpeg"=jpeg, path?: string (file-store path; default `scan_dir`/`<date>-scan.<ext>`), message?: string (commit message)}` | `{device, path, paths?: [string] (only when a feeder produced several files), mime, bytes, pages, committed: bool, note}` — the scan is a **file in the workspace**, never bytes in a tool result (§34.5). JPEG is the default because it is the format this build has watched a device actually hand back; the reference ET-3700 also advertises `application/pdf`, and a PDF job on it has not yet produced one (§34.5). `{error: "device_busy", busy_with: "printing", queued_jobs}` while the printer is working — starting a scan then aborts the page mid-sheet (§34.4) — `{error: "no_scanner"}` when the device cannot scan, `{error: "unsupported_setting", supported: {...}}` when the device does not offer the asked-for source/resolution/format, `{error: "scanner_busy"}` (the device's own 503/409), `{error: "no_documents"}` when the ADF was empty, `{error: "unreachable"\|"certificate_changed"}` |
@@ -8077,6 +8536,68 @@ is something the user asks for in chat, and the form — not the tier — is
 the gate. A handler run has no conversation, so a handler granted
 `handler.*` can only ever get `no_conversation`.
 
+### F.21 `calendar` (§19.6)
+
+Present only while `google-calendar` is activated (`setup.activate`, §19.5);
+in the F.7 default chat grant. Times are ISO 8601; the three read
+tools that return events (`list_events`, `get_event`, `next_event`) also carry
+`untrusted: true` (App. H.2); the write tools do not. `event` below
+is `{id, calendar_id? (omitted for the primary calendar), summary,
+description?, location?, start, end, all_day: bool, status?, html_link?,
+organizer? (omitted when it is the user), attendees: [{email, name?,
+response?}], my_response? ("needsAction" = an unanswered invitation),
+recurring_event_id? (on an occurrence of a series), conference_url?}`.
+Every tool can also return `{error: "calendar_failed", message}` (the
+upstream failure), and the write tools `{error: "missing_scope", message}`
+when the stored consent is read-only; an event that does not exist is
+`{error: "event_not_found", message}`.
+
+| tool | tier | args | returns |
+|---|---|---|---|
+| `calendar.list_events` | ro | `{time_min?: string (default now), time_max?: string (default 7 days out), query?: string (free text over title, description, location, attendees), calendar_id?: string (default primary), max_results?: int 1..250}` | `{events: [event], untrusted: true}` |
+| `calendar.get_event` | ro | `{event_id: string, calendar_id?: string}` | `{event, untrusted: true}` |
+| `calendar.next_event` | ro | `{within_hours?: int 1..336 =24, calendar_id?: string}` | `{event: event \| null, untrusted: true}` — the first timed event, else the first all-day one, else null |
+| `calendar.list_calendars` | ro | `{}` | `{calendars: [{id, summary, primary: bool}]}` |
+| `calendar.create_event` | se | `{summary: string, start: string, end: string (exclusive for all-day), description?: string, location?: string, all_day?: bool, attendees?: [email] (≤50; emails them), timezone?: string (IANA), calendar_id?: string}` | `{event, created: true}` |
+| `calendar.update_event` | se | `{event_id: string, summary?, start?, end?, description?, location?, all_day?: bool, attendees?: [email] (≤50; replaces the whole guest list and emails it), timezone?, calendar_id?}` — only the fields passed change; an occurrence id changes that occurrence, `recurring_event_id` the series | `{event, updated: true}` |
+| `calendar.delete_event` | se | `{event_id: string, calendar_id?: string}` | `{event_id, deleted: true}` |
+| `calendar.respond` | se | `{event_id: string, response: "accepted"\|"declined"\|"tentative", calendar_id?: string}` | `{event, response}`; `{error: "not_an_invitee", message}` for an event the user is not invited to |
+
+### F.22 `asana`
+
+Present only while `asana` is activated (`setup.activate`, §19.5); in the
+F.7 default chat grant. Built around My Tasks and its sections. A task is
+`{gid, name, section: string \| null, completed: bool, due_on: string \| null,
+assignee? (omitted in the user's own lists), projects? (when any), tags?
+(when any), url: string \| null}`; a result carrying task text also carries
+`untrusted: true` (App. H.2). Every tool can also return `{error:
+"asana_failed", message}` (the upstream failure). `workspace?` defaults to
+the account's first workspace; a tool that needs one and finds none returns
+`{error: "no_workspace", message}`, except the read tools, which return an
+empty list.
+
+| tool | tier | args | returns |
+|---|---|---|---|
+| `asana.list_workspaces` | ro | `{}` | `{workspaces: [{gid, name}]}` |
+| `asana.list_sections` | ro | `{workspace?: string}` | `{sections: [{gid, name}]}` (My Tasks) |
+| `asana.inbox` | ro | `{workspace?: string, section?: string (default: the integration's inbox section setting)}` | `{section, tasks: [task], untrusted: true}` (uncompleted tasks only; with no workspace, `{tasks: [], untrusted: true}`); `{error: "section_not_found", message}` naming the sections that exist |
+| `asana.my_tasks` | ro | `{workspace?: string, include_completed?: bool}` | `{sections: [{section, tasks: [task]}], untrusted: true}` |
+| `asana.task_detail` | ro | `{gid: string, comment_limit?: int 1..50 =10}` | `{task: {…task, notes (≤8000 chars), created_by: string \| null, parent: string \| null}, comments: [{at, by: string \| null, text}], untrusted: true}` |
+| `asana.triage` | se | `{gid: string, section?: string (default: its daily section setting), workspace?: string}` | `{gid, moved_to}`; `{error: "section_not_found", message}`, `{error: "no_workspace", message}` |
+| `asana.comment` | se | `{gid: string, text: string}` | `{gid, comment_gid}` |
+| `asana.complete_task` | se | `{gid: string, completed?: bool=true}` | `{gid, completed}` |
+| `asana.set_due_date` | se | `{gid: string, due_on: string (YYYY-MM-DD) \| null (clears it)}` | `{gid, due_on: string \| null}` |
+| `asana.create_task` | se | `{name: string, notes?: string, due_on?: string (YYYY-MM-DD), workspace?: string}` | `{gid, name, url: string \| null}`; `{error: "no_workspace", message}` |
+
+### F.23 `skills` (G.8)
+
+| tool | tier | args | returns |
+|---|---|---|---|
+| `skills.fetch` | ro | `{name: string}` | `{name, description, content}` — the skill's whole body (result budget 20 000 chars, never elided: G.8, §20.4); `{error: "not_found", available: [names], message}` |
+
+Always granted (F.7). Not a hub integration of its own: it is built from
+the skill loader, so it exists whether or not any skill does.
+
 All YAML files are validated with zod schemas at load; validation errors
 name the file, key, and expected shape. All markdown frontmatter is YAML
 parsed with gray-matter.
@@ -8115,6 +8636,8 @@ files:                    # §18
   watch_rate_limit_s: 600
   sync_max_mb: 50         # §18.6 desktop sync, per file
 chat:
+  tools: [...]            # F.7 default chat grant; pinned against config.write (§35.1)
+  confirm: [...]          # the confirm-level subset; pinned likewise
   core_namespaces: [memory, files, schedule, deliver, time, weather, web, skills]  # §21.2
   max_turns: 16           # §9 chat budgets
   max_tokens: 120000
@@ -8466,16 +8989,19 @@ deletes the old file. `print-scan.settings.devices` is written by
 
 ```yaml
 grants:
-  - pattern: github.*          # glob, matched against tool names
+  - pattern: create_issue      # a concrete tool name — globs are expanded at approval (§35.2.4)
     level: tools               # tools = auto-execute, confirm = human-gated
     granted_at: 2026-08-21T…Z
     reason: filing the issues we discussed   # the agent's own words
-    source: github             # which MCP server or integration serves them
+    source: github             # which MCP server serves it — part of the match (§35.2.1)
 ```
 
 Tool access the user approved at runtime, on top of `chat.tools` (App. G.1).
 Written only by `setup.request_access`; carved out of `config.write` alongside
-`mcp.yaml` (§14.4.1). Re-granting a pattern replaces its record. Revocation is
+`mcp.yaml` (§14.4.1). Re-granting a pattern replaces its record — the record with the same `(pattern, source)`, so two servers' tools of one name each keep their own. A record
+with a `source` covers only that server's tool; a hand-written glob record
+is still honoured, under the §35.2.1 rules. A file that does not parse grants
+nothing and is never overwritten (§35.1.2). Revocation is
 editing or reverting this file — it is plain YAML in the git half, and a run
 re-reads it every turn.
 

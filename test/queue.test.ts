@@ -203,9 +203,12 @@ describe('work queue (§4.2, §4.4)', () => {
     h.repos.events.setStatus(ev.id, 'processing', { attempts: 1 });
 
     const seen: EventRecord[] = [];
-    const q = h.queue(async (e) => {
-      seen.push(e);
-    });
+    const q = h.queue(
+      async (e) => {
+        seen.push(e);
+      },
+      { recoverOrphans: true },
+    );
     q.start();
     await q.drain();
 

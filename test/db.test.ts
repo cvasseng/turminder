@@ -269,7 +269,7 @@ describe('database bootstrap', () => {
     const runId = repos.runs.create({ kind: 'chat' });
     repos.trace.sink({ runId }).append('llm_call', { tokens_in: 700, tokens_out: 25 });
 
-    expect(repos.runs.failOrphaned()).toBe(1);
+    expect(repos.runs.failOrphaned()).toEqual([runId]);
     const row = repos.runs.get(runId)!;
     expect(row.status).toBe('failed');
     expect(row.tokens_in).toBe(700);

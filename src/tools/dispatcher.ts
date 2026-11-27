@@ -5,7 +5,7 @@ import { effectPhrase, fallbackEffect } from '../core/markers.js';
 import type { DispatchCall, DispatchResult, ToolDispatcher } from '../model/dispatcher.js';
 import { grantsCover, type GrantPattern } from './grants.js';
 import { redactTraceArgs } from './redact.js';
-import { isNoop, type ToolContext, type ToolHandle } from './types.js';
+import { isNoop, toolError, type ToolContext, type ToolHandle } from './types.js';
 
 const l = log('tools');
 
@@ -17,19 +17,63 @@ export interface Grants {
 }
 
 /**
- * Asks the human about a `confirm`-level call (§7.3, App. F.7). Both executors
- * supply `ConfirmBroker.request`, which queues a `confirm` delivery and
- * suspends the run until the button click arrives back as a
- * `notification.action` event.
+ * How a confirmation wait ended (§35.3.3). Distinct because each means
+ * something different to the model: a human said no, nobody answered, the run
+ * was stopped, the service went down, or there was nowhere to ask.
  */
-export type ConfirmFn = (call: DispatchCall, handle: ToolHandle) => Promise<boolean>;
+export type ConfirmOutcome =
+  'approved' | 'denied' | 'timeout' | 'stopped' | 'interrupted' | 'no_run';
+
+/**
+ * Asks the human about a `confirm`-level call (§7.3, §35.3, App. F.7). Both
+ * executors supply `ConfirmBroker.request`, which queues a `confirm` delivery
+ * and suspends the run until a click, the delivery's expiry, the call's abort
+ * signal, or shutdown.
+ */
+export type ConfirmFn = (call: DispatchCall, handle: ToolHandle) => Promise<ConfirmOutcome>;
 
 /**
  * The default for dispatchers built with no `confirm` globs at all — the embed
  * binder, most tests. Reaching it means a gated tool got through to a
  * dispatcher that has nobody to ask, so the only safe answer is no.
  */
-const denyUnasked: ConfirmFn = async () => false;
+const denyUnasked: ConfirmFn = async () => 'no_run';
+
+/**
+ * What the model is told for each way a wait can end short of approval
+ * (§35.3.3). `stopped` and `interrupted` carry no `denied`: nobody refused
+ * anything, and C.1's `denied` names only who did.
+ */
+const CONFIRM_REFUSALS: Record<
+  Exclude<ConfirmOutcome, 'approved'>,
+  { error: string; message: string; denied?: 'confirm_denied' | 'confirm_timeout' }
+> = {
+  denied: {
+    error: 'denied_by_user',
+    message:
+      'The user declined this. Do not retry it; say what you would have done and ask how they want to proceed.',
+    denied: 'confirm_denied',
+  },
+  timeout: {
+    error: 'confirm_timeout',
+    message:
+      'Nobody answered the confirmation in time, so nothing was done. The user did not decline — tell them it expired and offer to ask again.',
+    denied: 'confirm_timeout',
+  },
+  stopped: {
+    error: 'stopped',
+    message: 'The run was stopped while waiting for a confirmation.',
+  },
+  interrupted: {
+    error: 'confirm_interrupted',
+    message: 'The service restarted while this was waiting; nothing was done.',
+  },
+  no_run: {
+    error: 'denied_by_user',
+    message: 'There is nowhere to ask for confirmation from here.',
+    denied: 'confirm_denied',
+  },
+};
 
 /**
  * The enforcement point (§11.4, App. F.7). Built per run from that run's grants:
@@ -122,29 +166,53 @@ export class GrantedDispatcher implements ToolDispatcher {
     const redacted = redactTraceArgs(call.name, call.args);
     const traceArgs = redacted === call.args ? {} : { traceArgs: redacted };
     const { auto, gated } = this.resolve();
-    const handle =
+    let handle =
       auto.find((t) => t.name === call.name) ?? gated.find((t) => t.name === call.name);
     if (!handle) {
       l.warn({ tool: call.name, granted: this.granted() }, 'refused ungranted tool call');
-      return {
-        ok: false,
-        output: { error: 'unknown_tool' },
-        denied: 'not_granted',
-        ...traceArgs,
-      };
+      return this.ungranted(call.name, traceArgs);
     }
 
     if (gated.includes(handle)) {
-      const approved = await this.confirm(call, handle);
-      if (!approved) {
+      // The run's own clock stops for the human (§35.3.3); the card's
+      // `expires_at` is this wait's deadline.
+      call.onConfirmWait?.(true);
+      let outcome: ConfirmOutcome;
+      try {
+        outcome = await this.confirm(call, handle);
+      } finally {
+        call.onConfirmWait?.(false);
+      }
+      if (outcome !== 'approved') {
+        const { error, message, denied } = CONFIRM_REFUSALS[outcome];
         return {
           ok: false,
-          output: { error: 'denied_by_user' },
-          denied: 'confirm_denied',
+          output: toolError(error, message),
+          ...(denied ? { denied } : {}),
           ...traceArgs,
           ...(handle.external ? { source: handle.source } : {}),
+          // The service is going down: the run fails rather than carrying on
+          // as if the user had answered (D.3).
+          ...(outcome === 'interrupted' ? { fatal: 'confirm_interrupted' } : {}),
         };
       }
+      // The answer can arrive an hour later (§35.3.6): a grant revoked in the
+      // meantime is revoked, whatever the card said when it was asked. Found
+      // by identity (§35.2): another server now serving that name is not the
+      // tool the user approved.
+      const now = this.resolve();
+      const approved = handle;
+      const still = [...now.auto, ...now.gated].find(
+        (t) =>
+          t.name === call.name &&
+          t.source === approved.source &&
+          Boolean(t.external) === Boolean(approved.external),
+      );
+      if (!still) {
+        l.warn({ tool: call.name }, 'approved call no longer granted');
+        return this.ungranted(call.name, traceArgs);
+      }
+      handle = still;
     }
 
     try {
@@ -189,7 +257,10 @@ export class GrantedDispatcher implements ToolDispatcher {
       l.warn({ tool: call.name, err: errMessage(e) }, 'tool execution failed');
       return {
         ok: false,
-        output: { error: 'tool_failed', message: errMessage(e) },
+        output: toolError(
+          'tool_failed',
+          errMessage(e) || 'The tool failed without saying why.',
+        ),
         ...traceArgs,
         ...(handle.external ? { source: handle.source } : {}),
         // A write that blew up is a broken write, not a search that found
@@ -197,6 +268,24 @@ export class GrantedDispatcher implements ToolDispatcher {
         empty: handle.tier === 'ro',
       };
     }
+  }
+
+  /**
+   * The refusal for a call outside the grant (§35.3.3, F.7 item 3). The
+   * message says whether asking would help: `available` is every tool in the
+   * process, so a name found there exists and can be requested.
+   */
+  private ungranted(name: string, traceArgs: { traceArgs?: unknown }): DispatchResult {
+    const exists = read(this.available).some((t) => t.name === name);
+    const message = exists
+      ? `${name} exists but you have not been granted it — ask with setup.request_access {tools: ["${name}"]}.`
+      : `There is no tool called ${name}.`;
+    return {
+      ok: false,
+      output: toolError('unknown_tool', message),
+      denied: 'not_granted',
+      ...traceArgs,
+    };
   }
 }
 

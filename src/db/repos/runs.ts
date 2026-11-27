@@ -128,16 +128,19 @@ export class RunsRepo {
   /**
    * Runs still marked running after a restart are orphans; fail them honestly —
    * and honestly includes what they spent before the lights went out, which
-   * only the trace still knows.
+   * only the trace still knows. Returns the ids it failed, so startup can
+   * retract what they left waiting on a person (App. D.3).
    */
-  failOrphaned(reason = 'interrupted by restart'): number {
-    return this.db
+  failOrphaned(reason = 'interrupted by restart'): string[] {
+    const rows = this.db
       .prepare(
         `UPDATE runs SET status = 'failed', finished_at = ?, error = COALESCE(error, ?),
            tokens_in = ${RunsRepo.TRACED('tokens_in')},
            tokens_out = ${RunsRepo.TRACED('tokens_out')}
-         WHERE status = 'running'`,
+         WHERE status = 'running'
+         RETURNING id`,
       )
-      .run(nowIso(), reason).changes;
+      .all(nowIso(), reason) as { id: string }[];
+    return rows.map((r) => r.id);
   }
 }

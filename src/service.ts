@@ -98,6 +98,13 @@ export interface ServiceOptions {
   /** Start configured external sources (Asana, Calendar); on by default. */
   runSources?: boolean;
   /**
+   * Fail runs left `running`, expire their live confirm cards and requeue
+   * orphaned events on start (App. D.3). Off by default: only `serve` asks for
+   * it (§35.3.7) — a one-shot CLI command against a live data dir would fail
+   * the live service's runs and take its in-flight events.
+   */
+  recoverOrphans?: boolean;
+  /**
    * Ask for the §3c greeting at start when this install still needs onboarding;
    * on by default. Off is for tests that drive onboarding themselves — an
    * unannounced model call during `start()` would otherwise eat the response
@@ -306,6 +313,7 @@ export class Service {
       retryBackoffS: settings.retryBackoffS,
       ...(opts.maxConcurrent ? { maxConcurrent: opts.maxConcurrent } : {}),
       ...(opts.pollMs ? { pollMs: opts.pollMs } : {}),
+      recoverOrphans: opts.recoverOrphans === true,
       onDeadLetter: (event, error, attempts) => {
         // §13.2: dead letters report themselves as events, like everything
         // else — except when the dead letter *is* a system event. A failing
@@ -778,8 +786,17 @@ export class Service {
       onChange: (path, change) => this.fileEvents.changed({ path, change }),
     });
     if (this.opts.watchFiles !== false) await this.fileWatcher.start();
-    const orphanedRuns = this.repos.runs.failOrphaned();
-    if (orphanedRuns) l.warn({ orphanedRuns }, 'failed runs left over from a previous process');
+    const orphanedRuns =
+      this.opts.recoverOrphans === true ? this.repos.runs.failOrphaned() : [];
+    if (orphanedRuns.length) {
+      l.warn(
+        { orphanedRuns: orphanedRuns.length },
+        'failed runs left over from a previous process',
+      );
+      // No broker remembers them, so a click could only ever settle nothing.
+      const retracted = this.repos.deliveries.expireConfirmsForRuns(orphanedRuns);
+      if (retracted) l.warn({ retracted }, 'expired confirmations left by those runs');
+    }
     this.queue.start();
     this.outbox.startSweep();
     if (this.opts.runScheduler !== false) this.scheduler.start();
@@ -846,7 +863,7 @@ export class Service {
     this.uploadReaper.stop();
     this.scheduler.stop();
     for (const source of this.sourceStack?.sources ?? []) source.stop();
-    this.confirm.denyAll('service shutting down');
+    this.confirm.interruptAll();
     this.forms.interruptAll();
     // Before anything is torn down: a title run still writing to the database
     // would otherwise fail on a closed connection.

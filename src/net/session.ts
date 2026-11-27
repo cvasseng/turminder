@@ -300,6 +300,14 @@ export class ChannelSession {
           this.fail('bad_frame', 'event frames need a type', frame.id);
           return;
         }
+        // Applied here, as the frame arrives, not when the event is processed
+        // (§35.3.1): every run waiting on a confirm holds a work-queue slot,
+        // so an answer queued behind them could wait forever. This frame is
+        // the only place an answer comes from (§35.3.2) — an event reaching
+        // the bus any other way settles nothing.
+        if (p.type === 'notification.action') {
+          this.service.confirm.settle(p.payload, this.device);
+        }
         const result = this.service.intake.submit({
           type: p.type,
           // Set server-side: a channel cannot claim to be someone else (§7.3).

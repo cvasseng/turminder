@@ -33,6 +33,8 @@ export class RecordingDispatcher implements ToolDispatcher {
       bulkArgs?: Record<string, readonly string[]>;
       /** Per-tool JSON schema; the default is the one-field `{q}` shape. */
       schema?: Record<string, Record<string, unknown>>;
+      /** Per-tool `fatal` error (§35.3.3), reported like the real dispatcher does. */
+      fatal?: Record<string, string>;
     } = {},
   ) {}
 
@@ -58,7 +60,15 @@ export class RecordingDispatcher implements ToolDispatcher {
     this.calls.push(call);
     if (this.opts.throwOn === call.name) throw new Error('dispatcher exploded');
     const impl = this.tools[call.name];
-    if (!impl) return { ok: false, output: { error: 'unknown_tool' }, denied: 'not_granted' };
+    if (!impl) {
+      return {
+        ok: false,
+        output: { error: 'unknown_tool', message: `There is no tool called ${call.name}.` },
+        denied: 'not_granted',
+      };
+    }
+    const fatal = this.opts.fatal?.[call.name];
+    if (fatal) return { ok: false, output: await impl(call.args), fatal };
     const bulk = this.opts.bulkArgs?.[call.name];
     return { ok: true, output: await impl(call.args), ...(bulk ? { bulkArgs: bulk } : {}) };
   }

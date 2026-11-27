@@ -644,18 +644,22 @@ export class ChatExecutor {
       stream.failed({
         conversationId: conversation.id,
         message:
-          result.stopReason === 'error'
-            ? `answer cut short — ${chatFailureMessage(result)}`
-            : (windowBanner(result) ??
-              `answer cut short (${result.stopReason})${
-                result.stopReason === 'max_tokens'
-                  ? ' — raise chat.max_tokens in config/turminder.yaml'
-                  : result.stopReason === 'timeout'
-                    ? ' — raise chat.timeout_s in config/turminder.yaml'
-                    : result.stopReason === 'stalled'
-                      ? ` — nothing arrived from the model for ${config.settings.chatStallS}s; chat.stall_s in config/turminder.yaml sets the limit`
-                      : ''
-              }`),
+          // The restart sentence stands alone (§35.3.3): nothing about the
+          // answer was cut short by the model.
+          result.error === 'confirm_interrupted'
+            ? chatFailureMessage(result)
+            : result.stopReason === 'error'
+              ? `answer cut short — ${chatFailureMessage(result)}`
+              : (windowBanner(result) ??
+                `answer cut short (${result.stopReason})${
+                  result.stopReason === 'max_tokens'
+                    ? ' — raise chat.max_tokens in config/turminder.yaml'
+                    : result.stopReason === 'timeout'
+                      ? ' — raise chat.timeout_s in config/turminder.yaml'
+                      : result.stopReason === 'stalled'
+                        ? ` — nothing arrived from the model for ${config.settings.chatStallS}s; chat.stall_s in config/turminder.yaml sets the limit`
+                        : ''
+                }`),
       });
       l.warn(
         {
@@ -811,6 +815,11 @@ export function chatFailureMessage(
   result: Pick<AgentRunResult, 'stopReason' | 'error' | 'endpoint'>,
 ): string {
   if (result.stopReason !== 'error') return result.error ?? 'the model returned nothing';
+  // Not the endpoint's doing: the service went down under a waiting confirm
+  // (§35.3.3), and blaming the model would send the user to the wrong place.
+  if (result.error === 'confirm_interrupted') {
+    return 'The service restarted while waiting for your approval; nothing was done.';
+  }
   const endpoint = result.endpoint || 'the model endpoint';
   const cause = result.error ?? 'it did not answer';
   return `${endpoint} is not answering (${cause}). Check that it is running and reachable, then try again.`;

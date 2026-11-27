@@ -93,10 +93,11 @@ export function createPipeline(deps: PipelineDeps): EventProcessor {
     }
 
     if (event.type === 'notification.action') {
-      // A clicked approve/deny button releases the run waiting on it (§7.3).
-      // The event still flows on to the handlers: one loop, one audit trail.
-      const settled = deps.confirm?.settle(event) ?? false;
-      if (settled) {
+      // The click already released the run, at the session (§35.3.1); this
+      // only records it. The event still flows on to the handlers: one loop,
+      // one audit trail.
+      const payload = event.payload as { delivery_id?: unknown } | null;
+      if (deps.confirm?.takeSettled(payload?.delivery_id)) {
         deps.repos.trace.append(
           'state',
           { from: 'processing', to: 'confirmation_settled' },

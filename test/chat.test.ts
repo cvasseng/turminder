@@ -99,7 +99,8 @@ describe('chat executor (§9)', () => {
   });
 
   it('answers after a restart when the process died mid-turn', async () => {
-    h = await bootService({ onboarded: true });
+    // A restart of `serve`, the one process that recovers orphans (§35.3.7).
+    h = await bootService({ onboarded: true, recoverOrphans: true });
     h.fake.always({ text: 'answered after the restart' });
     const sent = h.service.chat.send({ text: 'are you there?' });
     // Leave the event exactly as a killed process would: claimed, unfinished.

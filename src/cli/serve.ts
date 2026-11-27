@@ -54,6 +54,8 @@ export function registerServeCommand(program: Command): void {
       // exactly `1` opens it: `true` and `0` are closed (§12.1).
       const service = new Service(app, {
         observeContextOnStart: true,
+        // The serving process, and the only one that recovers orphans (§35.3.7).
+        recoverOrphans: true,
         pairFirstDevice: process.env.TURMINDER_PAIR_FIRST_DEVICE === '1',
       });
       await service.start();

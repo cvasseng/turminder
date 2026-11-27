@@ -164,9 +164,9 @@ describe('a notification nobody saw is missed, not expired (§7.1)', () => {
   });
 });
 
-describe('a confirm nobody answered stays expired, and denied (§11.3)', () => {
+describe('a confirm nobody answered stays expired, and never happens (§11.3, §35.3)', () => {
   it('is never offered late, and the gated call never happens', async () => {
-    h = await bootService({ onboarded: true, dataDefaults: { confirm_timeout_s: 1 } });
+    h = await bootService({ onboarded: true, dataDefaults: { confirm_ttl_s: 1 } });
     write(
       path.join(h.dataDir, 'handlers', 'sender.md'),
       `---\nname: sender\ndescription: Use for anything that needs sending.\nconfirm: [deliver.notify]\n---\n\nSend it.\n`,
@@ -195,7 +195,8 @@ describe('a confirm nobody answered stays expired, and denied (§11.3)', () => {
     await h.service.queue.drain(30_000);
 
     const confirm = h.service.repos.deliveries.recent(10).find((d) => d.intent === 'confirm')!;
-    expect(confirm.status).toBe('queued');
+    // Retracted the moment the wait ended, not at the next sweep (§35.3.4).
+    expect(confirm.status).toBe('expired');
     age(h, confirm.id, 30);
 
     const client = await TestClient.connect(h.baseUrl, h.token);
@@ -211,12 +212,12 @@ describe('a confirm nobody answered stays expired, and denied (§11.3)', () => {
     await settle();
     expect(h.service.repos.deliveries.get(confirm.id)?.status).toBe('expired');
 
-    // Silence was the deny: the gated notify was never queued.
+    // Silence is an expiry, not a denial, and the gated notify was never queued.
     const toolCall = h.service.repos.trace
       .forEvent(submitted.event.id)
       .filter((t) => t.kind === 'tool_call')
       .map((t) => t.data as any)[0];
-    expect(toolCall.denied).toBe('confirm_denied');
+    expect(toolCall.denied).toBe('confirm_timeout');
     expect(h.service.repos.deliveries.recent(10).filter((d) => d.intent === 'notify')).toEqual(
       [],
     );

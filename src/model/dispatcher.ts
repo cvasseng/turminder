@@ -11,6 +11,12 @@ export interface DispatchCall {
    * above all — is closed rather than left to write for nobody (§19.1).
    */
   signal?: AbortSignal;
+  /**
+   * Told `true` when the call starts waiting on a human's confirmation and
+   * `false` when that wait ends, so the loop can pause the run's `timeout_s`
+   * for it (§35.3.3). Absent means nobody is keeping time.
+   */
+  onConfirmWait?: (waiting: boolean) => void;
 }
 
 export interface DispatchResult {
@@ -71,6 +77,14 @@ export interface DispatchResult {
    * every refusal and every failure: the record's "used tools" names those.
    */
   effect?: string;
+  /**
+   * End the run with this error once the result is recorded (§35.3.3). The
+   * loop puts the result on the transcript and the trace like any other,
+   * dispatches nothing more and makes no further model call. Set only when
+   * continuing would be a lie about what happened — `confirm_interrupted`,
+   * the service going down under a waiting confirm, is its one user in v1.
+   */
+  fatal?: string;
 }
 
 /**
@@ -86,9 +100,9 @@ export interface ToolDispatcher {
 /** No tools at all — the ingress agent's dispatcher (§5.3), and the default. */
 export const emptyDispatcher: ToolDispatcher = {
   toolSet: () => ({}),
-  dispatch: async () => ({
+  dispatch: async (call) => ({
     ok: false,
-    output: { error: 'unknown_tool' },
+    output: { error: 'unknown_tool', message: `There is no tool called ${call.name}.` },
     denied: 'not_granted',
   }),
 };

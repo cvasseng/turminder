@@ -390,8 +390,8 @@ describe('confirm round-trip (§7.3, §11.3)', () => {
     client.close();
   });
 
-  it('treats a confirmation timeout as a deny (App. A)', async () => {
-    h = await bootService({ onboarded: true, dataDefaults: { confirm_timeout_s: 1 } });
+  it('reports an unanswered confirmation as confirm_timeout, not a deny (§35.3.3)', async () => {
+    h = await bootService({ onboarded: true, dataDefaults: { confirm_ttl_s: 1 } });
     write(
       path.join(h.dataDir, 'handlers', 'sender.md'),
       handler('confirm: [deliver.notify]\n'),
@@ -424,7 +424,7 @@ describe('confirm round-trip (§7.3, §11.3)', () => {
       .forEvent(submitted.event.id)
       .filter((t) => t.kind === 'tool_call')
       .map((t) => t.data as any)[0];
-    expect(toolCall.denied).toBe('confirm_denied');
+    expect(toolCall.denied).toBe('confirm_timeout');
   });
 });
 
