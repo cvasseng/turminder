@@ -4,6 +4,7 @@ import { nowIso } from '../core/time.js';
 import type { BoundValue, EmbedBinding, EmbedsRepo } from '../db/repos/embeds.js';
 import { GrantedDispatcher } from '../tools/dispatcher.js';
 import type { RunGrantView } from '../tools/run-grants.js';
+import { grantedToRun } from '../tools/frozen-call.js';
 import type { ToolHandle } from '../tools/types.js';
 
 const l = log('embeds');
@@ -163,8 +164,6 @@ export class EmbedBinder {
       resolvedArgs.set(request.name, prior);
     }
     const available = this.deps.tools();
-    // Fails closed with no run: the grant set of nothing is nothing.
-    const granted = new Set(grants?.granted() ?? []);
     for (const request of requested) {
       const handle = available.find((t) => t.name === request.tool);
       if (!handle) {
@@ -181,7 +180,8 @@ export class EmbedBinder {
           tool: request.tool,
         };
       }
-      if (!granted.has(request.tool)) {
+      // The frozen-call check, not a copy of it; fails closed with no run.
+      if (!grantedToRun(request.tool, grants)) {
         return {
           error: 'not_granted',
           message: `${request.tool} is not something this run may call, so it cannot be bound`,

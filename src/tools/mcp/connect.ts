@@ -18,6 +18,7 @@ import {
   type ToolHandle,
 } from '../types.js';
 import { TOOL_CALL_TIMEOUT_MS, humanCallTimeoutMs } from '../timeouts.js';
+import type { GrantSubject } from '../grants.js';
 import { buildIntegrationServer } from './serve.js';
 
 const l = log('mcp');
@@ -105,9 +106,11 @@ export class McpConnection {
     > = new Map(),
     /**
      * In-process connections are trivially alive and must stay that way: a
-     * bundled integration is the same process, and it cannot drop.
+     * bundled integration is the same process, and it cannot drop. Read by
+     * the hub, which must never close a bundled connection on behalf of an
+     * `mcp.yaml` entry (§35.2.3).
      */
-    private readonly external = false,
+    readonly external = false,
   ) {}
 
   get alive(): boolean {
@@ -153,9 +156,17 @@ export class McpConnection {
     l.info({ server: cfg.name, transport: cfg.transport }, 'reconnected external mcp server');
   }
 
-  /** A bundled integration over the in-memory transport (§11.1). */
-  static async inProcess(name: string, defs: ToolDefinition[]): Promise<McpConnection> {
-    const server = buildIntegrationServer(name, defs);
+  /**
+   * A bundled integration over the in-memory transport (§11.1). `dataDir` is
+   * the install's real data dir, so a thrown error's path is shown relative to
+   * it under `--data-dir` too (§35.4.2).
+   */
+  static async inProcess(
+    name: string,
+    defs: ToolDefinition[],
+    opts: { dataDir?: string } = {},
+  ): Promise<McpConnection> {
+    const server = buildIntegrationServer(name, defs, opts);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: `turminder-client-${name}`, version: '0.1.0' });
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -263,8 +274,11 @@ export class McpConnection {
         ...(this.emptiness.has(t.name) ? { isEmpty: this.emptiness.get(t.name)! } : {}),
         ...(this.summaries.has(t.name) ? { confirmSummary: this.summaries.get(t.name)! } : {}),
         ...(this.effects.has(t.name) ? { effect: this.effects.get(t.name)! } : {}),
+        // Half of the tool's identity (§35.2.1): an external tool is matched
+        // by its server as well as its bare name.
+        ...(this.external ? { external: true } : {}),
         call: (args: unknown, ctx: ToolContext) => this.call(t.name, args, ctx),
-      } satisfies ToolHandle;
+      } satisfies ToolHandle & GrantSubject;
     });
   }
 

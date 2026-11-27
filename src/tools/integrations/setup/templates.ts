@@ -19,7 +19,7 @@ import {
   type FormBroker,
   type FormValues,
 } from '../../../chat/forms.js';
-import type { ToolHub } from '../../hub.js';
+import { reservedServerMessage, type ToolHub } from '../../hub.js';
 
 const l = log('tool:setup');
 
@@ -228,6 +228,18 @@ async function installMcp(
     };
   }
 
+  const hub = ctx.tools();
+  // Refused before anything is written (§35.2.3): a server named after a
+  // built-in would be skipped at every load, and its tools could only ever
+  // shadow the built-in's.
+  if (hub?.isReservedServerName(parsed.data.name)) {
+    return {
+      installed: false,
+      error: 'invalid_server',
+      message: reservedServerMessage(parsed.data.name),
+    };
+  }
+
   const file = ctx.home.path('config', 'mcp.yaml');
   const before = readRaw(file);
   const servers = Array.isArray(before.servers) ? (before.servers as { name: string }[]) : [];
@@ -235,7 +247,6 @@ async function installMcp(
   writeRaw(ctx.home, 'config/mcp.yaml', next, `setup: connect mcp server ${parsed.data.name}`);
   ctx.config.reload();
 
-  const hub = ctx.tools();
   if (!hub) {
     return { installed: true, connected: false, error: 'the tool layer is not running yet' };
   }

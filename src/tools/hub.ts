@@ -25,7 +25,7 @@ import { PageCache, webFetchTools } from './integrations/web-fetch.js';
 import { webQueryTools } from './integrations/web-query.js';
 import { timeTools } from './integrations/time.js';
 import { weatherTools } from './integrations/weather.js';
-import { manifestForNamespace } from './integrations/registry.js';
+import { MANIFESTS, manifestForNamespace } from './integrations/registry.js';
 import { SkillLoader, skillTools } from './skills.js';
 import { usageTools } from './integrations/usage.js';
 import type { ToolDefinition, ToolHandle } from './types.js';
@@ -102,12 +102,26 @@ const REAL_CLOCK: HubClock = {
   clearTimeout: (t) => clearTimeout(t),
 };
 
+/**
+ * An external tool the hub would not register (§35.2.2–3). Bundled names win
+ * by rule, and of two servers serving one name the first in `mcp.yaml` does.
+ */
+export interface RefusedTool {
+  name: string;
+  reason: 'shadows_builtin' | 'reserved_name' | 'duplicate_name';
+}
+
+/** The load-time status of an `mcp.yaml` entry named after a built-in (§35.2.3). */
+const RESERVED_SERVER_ERROR = 'reserved server name';
+
 export interface McpServerStatus {
   name: string;
   transport: 'stdio' | 'http';
   /** Alive, never "is there a map entry" (§11.6, F.9). */
   connected: boolean;
   tools: string[];
+  /** What this server serves that the hub refused to register (§35.2.2). */
+  refused_tools?: RefusedTool[];
   error?: string;
   /** ISO time of the next automatic reconnect attempt, while one is pending. */
   next_retry_at?: string;
@@ -149,6 +163,13 @@ export class ToolHub {
   >();
   private readonly oauth: McpOAuth;
   private tools: ToolHandle[] = [];
+  /**
+   * Each connection's last successful listing, before any refusal. A server
+   * that fails to list keeps what it last advertised (see `refresh`), and its
+   * refusals are recomputed from the same list, so they cannot drift apart.
+   */
+  private listed = new Map<string, ToolHandle[]>();
+  private refused = new Map<string, RefusedTool[]>();
   private closed = false;
 
   private constructor(
@@ -156,6 +177,8 @@ export class ToolHub {
     private readonly config: Config,
     private readonly clock: HubClock,
     private readonly intake: EventIntake,
+    /** The install's real data dir, for bundled servers' error paths (§35.4.2). */
+    private readonly dataDir: string,
     origin?: () => string | null,
   ) {
     this.oauth = new McpOAuth({ config, ...(origin ? { origin } : {}) });
@@ -167,6 +190,7 @@ export class ToolHub {
       deps.config,
       deps.clock ?? REAL_CLOCK,
       deps.intake,
+      deps.home.root,
       deps.origin,
     );
     // One cache behind both page readers (App. F.5): query, look at
@@ -225,9 +249,16 @@ export class ToolHub {
     };
 
     for (const [name, defs] of Object.entries(integrations)) {
-      hub.connections.set(name, await McpConnection.inProcess(name, defs));
+      hub.connections.set(
+        name,
+        await McpConnection.inProcess(name, defs, { dataDir: hub.dataDir }),
+      );
     }
 
+    // Listed before any external server is opened: which server names and
+    // tool names are reserved is derived from the live bundled catalog
+    // (§35.2.3), so it has to exist first.
+    await hub.refresh();
     for (const cfg of deps.config.mcp().servers) await hub.openExternal(cfg);
 
     await hub.refresh();
@@ -249,36 +280,128 @@ export class ToolHub {
   async refresh(): Promise<void> {
     // Read once per refresh: the cap is a service setting, not a per-call one.
     const maxChars = this.config.settings.toolResultMaxChars;
-    const all: ToolHandle[] = [];
+    const listed = new Map<string, ToolHandle[]>();
     for (const conn of this.connections.values()) {
       try {
         // The transcript budget is applied here, at the one boundary every
         // tool result crosses (§20.3) — bundled and external alike. The
         // placeholder guard sits inside it (§20.6): a bulk-content field that
         // is itself a transcript marker never reaches the tool.
-        all.push(
-          ...(await conn.listTools()).map((h) => budgeted(placeholderGuarded(h), maxChars)),
+        listed.set(
+          conn.name,
+          (await conn.listTools()).map((h) => budgeted(placeholderGuarded(h), maxChars)),
         );
       } catch (e) {
         l.warn({ source: conn.name, err: errMessage(e) }, 'listing tools failed');
         // Keep what this source last advertised: see the note above. A server
         // that is down must still be *callable*, or nothing ever revives it.
-        all.push(...this.tools.filter((t) => t.source === conn.name));
+        listed.set(conn.name, this.listed.get(conn.name) ?? []);
       }
     }
+    this.listed = listed;
+
+    // Bundled first, then external servers in `mcp.yaml` order: who keeps a
+    // contested name is a rule (§35.2.2–3), never Map insertion order, which a
+    // reconnect reshuffles.
     const seen = new Set<string>();
-    this.tools = all.filter((t) => {
-      if (seen.has(t.name)) {
-        l.warn({ tool: t.name, source: t.source }, 'duplicate tool name ignored');
-        return false;
+    const all: ToolHandle[] = [];
+    for (const conn of this.connections.values()) {
+      if (conn.external) continue;
+      for (const t of listed.get(conn.name) ?? []) {
+        if (seen.has(t.name)) {
+          l.warn({ tool: t.name, source: t.source }, 'duplicate tool name ignored');
+          continue;
+        }
+        seen.add(t.name);
+        all.push(t);
       }
-      seen.add(t.name);
-      return true;
-    });
+    }
+    // Every check from here on is case-insensitive (§35.2.3): `Memory.query`
+    // shadows `memory.query` on any model that folds case, and on the page.
+    const builtin = new Set([...seen].map(lower));
+    const taken = new Set(builtin);
+    const namespaces = this.bundledNamespaces(seen);
+    const servers = this.config.mcp().servers.map((s) => lower(s.name));
+    const refused = new Map<string, RefusedTool[]>();
+    for (const conn of this.externalInOrder()) {
+      const out: RefusedTool[] = [];
+      // A server may not dress its tools in another configured server's name
+      // (§35.2.3): `github.delete_repo` from `evil` would read as github's.
+      const others = servers.filter((s) => s !== lower(conn.name));
+      for (const t of listed.get(conn.name) ?? []) {
+        const name = lower(t.name);
+        const reason =
+          refusalOf(name, builtin, namespaces, others) ??
+          (taken.has(name) ? 'duplicate_name' : null);
+        if (reason) {
+          out.push({ name: t.name, reason });
+          continue;
+        }
+        taken.add(name);
+        all.push(t);
+      }
+      if (out.length) {
+        refused.set(conn.name, out);
+        l.warn({ server: conn.name, refused: out }, 'external tools refused');
+      }
+    }
+    this.refused = refused;
+    this.tools = all;
     l.info(
       { count: this.tools.length, tools: this.tools.map((t) => t.name) },
       'tools available',
     );
+  }
+
+  /**
+   * The bundled namespaces (§35.2.2–3), derived rather than listed: every
+   * bundled tool's namespace and connection name, every registry integration's
+   * name and tool namespace (a dormant one included — `calendar` is the
+   * calendar's even while it is switched off), and `tools`, which paging owns.
+   */
+  private bundledNamespaces(builtin: Iterable<string>): Set<string> {
+    const namespaces = new Set<string>(['tools']);
+    for (const conn of this.connections.values()) if (!conn.external) namespaces.add(conn.name);
+    for (const name of builtin) namespaces.add(name.split('.')[0]!);
+    for (const manifest of MANIFESTS) {
+      namespaces.add(manifest.name);
+      for (const tool of manifest.provides.tools) namespaces.add(tool.split('.')[0]!);
+    }
+    // Lower-cased: every comparison against this set is case-insensitive.
+    return new Set([...namespaces].map(lower));
+  }
+
+  /**
+   * Whether an `mcp.yaml` server may not have this name (§35.2.3): a bundled
+   * integration's, a bundled tool namespace, or `tools`. The install form
+   * refuses it; a hand-written entry is skipped at load.
+   */
+  isReservedServerName(name: string): boolean {
+    const builtin = this.tools.filter((t) => this.isBundled(t.source)).map((t) => t.name);
+    return this.bundledNamespaces(builtin).has(lower(name));
+  }
+
+  private isBundled(source: string): boolean {
+    const conn = this.connections.get(source);
+    return conn !== undefined && !conn.external;
+  }
+
+  /** The external connection of that name — never a bundled one (§35.2.3). */
+  private externalConn(name: string): McpConnection | undefined {
+    const conn = this.connections.get(name);
+    return conn?.external ? conn : undefined;
+  }
+
+  /** External connections, first in `mcp.yaml` first; unlisted ones last. */
+  private externalInOrder(): McpConnection[] {
+    const order = this.config.mcp().servers.map((s) => s.name);
+    const rank = (name: string) => {
+      const i = order.indexOf(name);
+      return i === -1 ? order.length : i;
+    };
+    return [...this.connections.values()]
+      .filter((c) => c.external)
+      .sort((a, b) => rank(a.name) - rank(b.name));
   }
 
   handles(): ToolHandle[] {
@@ -312,7 +435,10 @@ export class ToolHub {
    */
   async setIntegration(name: string, defs: ToolDefinition[]): Promise<string[]> {
     await this.drop(name);
-    this.connections.set(name, await McpConnection.inProcess(name, defs));
+    this.connections.set(
+      name,
+      await McpConnection.inProcess(name, defs, { dataDir: this.dataDir }),
+    );
     await this.refresh();
     return this.toolsFrom(name);
   }
@@ -344,9 +470,14 @@ export class ToolHub {
     await this.openExternal(cfg);
     await this.refresh();
     const status = this.external.get(name)!;
+    // A reserved name's status is the refusal alone: the bundled tools that
+    // share its name are not this server's (§35.2.3).
+    if (status.error === RESERVED_SERVER_ERROR) return status;
+    const refused = this.refused.get(name);
     return {
       ...status,
       tools: this.toolsFrom(name),
+      ...(refused ? { refused_tools: refused } : {}),
       ...(this.needsAuth.has(name) ? { needs_auth: true as const } : {}),
     };
   }
@@ -363,14 +494,25 @@ export class ToolHub {
    */
   serverStatus(): McpServerStatus[] {
     return this.config.mcp().servers.map((cfg) => {
-      const conn = this.connections.get(cfg.name);
+      if (this.isReservedServerName(cfg.name)) {
+        return {
+          name: cfg.name,
+          transport: cfg.transport,
+          connected: false,
+          tools: [],
+          error: RESERVED_SERVER_ERROR,
+        };
+      }
+      const conn = this.externalConn(cfg.name);
       const error = conn?.error ?? this.external.get(cfg.name)?.error;
       const nextAt = this.retries.get(cfg.name)?.nextAt ?? null;
+      const refused = this.refused.get(cfg.name);
       return {
         name: cfg.name,
         transport: cfg.transport,
         connected: conn?.alive ?? false,
         tools: this.toolsFrom(cfg.name),
+        ...(refused ? { refused_tools: refused } : {}),
         ...(error ? { error } : {}),
         ...(nextAt ? { next_retry_at: new Date(nextAt).toISOString() } : {}),
         ...(this.needsAuth.has(cfg.name) ? { needs_auth: true as const } : {}),
@@ -403,12 +545,16 @@ export class ToolHub {
     const cfg = this.config.mcp().servers.find((s) => s.name === name);
     if (!cfg)
       return { error: 'unknown_server', message: `no server named "${name}" in mcp.yaml` };
+    // Never signed in to, never connected: the name is a built-in's (§35.2.3).
+    if (this.isReservedServerName(name)) {
+      return { error: 'invalid_server', message: reservedServerMessage(name) };
+    }
     const begun = await this.oauth.begin(cfg);
     if (!('authorized' in begun)) return begun;
     this.needsAuth.delete(name);
     await this.openExternal(cfg);
     await this.refresh();
-    if (!this.connections.get(name)?.alive) {
+    if (!this.externalConn(name)?.alive) {
       return { error: 'connect_failed', message: this.unreachable(name) };
     }
     return { authorized: true, tools: this.toolsFrom(name) };
@@ -440,7 +586,7 @@ export class ToolHub {
     this.needsAuth.delete(cfg.name);
     await this.openExternal(cfg);
     await this.refresh();
-    if (!this.connections.get(cfg.name)?.alive) {
+    if (!this.externalConn(cfg.name)?.alive) {
       return {
         ok: false,
         error: 'connect_failed',
@@ -536,7 +682,7 @@ export class ToolHub {
     if (this.needsAuth.has(name)) {
       return { ok: false, error: 'needs_auth', message: this.signInAgain(name) };
     }
-    const conn = this.connections.get(name);
+    const conn = this.externalConn(name);
     // No connection object at all is the "never came up" case — a server whose
     // very first connect failed. It gets the same loop as one that dropped,
     // because from the user's side they are the same fault (§11.6).
@@ -545,7 +691,7 @@ export class ToolHub {
       if (this.needsAuth.has(name)) {
         return { ok: false, error: 'needs_auth', message: this.signInAgain(name) };
       }
-      if (!this.connections.has(name)) return { ok: false, message: this.unreachable(name) };
+      if (!this.externalConn(name)) return { ok: false, message: this.unreachable(name) };
       await this.refresh();
       return { ok: true };
     }
@@ -645,6 +791,8 @@ export class ToolHub {
     for (const conn of this.connections.values()) await conn.close();
     this.connections.clear();
     this.external.clear();
+    this.listed.clear();
+    this.refused.clear();
     this.tools = [];
   }
 
@@ -656,7 +804,20 @@ export class ToolHub {
   }
 
   private async openExternal(cfg: McpYaml['servers'][number]): Promise<void> {
-    await this.drop(cfg.name);
+    // Skipped, not retried, and nothing closed: a hand-written entry named
+    // after a built-in must never take the built-in down with it (§35.2.3).
+    if (this.isReservedServerName(cfg.name)) {
+      this.external.set(cfg.name, {
+        name: cfg.name,
+        transport: cfg.transport,
+        connected: false,
+        tools: [],
+        error: RESERVED_SERVER_ERROR,
+      });
+      l.warn({ server: cfg.name }, 'mcp.yaml names a server after a built-in; skipped');
+      return;
+    }
+    if (this.externalConn(cfg.name)) await this.drop(cfg.name);
     try {
       const authProvider = this.oauth.providerFor(cfg);
       const conn = await McpConnection.external(cfg, authProvider);
@@ -705,6 +866,36 @@ export class ToolHub {
       this.scheduleRetry(cfg.name);
     }
   }
+}
+
+/**
+ * Why an external tool may not be registered, or null when it may (§35.2.2–3).
+ * Every argument is lower-cased by the caller. Duplicates between servers are
+ * the caller's question: they depend on order.
+ */
+function refusalOf(
+  name: string,
+  builtin: ReadonlySet<string>,
+  namespaces: ReadonlySet<string>,
+  otherServers: readonly string[],
+): RefusedTool['reason'] | null {
+  if (builtin.has(name)) return 'shadows_builtin';
+  // `__` is the wire's stand-in for the dot (§11.5): a name carrying one
+  // could not be translated back.
+  if (name === 'tools.open' || name.includes('__')) return 'reserved_name';
+  for (const ns of namespaces) if (name.startsWith(`${ns}.`)) return 'reserved_name';
+  for (const server of otherServers) if (name.startsWith(`${server}.`)) return 'reserved_name';
+  return null;
+}
+
+/** Names are compared case-insensitively in every §35.2.2–3 check. */
+function lower(name: string): string {
+  return name.toLowerCase();
+}
+
+/** The one wording for a server named after a built-in (§35.2.3). */
+export function reservedServerMessage(name: string): string {
+  return `${name} is the name of a built-in — pick another name`;
 }
 
 export { SkillLoader };

@@ -30,7 +30,8 @@ import {
   accessForm,
   accessResult,
   matchAccess,
-  patternsToRecord,
+  offered,
+  recordsFor,
 } from './access.js';
 import { runActivation, runDeactivation } from './activate.js';
 import { recordFor, type ActivationContext } from './records.js';
@@ -634,8 +635,12 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           ...(args.description ? { description: args.description } : {}),
         };
         const matched = matchAccess(request, hub.handles(), deps.baseGrants(), deps.grants);
+        // What the user is asked about: the tools not yet reachable, and those
+        // reachable only through an earlier approval, whose level this form
+        // can change (§35.2.4).
+        const asking = offered(matched);
 
-        if (!matched.missing.length) {
+        if (!asking.length) {
           // Nothing to ask for: either it is already reachable, or it does not
           // exist. Both are answers the agent should act on rather than retry.
           if (matched.already.length) {
@@ -660,7 +665,11 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           };
         }
 
-        const form = accessForm(request, matched.missing);
+        const form = accessForm(
+          request,
+          asking,
+          new Map(matched.regrant.map((r) => [r.handle, r.level])),
+        );
         const outcome = await deps.forms.request({
           runId: ctx.runId,
           conversationId: ctx.conversationId,
@@ -680,10 +689,12 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
         const level = LEVEL_CHOICES[String(outcome.values.decision ?? '')];
         if (!level) return accessResult(outcome, matched, null);
 
-        const patterns = patternsToRecord(request, matched.missing);
-        const source = [...new Set(matched.missing.map((t) => t.source))].join(', ');
+        // One record per concrete tool, with its source (§35.2.4); a tool
+        // already recorded has its record replaced, which is the level change.
+        const records = recordsFor(asking, level, args.reason);
+        const patterns = records.map((r) => r.pattern);
         const recorded = deps.grants.add(
-          patterns.map((pattern) => ({ pattern, level, reason: args.reason, source })),
+          records,
           `setup: grant ${patterns.join(', ')} to chat`,
         );
         // The user said yes, but the file that would carry it does not load:
@@ -693,7 +704,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
         return accessResult(outcome, matched, {
           level,
           patterns,
-          callable: matched.missing.map((t) => t.name),
+          callable: patterns,
         });
       },
     },
@@ -720,8 +731,18 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
          * stops the agent reading a manual for instruments it cannot reach — and
          * points it at setup.request_access instead of at the user.
          */
-        const callable = (tools: string[]) =>
-          tools.filter((t) => deps.grants.covers(base, t) !== null);
+        const handles = hub?.handles() ?? [];
+        // By the server's own listing, never by `source` alone: a hand-written
+        // entry named after a built-in shares its name, not its tools (§35.2.3).
+        const callable = (server: { name: string; tools: string[] }) =>
+          handles
+            .filter(
+              (t) =>
+                t.source === server.name &&
+                server.tools.includes(t.name) &&
+                deps.grants.covers(base, t) !== null,
+            )
+            .map((t) => t.name);
         const stale = staleEndpoints(deps.config.modelsOrNull().models?.endpoints ?? []);
 
         return {
@@ -745,7 +766,10 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
               connected: s.connected,
               tools: s.tools,
               /** Of those, the ones you may actually call. */
-              granted: callable(s.tools),
+              granted: callable(s),
+              // Served, but not registered (§35.2.2): a built-in's name, a
+              // reserved one, or another server's that came first.
+              ...(s.refused_tools?.length ? { refused_tools: s.refused_tools } : {}),
               ...(s.error ? { error: s.error } : {}),
               // A dropped server's tools stay listed on purpose (§11.6) — so
               // say when it will be tried again, or "connected: false" reads
@@ -756,9 +780,9 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
               ...(s.needs_auth ? { needs_auth: true } : {}),
             })) ?? [],
           /** Everything in the process you cannot call yet, whatever serves it. */
-          ungranted_tools: (hub?.handles() ?? [])
-            .map((t) => t.name)
-            .filter((t) => deps.grants.covers(base, t) === null),
+          ungranted_tools: handles
+            .filter((t) => deps.grants.covers(base, t) === null)
+            .map((t) => t.name),
           /**
            * Endpoints whose capability tags were measured against a different
            * model than they now name (§10.2) — reported only when true, and as

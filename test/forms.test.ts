@@ -615,7 +615,9 @@ describe('the same abandonment treatment on every other form-raising setup.* too
     await abandonOpenForm(client);
 
     expect(fs.existsSync(path.join(h.dataDir, 'config', 'grants.yaml'))).toBe(false);
-    expect(h.service.grants.covers(h.service.chatGrants(), 'clock.now')).toBeNull();
+    expect(
+      h.service.grants.covers(h.service.chatGrants(), h.service.tools.get('clock.now')!),
+    ).toBeNull();
   });
 
   it('setup.activate activates nothing', async () => {

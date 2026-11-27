@@ -730,7 +730,7 @@ describe('"turn on the office lights" (§21 exit criteria)', () => {
     const unpaged = JSON.stringify(
       h.service.tools
         .handles()
-        .filter((t) => h.service.grants.covers(h.service.chatGrants(), t.name))
+        .filter((t) => h.service.grants.covers(h.service.chatGrants(), t))
         .map((t) => ({
           type: 'function',
           function: { name: t.name, description: t.description, parameters: t.inputSchema },
@@ -1115,7 +1115,7 @@ describe('prompt and schema economics (§21.3, §21.4)', () => {
     const everything = JSON.stringify(
       h.service.tools
         .handles()
-        .filter((t) => h.service.grants.covers(h.service.chatGrants(), t.name))
+        .filter((t) => h.service.grants.covers(h.service.chatGrants(), t))
         .map((t) => ({
           name: t.name,
           description: t.description,

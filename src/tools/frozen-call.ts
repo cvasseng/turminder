@@ -36,6 +36,18 @@ export interface FrozenCallDeps {
   priorArgs?: (tool: string) => Record<string, unknown> | null;
 }
 
+/**
+ * Was this tool available to the run doing the freezing? Answered by the run's
+ * own dispatcher, never re-derived: its `granted()` is what `grantMatches`
+ * (§35.2.1) let through, and the hub registers each name once (§35.2.2), so a
+ * name stands for one `(source, name)`. Shared by embed bindings and watchers
+ * so the check has one copy. Null fails closed: the grant set of nothing is
+ * nothing.
+ */
+export function grantedToRun(tool: string, grants: RunGrantView | null): boolean {
+  return (grants?.granted() ?? []).includes(tool);
+}
+
 /** Validate and resolve one frozen call, or say exactly why not. */
 export function resolveFrozenCall(
   request: FrozenCallRequest,
@@ -79,7 +91,7 @@ export function resolveFrozenCall(
       tool: request.tool,
     };
   }
-  if (!new Set(deps.grants?.granted() ?? []).has(request.tool)) {
+  if (!grantedToRun(request.tool, deps.grants)) {
     return {
       error: 'not_granted',
       message: `${where}${request.tool} is not something this run may call, so it cannot be frozen`,

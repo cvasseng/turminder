@@ -4,7 +4,7 @@ import matter from 'gray-matter';
 import { z } from 'zod';
 import { parseFrontmatter, type Config } from '../../core/config.js';
 import type { DataHome } from '../../core/datadir.js';
-import { globMatchAny } from '../../core/glob.js';
+import { grantsCover } from '../grants.js';
 import { log } from '../../core/logger.js';
 import type { FieldSpec, FormBroker } from '../../chat/forms.js';
 import type { ModelRouter } from '../../model/router.js';
@@ -148,6 +148,7 @@ function resolveTools(
   }
   const names = new Set([
     ...matched.missing.map((t) => t.name),
+    ...matched.regrant.map((r) => r.handle.name),
     ...matched.already.map((t) => t.name),
   ]);
   const handles = available
@@ -155,9 +156,7 @@ function resolveTools(
     .sort((a, b) => a.name.localeCompare(b.name));
   return {
     handles,
-    confirm: new Set(
-      handles.filter((t) => globMatchAny(confirmPatterns, t.name)).map((t) => t.name),
-    ),
+    confirm: new Set(handles.filter((t) => grantsCover(confirmPatterns, t)).map((t) => t.name)),
   };
 }
 
@@ -509,7 +508,7 @@ export function handlerTools(deps: HandlerToolsDeps): ToolDefinition[] {
           resolved = {
             handles: r.handles,
             confirm: new Set(
-              r.handles.filter((t) => globMatchAny(confirmPrefill, t.name)).map((t) => t.name),
+              r.handles.filter((t) => grantsCover(confirmPrefill, t)).map((t) => t.name),
             ),
           };
           const tools = resolved.handles

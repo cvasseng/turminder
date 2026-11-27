@@ -11,7 +11,7 @@ import {
   LEVEL_CHOICES,
   accessForm,
   matchAccess,
-  patternsToRecord,
+  recordsFor,
 } from '../src/tools/integrations/setup/access.js';
 import type { ToolHandle } from '../src/tools/types.js';
 import {
@@ -57,8 +57,8 @@ describe('the runtime grant store (App. F.7)', () => {
       tools: ['memory.*', 'github.*'],
       confirm: ['memory.forget'],
     });
-    expect(e.grants.covers(base, 'github.create_issue')).toBe('tools');
-    expect(e.grants.covers(base, 'gitlab.create_issue')).toBeNull();
+    expect(e.grants.covers(base, handle('github.create_issue', 'github'))).toBe('tools');
+    expect(e.grants.covers(base, handle('gitlab.create_issue', 'gitlab'))).toBeNull();
     e.cleanup();
   });
 
@@ -240,22 +240,16 @@ describe('working out what a request amounts to', () => {
     // Each tool named, with one sentence of what it does.
     expect(form.description).toContain('• github.create_issue — Open an issue.');
     expect(form.description).toContain('• github.list_issues');
-    // And a choice of level, defaulting to the usable one.
+    // And a choice of level, defaulting to the cautious one (§35.2.4).
     expect(form.fields[0]!.options).toEqual(Object.keys(LEVEL_CHOICES));
-    expect(LEVEL_CHOICES[form.fields[0]!.value as string]).toBe('tools');
+    expect(LEVEL_CHOICES[form.fields[0]!.value as string]).toBe('confirm');
   });
 
-  it('records the pattern the agent asked for, not every matched name', () => {
-    expect(
-      patternsToRecord({ patterns: ['github.*'], reason: 'x' }, available.slice(0, 2)),
-    ).toEqual(['github.*']);
-    // A pattern that matched nothing is not recorded as a grant.
-    expect(
-      patternsToRecord(
-        { patterns: ['github.*', 'nope.*'], reason: 'x' },
-        available.slice(0, 1),
-      ),
-    ).toEqual(['github.*']);
+  it('records one concrete tool per record, with its source — never the glob (§35.2.4)', () => {
+    expect(recordsFor(available.slice(0, 2), 'tools', 'x')).toEqual([
+      { pattern: 'github.create_issue', level: 'tools', reason: 'x', source: 'github' },
+      { pattern: 'github.list_issues', level: 'tools', reason: 'x', source: 'github' },
+    ]);
   });
 });
 
@@ -283,7 +277,9 @@ describe('setup.request_access, end to end', () => {
     await drain(h);
     const offered = offeredTools(h);
     expect(offered).not.toContain('clock.now');
-    expect(h.service.grants.covers(h.service.chatGrants(), 'clock.now')).toBeNull();
+    expect(
+      h.service.grants.covers(h.service.chatGrants(), h.service.tools.get('clock.now')!),
+    ).toBeNull();
   });
 
   it('asks, is approved, and the tool is callable on the next turn of the same run', async () => {
@@ -340,15 +336,16 @@ describe('setup.request_access, end to end', () => {
     const doc = YAML.parse(
       fs.readFileSync(path.join(h.dataDir, 'config', 'grants.yaml'), 'utf8'),
     );
-    expect(doc.grants).toEqual([
-      {
-        pattern: 'clock.*',
+    // The glob was expanded at approval and never written (§35.2.4).
+    expect(doc.grants).toEqual(
+      ['clock.now', 'clock.set_alarm'].map((pattern) => ({
+        pattern,
         level: 'tools',
         granted_at: expect.any(String),
         reason: 'telling you the time from the clock server',
         source: 'clock',
-      },
-    ]);
+      })),
+    );
   });
 
   it('takes no for an answer', async () => {
@@ -382,7 +379,9 @@ describe('setup.request_access, end to end', () => {
     expect(call.result_excerpt).toContain('cancelled');
     expect(fs.existsSync(path.join(h.dataDir, 'config', 'grants.yaml'))).toBe(false);
     expect(h.service.tools.get('clock.now')).not.toBeNull();
-    expect(h.service.grants.covers(h.service.chatGrants(), 'clock.now')).toBeNull();
+    expect(
+      h.service.grants.covers(h.service.chatGrants(), h.service.tools.get('clock.now')!),
+    ).toBeNull();
   });
 
   it('an approval over an unreadable grants.yaml records nothing and says so (§35.1.2)', async () => {
@@ -423,7 +422,9 @@ describe('setup.request_access, end to end', () => {
     expect(call.result_excerpt).toContain('not valid YAML');
     expect(call.result_excerpt).not.toContain('"granted":true');
     expect(fs.readFileSync(grantsFile, 'utf8')).toBe(broken);
-    expect(h.service.grants.covers(h.service.chatGrants(), 'clock.now')).toBeNull();
+    expect(
+      h.service.grants.covers(h.service.chatGrants(), h.service.tools.get('clock.now')!),
+    ).toBeNull();
   });
 
   it('does not raise a form for tools it can already call, or ones that do not exist', async () => {

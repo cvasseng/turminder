@@ -1,9 +1,8 @@
 import { log } from '../../../core/logger.js';
 import type { GrantLevel } from '../../../core/config-schemas.js';
-import { globMatch } from '../../../core/glob.js';
 import type { FieldSpec, FormOutcome } from '../../../chat/forms.js';
 import type { Grants } from '../../dispatcher.js';
-import type { GrantStore } from '../../grants.js';
+import { grantMatches, grantsCover, type GrantInput, type GrantStore } from '../../grants.js';
 import type { ToolHandle } from '../../types.js';
 
 const l = log('tool:setup');
@@ -12,6 +11,15 @@ const l = log('tool:setup');
 export const LEVEL_CHOICES: Record<string, GrantLevel> = {
   'Yes — let it use these on its own': 'tools',
   'Yes, but ask me before each call': 'confirm',
+};
+
+/** *Ask me each time* — the form's default (§35.2.4). */
+const CONFIRM_CHOICE = 'Yes, but ask me before each call';
+
+/** How a tool's current level reads in the form's listing. */
+const LEVEL_LABEL: Record<GrantLevel, string> = {
+  tools: 'on its own',
+  confirm: 'asks first',
 };
 
 export interface AccessRequest {
@@ -26,7 +34,13 @@ export interface AccessRequest {
 export interface MatchedAccess {
   /** Tools that exist, are not yet reachable, and match what was asked for. */
   missing: ToolHandle[];
-  /** Tools that match and are already reachable — nothing to do for these. */
+  /**
+   * Tools that match and are reachable only through `grants.yaml`, with the
+   * level they have now. Offered again rather than refused (§35.2.4): the
+   * form is how a level is changed, and the submit replaces their records.
+   */
+  regrant: { handle: ToolHandle; level: GrantLevel }[];
+  /** Tools reachable through the configured grant — nothing to do for these. */
   already: { name: string; level: GrantLevel }[];
   /** Patterns that matched nothing at all in this process. */
   unmatched: string[];
@@ -36,6 +50,10 @@ export interface MatchedAccess {
  * Work out what a request actually amounts to. A tool that does not exist
  * cannot be granted, and saying so is the difference between the agent trying
  * something else and the agent asking again forever.
+ *
+ * Patterns resolve with `grantMatches` (§35.2.1), the matcher the dispatcher
+ * enforces with — so `["<server>.*"]`, the form every install hint uses,
+ * names exactly that server's tools, whatever bare names it gives them.
  */
 export function matchAccess(
   request: AccessRequest,
@@ -43,28 +61,47 @@ export function matchAccess(
   base: Grants,
   grants: GrantStore,
 ): MatchedAccess {
-  const missing = new Map<string, ToolHandle>();
+  const missing = new Map<ToolHandle, ToolHandle>();
+  const regrant = new Map<ToolHandle, GrantLevel>();
   const already: { name: string; level: GrantLevel }[] = [];
   const unmatched: string[] = [];
 
   for (const pattern of request.patterns) {
-    const hits = available.filter((t) => globMatch(pattern, t.name));
+    const hits = available.filter((t) => grantMatches(pattern, undefined, t));
     if (!hits.length) {
       unmatched.push(pattern);
       continue;
     }
     for (const handle of hits) {
-      const covered = grants.covers(base, handle.name);
-      if (covered) {
+      // The configured grant is the user's settings file, not a record this
+      // form can rewrite: a tool it covers is simply already there.
+      const configured = grantsCover(base.confirm, handle)
+        ? 'confirm'
+        : grantsCover(base.tools, handle)
+          ? 'tools'
+          : null;
+      if (configured) {
         if (!already.some((a) => a.name === handle.name)) {
-          already.push({ name: handle.name, level: covered });
+          already.push({ name: handle.name, level: configured });
         }
         continue;
       }
-      missing.set(handle.name, handle);
+      const recorded = grants.covers({}, handle);
+      if (recorded) regrant.set(handle, recorded);
+      else missing.set(handle, handle);
     }
   }
-  return { missing: [...missing.values()], already, unmatched };
+  return {
+    missing: [...missing.values()],
+    regrant: [...regrant].map(([handle, level]) => ({ handle, level })),
+    already,
+    unmatched,
+  };
+}
+
+/** Everything the form offers: what is missing, then what changes level. */
+export function offered(matched: MatchedAccess): ToolHandle[] {
+  return [...matched.missing, ...matched.regrant.map((r) => r.handle)];
 }
 
 /**
@@ -76,6 +113,7 @@ export function matchAccess(
 export function accessForm(
   request: AccessRequest,
   missing: ToolHandle[],
+  current: ReadonlyMap<ToolHandle, GrantLevel> = new Map(),
 ): {
   title: string;
   description: string;
@@ -88,7 +126,11 @@ export function accessForm(
       : `${missing.length} tools from ${sources.length} sources`;
 
   const listing = missing
-    .map((t) => `• ${t.name} — ${firstSentence(t.description)}`)
+    .map((t) => {
+      const level = current.get(t);
+      const now = level ? ` (now: ${LEVEL_LABEL[level]})` : '';
+      return `• ${t.name}${now} — ${firstSentence(t.description)}`;
+    })
     .join('\n');
 
   return {
@@ -103,7 +145,9 @@ export function accessForm(
         label: 'Enable these tools',
         type: 'select',
         options: Object.keys(LEVEL_CHOICES),
-        value: Object.keys(LEVEL_CHOICES)[0]!,
+        // The cautious answer is the default (§35.2.4): a form submitted
+        // without reading it should not hand over unattended use.
+        value: CONFIRM_CHOICE,
       },
     ],
   };
@@ -118,18 +162,18 @@ function firstSentence(text: string): string {
 }
 
 /**
- * Narrow the granted patterns to what was actually approved. Asking for
- * `github.*` when six of sixteen tools were already reachable still grants
- * `github.*` — the user saw the whole list and said yes to it — but a request
- * that named tools one by one is recorded that way, so the file reads as what
- * happened.
+ * What an approval writes (§35.2.4): one record per concrete tool the user
+ * saw, with its `source`. Globs are expanded here and never written, as
+ * handler approval already does — `github.*` approved today must not grow to
+ * cover a tool the server adds next month, and a bare name with its source is
+ * the only record that cannot reach another server's tool of the same name.
  */
-export function patternsToRecord(request: AccessRequest, missing: ToolHandle[]): string[] {
-  const named = new Set(missing.map((t) => t.name));
-  const useful = request.patterns.filter((p) => missing.some((t) => globMatch(p, t.name)));
-  // Prefer the agent's own patterns; fall back to exact names if it asked for
-  // something broad that only partly matched.
-  return useful.length ? [...new Set(useful)] : [...named];
+export function recordsFor(
+  tools: readonly ToolHandle[],
+  level: GrantLevel,
+  reason: string,
+): GrantInput[] {
+  return tools.map((t) => ({ pattern: t.name, level, reason, source: t.source }));
 }
 
 export function accessResult(

@@ -1,19 +1,19 @@
 import { jsonSchema, tool, type ToolSet } from 'ai';
-import { globMatchAny } from '../core/glob.js';
 import { errMessage } from '../core/errors.js';
 import { log } from '../core/logger.js';
 import { effectPhrase, fallbackEffect } from '../core/markers.js';
 import type { DispatchCall, DispatchResult, ToolDispatcher } from '../model/dispatcher.js';
+import { grantsCover, type GrantPattern } from './grants.js';
 import { redactTraceArgs } from './redact.js';
 import type { ToolContext, ToolHandle } from './types.js';
 
 const l = log('tools');
 
 export interface Grants {
-  /** Glob patterns whose tools auto-execute. */
-  tools?: readonly string[];
-  /** Glob patterns whose tools are visible but human-gated (App. F.7). */
-  confirm?: readonly string[];
+  /** Patterns whose tools auto-execute, matched by `grantMatches` (§35.2.1). */
+  tools?: readonly GrantPattern[];
+  /** Patterns whose tools are visible but human-gated (App. F.7). */
+  confirm?: readonly GrantPattern[];
 }
 
 /**
@@ -66,7 +66,7 @@ export class GrantedDispatcher implements ToolDispatcher {
    * Split what is available into auto and human-gated. Recomputed per call
    * rather than cached: it is a handful of glob matches, and a stale grant is
    * either a capability the user revoked and still has, or one they approved
-   * and cannot use.
+   * and cannot use. Every match goes through `grantMatches` (§35.2.1).
    */
   private resolve(): { auto: ToolHandle[]; gated: ToolHandle[] } {
     const available = read(this.available);
@@ -75,10 +75,11 @@ export class GrantedDispatcher implements ToolDispatcher {
     // more specific than the broad glob that also swept it up, so
     // `tools: [calendar.*]` + `confirm: [calendar.delete_event]` means what it
     // looks like it means.
-    const gated = available.filter((t) => globMatchAny(grants.confirm ?? [], t.name));
-    const auto = available.filter(
-      (t) => globMatchAny(grants.tools ?? [], t.name) && !gated.includes(t),
-    );
+    // Matched on identity, not name alone (§35.2.1): an external tool is
+    // reached through its server's name or its exact bare name, never by a
+    // bundled glob that happens to fit.
+    const gated = available.filter((t) => grantsCover(grants.confirm, t));
+    const auto = available.filter((t) => grantsCover(grants.tools, t) && !gated.includes(t));
     return { auto, gated };
   }
 
