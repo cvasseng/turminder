@@ -1,9 +1,11 @@
 import type { Command } from 'commander';
 import { bootstrap } from '../app.js';
 import { UserFacingError } from '../core/errors.js';
-import { globMatchAny } from '../core/glob.js';
 import { HandlerLoader } from '../exec/handlers.js';
+import { ONBOARDING_GRANTS } from '../chat/executor.js';
 import { Service } from '../service.js';
+import type { Grants } from '../tools/dispatcher.js';
+import { grantsCover, type GrantPattern, type GrantSubject } from '../tools/grants.js';
 import { globalOpts } from './common.js';
 
 const out = (s: string) => process.stdout.write(`${s}\n`);
@@ -31,11 +33,26 @@ function definitionChars(handle: {
 /** Roughly what a tokenizer makes of it. Signal, not billing. */
 const approxTokens = (chars: number) => Math.round(chars / 4);
 
-function grantFor(name: string, tools: readonly string[], confirm: readonly string[]): Grant {
-  // `confirm` wins over `tools` — same precedence as the dispatcher.
-  if (globMatchAny(confirm, name)) return 'confirm';
-  if (globMatchAny(tools, name)) return 'auto';
+/**
+ * The dispatcher's answer for one tool, from the same matcher (§35.2.1): an
+ * external tool is reached only through its server's name or a `grants.yaml`
+ * record for that server, so a bare-name glob here would report `*` as
+ * granting tools the dispatcher refuses. `confirm` wins over `tools`, the same
+ * precedence the dispatcher applies.
+ */
+export function grantFor(tool: GrantSubject, grants: Grants): Grant {
+  if (grantsCover(grants.confirm, tool)) return 'confirm';
+  if (grantsCover(grants.tools, tool)) return 'auto';
   return 'none';
+}
+
+/** A grant entry as a person reads it: a record shows the server it is for. */
+function showPattern(p: GrantPattern): string {
+  return typeof p === 'string'
+    ? p
+    : p.source !== undefined
+      ? `${p.pattern} <${p.source}>`
+      : p.pattern;
 }
 
 /**
@@ -65,14 +82,17 @@ export function registerToolsCommand(program: Command): void {
         const who = opts.for ?? 'chat';
         const settings = app.config.settings;
 
-        let granted: readonly string[];
-        let confirmed: readonly string[];
+        let grants: Grants;
         if (who === 'chat') {
-          granted = settings.chatTools;
-          confirmed = settings.chatConfirm;
+          // What a chat run actually gets: the configured set plus every
+          // `grants.yaml` record (F.7), exactly as the executor merges them.
+          grants = service.grants.merged({
+            tools: settings.chatTools,
+            confirm: settings.chatConfirm,
+          });
         } else if (who === 'onboarding') {
-          granted = ['config.read', 'config.write'];
-          confirmed = [];
+          // The executor's own constant, so the two cannot drift apart again.
+          grants = { tools: [...ONBOARDING_GRANTS], confirm: [] };
         } else {
           const handler = new HandlerLoader(app.home).get(who);
           if (!handler) {
@@ -82,15 +102,16 @@ export function registerToolsCommand(program: Command): void {
               'use --for chat, --for onboarding, or a handler name from `turminder handlers list`',
             );
           }
-          granted = handler.frontmatter.tools;
-          confirmed = handler.frontmatter.confirm;
+          grants = { tools: handler.frontmatter.tools, confirm: handler.frontmatter.confirm };
         }
+        const granted = grants.tools ?? [];
+        const confirmed = grants.confirm ?? [];
 
         const rows = service.tools.handles().map((handle) => ({
           name: handle.name,
           tier: handle.tier,
           source: handle.source,
-          grant: grantFor(handle.name, granted, confirmed),
+          grant: grantFor(handle, grants),
           chars: definitionChars(handle),
         }));
 
@@ -107,8 +128,10 @@ export function registerToolsCommand(program: Command): void {
 
         if (opts.size) return printSizes(rows, who, settings.chatCoreNamespaces);
 
-        out(`grants for ${who}: tools=[${granted.join(', ')}]`);
-        if (confirmed.length) out(`                confirm=[${confirmed.join(', ')}]`);
+        out(`grants for ${who}: tools=[${granted.map(showPattern).join(', ')}]`);
+        if (confirmed.length) {
+          out(`                confirm=[${confirmed.map(showPattern).join(', ')}]`);
+        }
         out('');
         const mark = { auto: 'yes    ', confirm: 'approve', none: 'no     ' } as const;
         for (const row of rows.sort((a, b) => a.name.localeCompare(b.name))) {

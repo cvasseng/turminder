@@ -3,10 +3,10 @@ import path from 'node:path';
 import matter from 'gray-matter';
 import YAML from 'yaml';
 import type { z } from 'zod';
-import { ConfigError } from './errors.js';
+import { ConfigError, errMessage } from './errors.js';
 import type { DataHome } from './datadir.js';
 import { SystoolRegistry } from './systools.js';
-import { SecretStore } from './secret-store/index.js';
+import { SecretStore, type BackendName } from './secret-store/index.js';
 import { log } from './logger.js';
 import {
   ChannelsYamlSchema,
@@ -71,6 +71,138 @@ export function writeGrants(home: DataHome, doc: GrantsYaml, message: string): v
   fs.writeFileSync(file, `${GRANTS_HEADER}${YAML.stringify(doc)}`, 'utf8');
   home.git.commit(message, ['config/grants.yaml']);
   l.info({ patterns: doc.grants.map((g) => g.pattern) }, 'grants written');
+}
+
+export type SecretsBackendChange =
+  | { backend: BackendName; from: BackendName; moved: string[]; warning?: string }
+  | { error: string; message: string };
+
+/**
+ * Move the secret store to `to` and pin the choice (§27.1) — the one path
+ * behind both `turminder secrets migrate` and `setup.secrets_backend` (F.9).
+ *
+ * The order is what keeps the values from being stranded: the settings file
+ * is read and the pinned text prepared before anything moves (a file that
+ * cannot be rewritten refuses with nothing moved); then the store copies and
+ * verifies; then the pin is written; and only then is the source removed. A
+ * pin that cannot be written leaves the source in charge (`pin_failed`).
+ *
+ * Choosing the backend already in use on an unpinned install is "nothing to
+ * move, pin it": without that, onboarding could never record `plain`, which
+ * §27.1 allows. Only an install already pinned to `to` gets `same_backend`.
+ * The pin is written here rather than through `config.write`, which may not
+ * touch the `secrets` block (§35.1). The reload at the end is what makes a
+ * running service resolve the new backend at once.
+ */
+export function changeSecretsBackend(
+  config: Config,
+  to: BackendName,
+  /** Test seam: how the temporary file holding the pin is written. */
+  opts: { writeFile?: (file: string, text: string) => void } = {},
+): SecretsBackendChange {
+  // First, before even asking the store which backend is in use: that answer
+  // comes from this same file, and a file that cannot be read must refuse
+  // here, with nothing moved, rather than throw from deeper down.
+  const file = config.home.path('config', 'turminder.yaml');
+  const prepared = pinnedSettings(file, to);
+  if ('error' in prepared) return prepared;
+  const store = config.secretStore;
+  const from = store.name;
+  if (from === to && store.pinned) {
+    return { error: 'same_backend', message: `already using ${to}` };
+  }
+
+  const writeFile =
+    opts.writeFile ?? ((f: string, text: string) => fs.writeFileSync(f, text, 'utf8'));
+  // Temp file + rename, never an in-place write (as tokens.ts and the setup
+  // writers do): `writeFileSync` truncates first, so a full disk partway
+  // through would leave an empty file — which parses as `auto`, and the next
+  // start would read an empty store.
+  const tmp = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.tmp-${process.pid}-${Date.now()}`,
+  );
+  // Record the choice, rather than leaving it as homework: an unpinned
+  // backend is one a restart silently forgets (§27.1).
+  const pin = (): { ok: true } | { error: string; message: string } => {
+    try {
+      writeFile(tmp, prepared.text);
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      // The cleanup must not turn `pin_failed` into a throw: on a read-only
+      // or permission-denied directory the removal fails too, and the caller
+      // still has to be told where the secrets are (§27.1).
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // A stray temp file is settings text nothing reads.
+      }
+      return {
+        error: 'pin_failed',
+        message: `could not write secrets.backend to config/turminder.yaml: ${errMessage(e)}`,
+      };
+    }
+    config.home.git.commit(`config: secrets backend ${to}`, ['config/turminder.yaml']);
+    return { ok: true };
+  };
+
+  let moved: string[] = [];
+  let warning: string | undefined;
+  if (from !== to) {
+    const result = store.migrate(to, { beforePurge: pin });
+    if ('error' in result) return result;
+    moved = result.moved;
+    warning = result.warning;
+  } else {
+    const pinned = pin();
+    if ('error' in pinned) {
+      return {
+        ...pinned,
+        message: `${pinned.message}; nothing moved, ${from} is still in charge`,
+      };
+    }
+  }
+  config.reload();
+  return { backend: to, from, moved, ...(warning ? { warning } : {}) };
+}
+
+/**
+ * The settings file with `secrets.backend` pinned, leaving everything else
+ * alone — prepared before any secret moves, so a file that cannot be
+ * rewritten refuses up front. YAML round-tripping loses comments, which is
+ * the same trade the rest of the config writers make (G.1).
+ */
+function pinnedSettings(
+  file: string,
+  backend: BackendName,
+): { text: string } | { error: 'settings_unreadable'; message: string } {
+  const isMap = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
+  let doc: unknown;
+  try {
+    doc = YAML.parse(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '') ?? {};
+  } catch (e) {
+    return {
+      error: 'settings_unreadable',
+      message: `config/turminder.yaml does not parse (${errMessage(e)}); fix it first — nothing was moved`,
+    };
+  }
+  if (!isMap(doc)) {
+    return {
+      error: 'settings_unreadable',
+      message:
+        'config/turminder.yaml is not a mapping of settings; fix it first — nothing was moved',
+    };
+  }
+  const secrets = doc.secrets ?? {};
+  if (!isMap(secrets)) {
+    return {
+      error: 'settings_unreadable',
+      message:
+        'the secrets setting in config/turminder.yaml is not a mapping; fix it first — nothing was moved',
+    };
+  }
+  return { text: YAML.stringify({ ...doc, secrets: { ...secrets, backend } }) };
 }
 
 /**

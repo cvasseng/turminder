@@ -210,7 +210,18 @@ export class SecretStore {
    */
   migrate(
     to: BackendName,
-  ): { moved: string[]; from: BackendName } | { error: string; message: string } {
+    opts: {
+      /**
+       * Runs after the copy is verified and before the source is removed —
+       * where the choice gets pinned (§27.1). A refusal keeps the source, so
+       * a pin that cannot be written never strands the values in a backend
+       * the next start will not look in.
+       */
+      beforePurge?: () => { ok: true } | { error: string; message: string };
+    } = {},
+  ):
+    | { moved: string[]; from: BackendName; warning?: string }
+    | { error: string; message: string } {
     const from = this.name;
     if (to === from) return { error: 'same_backend', message: `already using ${to}` };
     const source = this.backend();
@@ -232,10 +243,46 @@ export class SecretStore {
         message: `${to} did not read back ${missing.length} value(s); the source was left untouched`,
       };
     }
-    source.purge();
+    const pinned = opts.beforePurge?.() ?? { ok: true };
+    if ('error' in pinned) {
+      // The source is complete and still the one the settings point at. The
+      // copy just written stays: a cleanup that silently failed (a vault can
+      // swallow a refused delete) would make any "removed" claim a lie, and a
+      // second copy under a backend not in charge is harmless and overwritten
+      // by the next attempt (§27.1).
+      return {
+        error: 'pin_failed',
+        message:
+          `${pinned.message}; the secrets are now in both ${from} and ${to}, ` +
+          `and ${from} is still in charge` +
+          // The second copy is readable by anything running as the user when
+          // it is the plain file; say so rather than leave it to be found.
+          (to === 'plain' ? ' — the copy in plain is plaintext, remove it by hand' : ''),
+      };
+    }
+    // Pinned already, so the target is in charge and every value is in it.
+    // A source that will not be removed is a stale copy — recoverable, but in
+    // the `plain` case a plaintext copy of everything the user believes is
+    // gone, so it is reported to the caller, never only logged. Judged by
+    // reading the source back, not by the purge's silence: a vault may
+    // swallow a failed delete (§27.1).
+    let failure: string | null = null;
+    try {
+      source.purge();
+      if (Object.keys(source.load()).length) failure = 'it still reads back after removal';
+    } catch (e) {
+      failure = errMessage(e);
+    }
+    let warning: string | undefined;
+    if (failure !== null) {
+      l.warn({ from, to, err: failure }, 'secrets moved, but the old copy was not removed');
+      warning =
+        `the secrets moved to ${to}, but the old copy in ${from} could not be removed ` +
+        `(${failure}) — ${from} still holds a stale copy, which must be removed by hand`;
+    }
     this.reload();
     l.info({ from, to, keys: Object.keys(map).length }, 'secret store migrated');
-    return { moved: Object.keys(map).sort(), from };
+    return { moved: Object.keys(map).sort(), from, ...(warning ? { warning } : {}) };
   }
 
   /**

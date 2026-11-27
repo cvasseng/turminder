@@ -473,7 +473,12 @@ describe('onboarding (plan §3c)', () => {
     h.service.chat.send({ text: 'hello' });
     await drain(h);
     const tools = offeredTools(h);
-    expect(tools.sort()).toEqual(['config.read', 'config.write', 'setup.token_create']);
+    expect(tools.sort()).toEqual([
+      'config.read',
+      'config.write',
+      'setup.secrets_backend',
+      'setup.token_create',
+    ]);
   });
 
   it('refuses to write outside the allowed roots', async () => {

@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { afterEach, describe, expect, it } from 'vitest';
+import { Command } from 'commander';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import YAML from 'yaml';
 import { bootstrap, type App } from '../src/app.js';
-import { Config } from '../src/core/config.js';
+import { Config, changeSecretsBackend } from '../src/core/config.js';
+import { registerSecretsCommand } from '../src/cli/secrets.js';
 import { openDataHome, type DataHome } from '../src/core/datadir.js';
 import { SecretStore, type KernelKeys, type Keyring } from '../src/core/secret-store/index.js';
 import { SystoolRegistry } from '../src/core/systools.js';
@@ -483,5 +485,244 @@ describe('totality: no secret-bearing file survives (§27)', () => {
       'search:\n  searxng_url: "${secret:SEARX}"\n',
     );
     expect(new Config(e.home).settings.searxngUrl).toBe('http://searx.example');
+  });
+});
+
+describe('the one pin-and-migrate path (§27.1, F.9)', () => {
+  let e: Env;
+  afterEach(() => e.cleanup());
+
+  /** A real Config over the env, its store swapped for one over the fakes. The
+   *  store reads the same turminder.yaml the Config does, so a pin is obeyed. */
+  function configWithFakes(vault = fakeVault()): Config {
+    const config = new Config(e.home);
+    const settings = () => {
+      const raw = fs.existsSync(e.home.path('config', 'turminder.yaml'))
+        ? (YAML.parse(fs.readFileSync(e.home.path('config', 'turminder.yaml'), 'utf8')) ?? {})
+        : {};
+      return { backend: raw.secrets?.backend ?? 'auto', gpgKey: raw.secrets?.gpg_key ?? null };
+    };
+    (config as unknown as { store: SecretStore }).store = new SecretStore({
+      dir: e.dir,
+      systools: new SystoolRegistry({ run: () => 'gpg (GnuPG) 2.4.0' }),
+      settings,
+      keyring: vault,
+      kernelKeys: KERNEL_KEYS.absent,
+      gpgExec: fakeGpg(),
+    });
+    return config;
+  }
+
+  const commits = () =>
+    spawnSync('git', ['log', '--format=%s'], { cwd: e.home.root, encoding: 'utf8' }).stdout;
+
+  it('moves, pins, commits, and the same Config reads the new backend at once', () => {
+    e = env('secrets:\n  gpg_key: TESTKEY\n');
+    const config = configWithFakes();
+    config.secretStore.merge({ A: 'one', B: 'two' });
+
+    expect(changeSecretsBackend(config, 'gpg')).toEqual({
+      backend: 'gpg',
+      from: 'plain',
+      moved: ['A', 'B'],
+    });
+    const yaml = YAML.parse(fs.readFileSync(e.home.path('config', 'turminder.yaml'), 'utf8'));
+    expect(yaml.secrets).toEqual({ gpg_key: 'TESTKEY', backend: 'gpg' });
+    expect(commits()).toContain('config: secrets backend gpg');
+    expect(fs.existsSync(path.join(e.dir, 'secrets.yaml'))).toBe(false);
+    // Reloaded: no restart between the move and the next read.
+    expect(config.secretStore.name).toBe('gpg');
+    expect(config.secretStore.pinned).toBe(true);
+    expect(config.secretStore.get('A')).toBe('one');
+  });
+
+  it('an unpinned install choosing the backend in use pins it with nothing moved', () => {
+    e = env();
+    const config = configWithFakes();
+    config.secretStore.merge({ A: 'one' });
+    expect(changeSecretsBackend(config, 'plain')).toEqual({
+      backend: 'plain',
+      from: 'plain',
+      moved: [],
+    });
+    expect(config.secretStore.pinned).toBe(true);
+    expect(config.secretStore.get('A')).toBe('one');
+  });
+
+  it('an install already pinned to it gets same_backend, and nothing is written', () => {
+    e = env('secrets:\n  backend: plain\n');
+    const config = configWithFakes();
+    const before = commits();
+    expect(changeSecretsBackend(config, 'plain')).toMatchObject({ error: 'same_backend' });
+    expect(commits()).toBe(before);
+  });
+
+  it('a pin that cannot be written keeps the source in charge and leaves both copies', () => {
+    e = env();
+    const vault = fakeVault();
+    const config = configWithFakes(vault);
+    config.secretStore.merge({ SENTINEL_KEY: 'sentinel-pin-fails-77' });
+
+    const result = changeSecretsBackend(config, 'os', {
+      writeFile: () => {
+        throw Object.assign(new Error('EROFS: read-only file system'), { code: 'EROFS' });
+      },
+    });
+    expect(result).toMatchObject({ error: 'pin_failed' });
+    const message = (result as { message: string }).message;
+    expect(message).toContain('both plain and os');
+    expect(message).toContain('plain is still in charge');
+    expect(message).not.toContain('removed');
+    // The source still holds the value, and so does the target: nothing was
+    // cleaned up behind a claim it could not check (§27.1).
+    expect(fs.readFileSync(path.join(e.dir, 'secrets.yaml'), 'utf8')).toContain(
+      'sentinel-pin-fails-77',
+    );
+    expect([...vault.entries.values()].join()).toContain('sentinel-pin-fails-77');
+    expect(config.secretStore.pinned).toBe(false);
+    expect(config.secretStore.name).toBe('plain');
+    expect(config.secretStore.get('SENTINEL_KEY')).toBe('sentinel-pin-fails-77');
+  });
+
+  it('a write that fails partway leaves turminder.yaml byte-identical', () => {
+    const original =
+      'secrets:\n  gpg_key: TESTKEY\n# hand-written comment\nbind: 127.0.0.1:0\n';
+    e = env(original);
+    const config = configWithFakes();
+    config.secretStore.merge({ A: 'one' });
+    const result = changeSecretsBackend(config, 'gpg', {
+      // Half the text lands, then the disk fills: the in-place write this
+      // replaced would have left a truncated settings file.
+      writeFile: (file, text) => {
+        fs.writeFileSync(file, text.slice(0, 5));
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      },
+    });
+    expect(result).toMatchObject({ error: 'pin_failed' });
+    expect(fs.readFileSync(e.home.path('config', 'turminder.yaml'), 'utf8')).toBe(original);
+    // And no temporary file is left lying beside it.
+    expect(fs.readdirSync(e.home.path('config')).filter((f) => f.includes('.tmp-'))).toEqual(
+      [],
+    );
+    expect(fs.readFileSync(path.join(e.dir, 'secrets.yaml'), 'utf8')).toContain('A: one');
+  });
+
+  it('a source whose removal "succeeds" but still reads back is a success that warns', () => {
+    e = env('secrets:\n  backend: os\n');
+    const vault = fakeVault();
+    const config = configWithFakes({
+      ...vault,
+      // Like the native vault: a refused delete is swallowed, not thrown.
+      delete: (service, account) => {
+        if (account === '__probe__') vault.delete(service, account);
+      },
+    });
+    config.secretStore.merge({ A: 'one' });
+
+    const result = changeSecretsBackend(config, 'plain');
+    expect(result).toMatchObject({ backend: 'plain', from: 'os', moved: ['A'] });
+    const warning = (result as { warning?: string }).warning ?? '';
+    expect(warning).toContain('os still holds a stale copy');
+    expect(warning).toContain('still reads back');
+    expect(config.secretStore.name).toBe('plain');
+    expect(config.secretStore.get('A')).toBe('one');
+  });
+
+  for (const [label, text] of [
+    ['does not parse', 'secrets: [unclosed\n'],
+    ['is a scalar', 'just a string\n'],
+    ['has a secrets value that is not a map', 'secrets: plain\n'],
+  ] as const) {
+    it(`refuses with nothing moved when the settings file ${label}`, () => {
+      e = env(text);
+      const vault = fakeVault();
+      const config = configWithFakes(vault);
+      // Written straight to the file: the broken config file is the point.
+      fs.mkdirSync(e.dir, { recursive: true });
+      fs.writeFileSync(path.join(e.dir, 'secrets.yaml'), 'A: one\n');
+      expect(changeSecretsBackend(config, 'os')).toMatchObject({
+        error: 'settings_unreadable',
+      });
+      expect(vault.entries.size).toBe(0);
+      expect(fs.readFileSync(path.join(e.dir, 'secrets.yaml'), 'utf8')).toContain('A: one');
+      expect(fs.readFileSync(e.home.path('config', 'turminder.yaml'), 'utf8')).toBe(text);
+    });
+  }
+
+  it('a source that will not be removed after the pin is a success that warns', () => {
+    e = env('secrets:\n  backend: os\n');
+    const vault = fakeVault();
+    const config = configWithFakes({
+      ...vault,
+      // The probe's own sentinel still goes; the real keys will not.
+      delete: (service, account) => {
+        if (account !== '__probe__') throw new Error('vault locked');
+        vault.delete(service, account);
+      },
+    });
+    config.secretStore.merge({ A: 'one' });
+
+    const result = changeSecretsBackend(config, 'plain');
+    expect(result).toMatchObject({ backend: 'plain', from: 'os', moved: ['A'] });
+    const warning = (result as { warning?: string }).warning ?? '';
+    expect(warning).toContain('os still holds a stale copy');
+    expect(warning).toContain('removed by hand');
+    expect(warning).not.toContain('one');
+    const yaml = YAML.parse(fs.readFileSync(e.home.path('config', 'turminder.yaml'), 'utf8'));
+    expect(yaml.secrets.backend).toBe('plain');
+    expect(config.secretStore.name).toBe('plain');
+    expect(config.secretStore.get('A')).toBe('one');
+  });
+
+  it('a clean move carries no warning', () => {
+    e = env();
+    const config = configWithFakes();
+    config.secretStore.merge({ A: 'one' });
+    expect(changeSecretsBackend(config, 'os')).not.toHaveProperty('warning');
+  });
+
+  it('a refused move pins nothing', () => {
+    e = env();
+    const config = configWithFakes();
+    config.secretStore.merge({ A: 'one' });
+    // gpg without a recipient key is not usable (§27.1).
+    expect(changeSecretsBackend(config, 'gpg')).toMatchObject({ error: 'target_unavailable' });
+    expect(config.secretStore.pinned).toBe(false);
+    expect(fs.readFileSync(path.join(e.dir, 'secrets.yaml'), 'utf8')).toContain('A: one');
+  });
+
+  describe('`turminder secrets migrate`', () => {
+    const run = async (dataDir: string, backend: string) => {
+      const program = new Command().option('--data-dir <path>').exitOverride();
+      registerSecretsCommand(program);
+      await program.parseAsync([
+        'node',
+        'turminder',
+        '--data-dir',
+        dataDir,
+        'secrets',
+        'migrate',
+        backend,
+      ]);
+    };
+
+    it('pins plain on an unpinned install — it used to refuse with same_backend', async () => {
+      const t = tmpDir('turminder-secrets-cli-');
+      const dataDir = path.join(t.dir, 'home');
+      const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      try {
+        await run(dataDir, 'plain');
+        expect(String(out.mock.calls.at(-1)?.[0])).toContain('pinned to plain');
+        const yaml = YAML.parse(
+          fs.readFileSync(path.join(dataDir, 'config', 'turminder.yaml'), 'utf8'),
+        );
+        expect(yaml.secrets.backend).toBe('plain');
+        // Pinned now: the same command again is the one same_backend case left.
+        await expect(run(dataDir, 'plain')).rejects.toMatchObject({ code: 'same_backend' });
+      } finally {
+        out.mockRestore();
+        t.cleanup();
+      }
+    });
   });
 });

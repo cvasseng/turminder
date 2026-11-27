@@ -65,6 +65,9 @@ export const ONBOARDING_GRANTS = [
   // The "want your phone connected?" step (F.7, §24.3). Create-blind, so
   // widening onboarding's grant does not widen what it can see.
   'setup.token_create',
+  // The vault offer (F.7, §27.1): where secrets are kept is chosen once, at
+  // onboarding, on a form only the user answers.
+  'setup.secrets_backend',
 ] as const;
 
 export interface ChatExecutorDeps {

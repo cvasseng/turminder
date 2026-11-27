@@ -289,7 +289,7 @@ describe('tool paging (§21.2)', () => {
 
     const prompt = system(h);
     expect(prompt).toMatch(/^- config: 2 tools — .+ \(closed; open with tools\.open\)$/m);
-    expect(prompt).toContain('- setup: 13 tools —');
+    expect(prompt).toContain('- setup: 14 tools —');
     // A description from the integration manifest, not a list of tool names.
     expect(prompt).toContain('Reading and writing the assistant’s own configuration.');
   });
@@ -587,14 +587,20 @@ describe('tool paging (§21.2)', () => {
     expect(h.service.tools.get('tools.close')).toBeNull();
   });
 
-  it('leaves onboarding unpaged — its whole grant is three tools', async () => {
+  it('leaves onboarding unpaged — its whole grant is four tools', async () => {
     h = await bootService({ onboarded: false, watchFiles: false });
     h.fake.always({ text: 'Hello. What should I call you?' });
     h.service.chat.send({ text: 'hi' });
     await drain(h);
-    // F.7's onboarding grant, verbatim: two config tools and the create-blind
-    // token minter for the "want your phone connected?" step (§24.3).
-    expect(toolNames(h)).toEqual(['config.read', 'config.write', 'setup.token_create']);
+    // F.7's onboarding grant, verbatim: two config tools, the create-blind
+    // token minter for the "want your phone connected?" step (§24.3), and the
+    // vault offer (§27.1).
+    expect(toolNames(h)).toEqual([
+      'config.read',
+      'config.write',
+      'setup.secrets_backend',
+      'setup.token_create',
+    ]);
     expect(system(h)).not.toContain('closed; open with');
   });
 

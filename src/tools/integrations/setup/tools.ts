@@ -36,6 +36,7 @@ import {
 import { runActivation, runDeactivation } from './activate.js';
 import { recordFor, type ActivationContext } from './records.js';
 import { runPrinterWizard } from './printers.js';
+import { runSecretsBackend, secretsBackendEffect } from './secrets-backend.js';
 import { reprobeEndpoint, staleEndpoints } from './reprobe.js';
 import {
   TEMPLATES,
@@ -1486,6 +1487,19 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           return effectFailure(e);
         }
       },
+    },
+    {
+      name: 'setup.secrets_backend',
+      description:
+        'Choose where passwords and keys are kept: the operating system vault, a gpg-encrypted ' +
+        'file, or a plain file. Shows the user a form listing only what this machine can use, ' +
+        'with what each costs, and moves every stored secret to their choice. Use when ' +
+        'onboarding, or when asked to keep secrets more safely.',
+      tier: 'se',
+      awaitsHuman: () => deps.config.settings.formTimeoutS,
+      args: z.strictObject({}),
+      effect: secretsBackendEffect,
+      execute: (_args: Record<string, never>, ctx: ToolContext) => runSecretsBackend(deps, ctx),
     },
     {
       name: 'setup.rename',

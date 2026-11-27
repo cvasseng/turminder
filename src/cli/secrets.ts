@@ -1,7 +1,6 @@
-import fs from 'node:fs';
 import type { Command } from 'commander';
-import YAML from 'yaml';
 import { bootstrap } from '../app.js';
+import { changeSecretsBackend } from '../core/config.js';
 import { UserFacingError } from '../core/errors.js';
 import type { BackendName } from '../core/secret-store/index.js';
 import { globalOpts } from './common.js';
@@ -57,33 +56,17 @@ export function registerSecretsCommand(program: Command): void {
         );
       }
       const app = bootstrap(globalOpts(cmd));
-      const result = app.config.secretStore.migrate(backend as BackendName);
-      if ('error' in result) {
-        app.close();
-        throw new UserFacingError(result.error, result.message);
-      }
-      // Record the choice, rather than leaving it as homework: an unpinned
-      // backend is one a restart silently forgets (§27.1).
-      pinBackend(app.home.path('config', 'turminder.yaml'), backend as BackendName);
-      app.home.git.commit(`config: secrets backend ${backend}`, ['config/turminder.yaml']);
+      // The same path `setup.secrets_backend` takes (F.9): move, pin, commit,
+      // reload. Choosing the backend already in use on an unpinned install
+      // pins it with nothing to move.
+      const result = changeSecretsBackend(app.config, backend as BackendName);
       app.close();
+      if ('error' in result) throw new UserFacingError(result.error, result.message);
       process.stdout.write(
         `moved ${result.moved.length} secret(s) from ${result.from} to ${backend}\n` +
           `${result.moved.map((k) => `  ${k}`).join('\n')}\n` +
           `\nsecrets.backend is now pinned to ${backend} in config/turminder.yaml\n`,
       );
+      if (result.warning) process.stderr.write(`\nwarning: ${result.warning}\n`);
     });
-}
-
-/**
- * Write `secrets.backend` into the settings file, leaving everything else
- * alone. YAML round-tripping loses comments, which is the same trade the rest
- * of the config writers make (G.1) — the alternative is a hand-rolled editor.
- */
-function pinBackend(file: string, backend: BackendName): void {
-  const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const doc = (YAML.parse(raw) ?? {}) as Record<string, unknown>;
-  const secrets = (doc.secrets ?? {}) as Record<string, unknown>;
-  doc.secrets = { ...secrets, backend };
-  fs.writeFileSync(file, YAML.stringify(doc), 'utf8');
 }

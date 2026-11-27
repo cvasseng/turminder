@@ -34,6 +34,10 @@ import {
   VOICE_SAME_AS_CHAT,
 } from '../src/tools/integrations/setup/tools.js';
 import { tmpDir, write } from './helpers.js';
+import { SecretStore, type Keyring } from '../src/core/secret-store/index.js';
+import { SystoolRegistry } from '../src/core/systools.js';
+import { ONBOARDING_GRANTS } from '../src/chat/executor.js';
+import { offeredTools } from './service-harness.js';
 
 let h: ServiceHarness;
 afterEach(async () => {
@@ -3215,3 +3219,229 @@ function sweep(root: string, needle: string): string[] {
   walk(root);
   return hits.sort();
 }
+
+describe('setup.secrets_backend (§27.1, F.9)', () => {
+  const SENTINEL = 'sentinel-vault-move-31';
+
+  /**
+   * Swap the running service's secret store for one over a fake vault and a
+   * fake gpg — no test may reach the host's keyring or gpg. Everything that
+   * matters still goes through `config.secretStore` and the real config file:
+   * the store reads its backend from the same pre-pass the real one does, so
+   * a pin written to turminder.yaml is what it obeys after the reload.
+   */
+  function fakeBackends(harness: ServiceHarness, gpg: 'absent' | 'present') {
+    const config = harness.app.config;
+    const vault = new Map<string, string>();
+    const keyring: Keyring = {
+      get: (service, account) => vault.get(`${service}:${account}`) ?? null,
+      set: (service, account, value) => void vault.set(`${service}:${account}`, value),
+      delete: (service, account) => void vault.delete(`${service}:${account}`),
+    };
+    const boot = () =>
+      (
+        config as unknown as {
+          bootSettings: {
+            secretsBackend: 'auto' | 'plain' | 'gpg' | 'os';
+            secretsGpgKey: string | null;
+          };
+        }
+      ).bootSettings;
+    const fakeGpg = new SystoolRegistry({
+      run: () => {
+        if (gpg === 'absent') throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        return 'gpg (GnuPG) 2.4.0';
+      },
+    });
+    const store = new SecretStore({
+      dir: harness.app.home.secretsDir,
+      systools: fakeGpg,
+      settings: () => ({ backend: boot().secretsBackend, gpgKey: boot().secretsGpgKey }),
+      keyring,
+      kernelKeys: () => ({ absent: true }),
+      gpgExec: (args, input) =>
+        args.includes('--decrypt')
+          ? fs.readFileSync(args[args.length - 1]!, 'utf8').replace(/^-----FAKE-----\n/, '')
+          : `-----FAKE-----\n${input ?? ''}`,
+    });
+    (config as unknown as { store: SecretStore }).store = store;
+    const realProbe = config.systools.probe.bind(config.systools);
+    vi.spyOn(config.systools, 'probe').mockImplementation((name) =>
+      name === 'gpg' ? fakeGpg.probe('gpg') : realProbe(name),
+    );
+    return vault;
+  }
+
+  const askForBackend = (harness: ServiceHarness) => {
+    let asked = false;
+    harness.fake.always((req: any) => {
+      if (req.body.tools && !asked) {
+        asked = true;
+        return { toolCalls: [{ name: 'setup.secrets_backend', args: {} }] };
+      }
+      return { text: 'Done.' };
+    });
+  };
+
+  const configYaml = (harness: ServiceHarness) =>
+    YAML.parse(fs.readFileSync(harness.app.home.path('config', 'turminder.yaml'), 'utf8'));
+
+  const resultOf = (harness: ServiceHarness, eventId: string) =>
+    harness.service.repos.trace.forEvent(eventId).find((t) => t.kind === 'tool_call')!
+      .data as any;
+
+  async function open(opts: { gpg?: 'absent' | 'present'; config?: Record<string, unknown> }) {
+    h = await bootService({ onboarded: true, ...(opts.config ? { config: opts.config } : {}) });
+    const vault = fakeBackends(h, opts.gpg ?? 'absent');
+    h.app.config.secretStore.set('SENTINEL_KEY', SENTINEL);
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    await client.hello(['chat', 'forms']);
+    askForBackend(h);
+    const sent = h.service.chat.send({ text: 'keep my secrets somewhere safer' });
+    const form = await client.next('form.request', 15000);
+    const options = form.payload.fields[0].options as string[];
+    return { vault, client, sent, form, options, names: options.map((o) => o.split(' — ')[0]) };
+  }
+
+  it('offers only what this machine has, each with its tradeoff', async () => {
+    const { names, options, form } = await open({ gpg: 'absent' });
+    expect(names).toEqual(['os', 'plain']);
+    // The §27.1 caveats travel with the choice.
+    expect(options[0]).toContain('does not travel');
+    expect(options[1]).toContain('warning');
+    expect(form.payload.description).not.toContain('gpg_key');
+  });
+
+  it('leaves gpg out without a recipient key, and says how the user can add one', async () => {
+    const { names, form } = await open({ gpg: 'present' });
+    expect(names).toEqual(['os', 'plain']);
+    expect(form.payload.description).toContain('secrets.gpg_key');
+    expect(form.payload.description).toContain('config/turminder.yaml');
+  });
+
+  it('offers gpg once its binary and key are both there', async () => {
+    const { names, form } = await open({
+      gpg: 'present',
+      config: { secrets: { gpg_key: 'TESTKEY' } },
+    });
+    expect(names).toEqual(['os', 'gpg', 'plain']);
+    expect(form.payload.description).not.toContain('gpg_key');
+  });
+
+  it('a submit moves, pins, commits, and the running service reads the secret at once', async () => {
+    const { vault, client, sent, form, options } = await open({});
+    client.send('form.submit', {
+      form_id: form.payload.form_id,
+      values: { backend: options[0] },
+    });
+    await client.next('form.accepted');
+    await drain(h);
+
+    const result = JSON.parse(resultOf(h, sent.eventId).result_excerpt);
+    expect(result).toMatchObject({ submitted: true, backend: 'os' });
+    expect(result.migrated).toBe(h.app.config.secretStore.list().length);
+    expect(result.migrated).toBeGreaterThanOrEqual(1);
+    expect(configYaml(h).secrets.backend).toBe('os');
+    const subjects = spawnSync('git', ['log', '--format=%s'], {
+      cwd: h.dataDir,
+      encoding: 'utf8',
+    });
+    expect(subjects.stdout.split('\n')).toContain('config: secrets backend os');
+    // No restart: the store resolves the pinned backend and finds the value.
+    expect(h.app.config.secretStore.name).toBe('os');
+    expect(h.app.config.secretStore.get('SENTINEL_KEY')).toBe(SENTINEL);
+    expect([...vault.values()].join()).toContain(SENTINEL);
+
+    // The sentinel test (§19.2), extended to a backend move: the value is in
+    // the vault and nowhere on disk — not the result, the trace, the form
+    // frame, events.db, git or the old plain file.
+    expect(JSON.stringify(form.payload)).not.toContain(SENTINEL);
+    expect(JSON.stringify(resultOf(h, sent.eventId))).not.toContain(SENTINEL);
+    expect(sweep(h.dataDir, SENTINEL)).toEqual([]);
+    // The run record names where they went (F.9).
+    const record = h.service.repos.conversations.history(sent.conversationId).at(-1)!.record;
+    expect(JSON.stringify(record?.effects ?? [])).toContain(
+      `secrets moved to os (${result.migrated})`,
+    );
+  });
+
+  it('an unpinned install choosing plain pins it, with nothing to move', async () => {
+    const { client, sent, form, options } = await open({});
+    expect(h.app.config.secretStore.pinned).toBe(false);
+    client.send('form.submit', {
+      form_id: form.payload.form_id,
+      values: { backend: options.at(-1) },
+    });
+    await client.next('form.accepted');
+    await drain(h);
+
+    expect(JSON.parse(resultOf(h, sent.eventId).result_excerpt)).toEqual({
+      submitted: true,
+      backend: 'plain',
+      migrated: 0,
+    });
+    expect(configYaml(h).secrets.backend).toBe('plain');
+    expect(h.app.config.secretStore.pinned).toBe(true);
+    expect(h.app.config.secretStore.get('SENTINEL_KEY')).toBe(SENTINEL);
+    // A pin with nothing moved is recorded as a pin, not as a move (F.9).
+    const record = h.service.repos.conversations.history(sent.conversationId).at(-1)!.record;
+    expect(JSON.stringify(record?.effects ?? [])).toContain('secrets backend pinned to plain');
+    expect(JSON.stringify(record?.effects ?? [])).not.toContain('secrets moved');
+  });
+
+  it('choosing the backend it is already pinned to changes nothing and says so', async () => {
+    const { client, sent, form, options } = await open({
+      config: { secrets: { backend: 'plain' } },
+    });
+    const before = fs.readFileSync(h.app.home.path('config', 'turminder.yaml'), 'utf8');
+    client.send('form.submit', {
+      form_id: form.payload.form_id,
+      values: { backend: options.at(-1) },
+    });
+    await client.next('form.accepted');
+    await drain(h);
+
+    const result = JSON.parse(resultOf(h, sent.eventId).result_excerpt);
+    expect(result).toMatchObject({ submitted: true, backend: 'plain', migrated: 0 });
+    expect(result.note).toContain('already');
+    expect(fs.readFileSync(h.app.home.path('config', 'turminder.yaml'), 'utf8')).toBe(before);
+    // Nothing happened, so the run record lists no change (§35.4.3).
+    const record = h.service.repos.conversations.history(sent.conversationId).at(-1)!.record;
+    expect(record?.effects ?? []).toEqual([]);
+  });
+
+  it('a cancel changes nothing', async () => {
+    const { vault, client, sent, form } = await open({});
+    const before = fs.readFileSync(h.app.home.path('config', 'turminder.yaml'), 'utf8');
+    client.send('form.cancel', { form_id: form.payload.form_id });
+    await client.next('form.accepted');
+    await drain(h);
+
+    expect(JSON.parse(resultOf(h, sent.eventId).result_excerpt)).toMatchObject({
+      submitted: false,
+      reason: 'cancelled',
+    });
+    expect(fs.readFileSync(h.app.home.path('config', 'turminder.yaml'), 'utf8')).toBe(before);
+    expect(h.app.config.secretStore.name).toBe('plain');
+    expect(h.app.config.secretStore.pinned).toBe(false);
+    expect(vault.size).toBe(0);
+    expect(sweep(h.dataDir, SENTINEL)).toEqual(['secrets/secrets.yaml']);
+  });
+
+  it('is in the onboarding grant, and an onboarding run can raise it', async () => {
+    expect(ONBOARDING_GRANTS).toContain('setup.secrets_backend');
+    h = await bootService({ onboarded: false });
+    fakeBackends(h, 'absent');
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    await client.hello(['chat', 'forms']);
+    askForBackend(h);
+    h.service.chat.send({ text: 'where do you keep my keys?' });
+    const form = await client.next('form.request', 15000);
+    expect(form.payload.title).toBe('Where should secrets be kept?');
+    // Offered, not merely callable: the onboarding grant renders it.
+    expect(offeredTools(h, h.fake.requests[0]!)).toContain('setup.secrets_backend');
+    client.send('form.cancel', { form_id: form.payload.form_id });
+    await client.next('form.accepted');
+    await drain(h);
+  });
+});
