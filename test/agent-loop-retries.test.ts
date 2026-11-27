@@ -592,6 +592,8 @@ describe('distillation passes read forward and keep their place (§35.5.3)', () 
     harness.service.intake.submit({
       type: 'system.conversation_idle',
       source: 'system',
+      // `distillIdle`'s key, exactly (§35.5.3, App. B).
+      serialization_key: `distill:${id}`,
       payload: { conversation_id: id, turn_count: 12, since: c.distilled_at },
     });
   }
@@ -707,7 +709,11 @@ describe('distillation passes read forward and keep their place (§35.5.3)', () 
         closedIt = true;
         // Closed while the idle sweep's first batch is in flight: the close
         // trigger's `since` is the sweep's claim, past everything unread.
+        // The reply is held long enough that the close pass would certainly
+        // start under it if the two passes could overlap; the shared
+        // `distill:<id>` key is what makes it wait instead.
         h.service.chat.close(id);
+        return { text: DISTILLED, delayMs: 300 };
       }
       return { text: DISTILLED };
     });
@@ -751,6 +757,37 @@ describe('distillation passes read forward and keep their place (§35.5.3)', () 
     const read = h.fake.requests.filter(isDistill);
     expect(read.map(tagsIn)).toEqual([[0], [1]]);
     expect(JSON.stringify(read[0]!.body.messages)).toContain('[truncated, ');
+  });
+
+  it("a chat message does not queue behind its conversation's distillation", async () => {
+    // The distill key is its own (§35.5.3): the chat event, keyed by the
+    // conversation id, starts while the distill pass is still in its model
+    // call. (The one-slot endpoint then serves them in turn — that is the
+    // model scheduler, not the event queue.)
+    h = await bootService({ onboarded: true });
+    const id = await seed(h);
+    h.fake.always((req) => {
+      if (!isDistill(req)) return { text: 'Here you go.' };
+      return { text: DISTILLED, delayMs: 1500 };
+    });
+    sweep(h, id);
+    while (!h.fake.requests.some(isDistill)) await new Promise((r) => setTimeout(r, 5));
+    const sweepEvent = h.service.repos.events
+      .recent({ limit: 10 })
+      .find((e) => e.type === 'system.conversation_idle')!;
+
+    h.service.chat.send({ conversationId: id, text: 'quick question' });
+    const asked = () =>
+      h.service.repos.conversations.allTurns(id).some((t) => t.text === 'quick question');
+    // The chat run has begun — its user turn is stored — before the distill
+    // pass has finished.
+    for (let i = 0; i < 200 && !asked(); i++) await new Promise((r) => setTimeout(r, 5));
+    const distillDone = h.service.repos.runs
+      .forEvent(sweepEvent.id)
+      .some((r) => r.kind === 'distill' && r.status !== 'running');
+    expect(asked()).toBe(true);
+    expect(distillDone).toBe(false);
+    await h.service.queue.drain();
   });
 
   it('a batch that fails leaves the mark at the last successful batch, and retries resume there', async () => {

@@ -265,6 +265,11 @@ export class ChatService {
       this.intake.submit({
         type: 'system.conversation_closed',
         source: 'system',
+        // One distill pass per conversation at a time (§35.5.3, App. B): a
+        // close under an idle batch in flight must start after that batch
+        // has put the mark where it got to. A key of its own, never the
+        // conversation's chat key — chat must not queue behind distillation.
+        serialization_key: `distill:${conversationId}`,
         // `since` is the mark before this trigger claims it (App. B): the pass
         // reads only turns after it, and the payload freezing the boundary
         // keeps retries of this event distilling the same delta (§8.2).
@@ -339,6 +344,8 @@ export class ChatService {
       this.intake.submit({
         type: 'system.conversation_idle',
         source: 'system',
+        // The same key as the close trigger's (§35.5.3, App. B).
+        serialization_key: `distill:${c.id}`,
         // The row was read before markDistilled above, so `c.distilled_at` is
         // still the previous mark — the delta boundary (§8.2, App. B).
         payload: { conversation_id: c.id, turn_count: turnCount, since: c.distilled_at },
