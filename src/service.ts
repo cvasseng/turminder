@@ -98,6 +98,12 @@ export interface ServiceOptions {
   /** Start configured external sources (Asana, Calendar); on by default. */
   runSources?: boolean;
   /**
+   * Start the work queue and the outbox's expiry sweep; on by default. Off, this
+   * process claims no event and expires no delivery (§35.8): a one-shot command
+   * beside a live service only writes events for it to process.
+   */
+  runQueue?: boolean;
+  /**
    * Fail runs left `running`, expire their live confirm cards and requeue
    * orphaned events on start (App. D.3). Off by default: only `serve` asks for
    * it (§35.3.7) — a one-shot CLI command against a live data dir would fail
@@ -797,8 +803,10 @@ export class Service {
       const retracted = this.repos.deliveries.expireConfirmsForRuns(orphanedRuns);
       if (retracted) l.warn({ retracted }, 'expired confirmations left by those runs');
     }
-    this.queue.start();
-    this.outbox.startSweep();
+    if (this.opts.runQueue !== false) {
+      this.queue.start();
+      this.outbox.startSweep();
+    }
     if (this.opts.runScheduler !== false) this.scheduler.start();
     if (this.opts.runSources !== false) {
       for (const source of this.sourceStack.sources) await source.start();

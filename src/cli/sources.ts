@@ -2,7 +2,7 @@ import type { Command } from 'commander';
 import { bootstrap } from '../app.js';
 import { UserFacingError } from '../core/errors.js';
 import { Service } from '../service.js';
-import { globalOpts } from './common.js';
+import { ONE_SHOT_SERVICE, globalOpts } from './common.js';
 
 const out = (s: string) => process.stdout.write(`${s}\n`);
 
@@ -21,7 +21,7 @@ export function registerSourcesCommand(program: Command): void {
     .description('report configured sources and their cursors')
     .action(async (_opts, cmd: Command) => {
       const app = bootstrap(globalOpts(cmd));
-      const service = new Service(app, { sweepMs: 0, watchMemory: false, runSources: false });
+      const service = new Service(app, { ...ONE_SHOT_SERVICE });
       try {
         await service.start();
         out(
@@ -54,7 +54,10 @@ export function registerSourcesCommand(program: Command): void {
         cmd: Command,
       ) => {
         const app = bootstrap(globalOpts(cmd));
-        const service = new Service(app, { sweepMs: 0, watchMemory: false, runSources: false });
+        const service = new Service(app, {
+          ...ONE_SHOT_SERVICE,
+          ...(opts.process ? { runQueue: true } : {}),
+        });
         try {
           await service.start();
           const chosen = name

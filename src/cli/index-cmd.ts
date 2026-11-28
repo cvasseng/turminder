@@ -1,7 +1,7 @@
 import type { Command } from 'commander';
 import { bootstrap } from '../app.js';
 import { Service } from '../service.js';
-import { globalOpts } from './common.js';
+import { ONE_SHOT_SERVICE, globalOpts } from './common.js';
 
 const out = (s: string) => process.stdout.write(`${s}\n`);
 
@@ -14,14 +14,12 @@ export function registerIndexCommand(program: Command): void {
     .command('index')
     .description('inspect or rebuild the memory and file indexes');
 
-  const quiet = { sweepMs: 0, watchMemory: false, watchFiles: false } as const;
-
   index
     .command('rebuild')
     .description('discard data/cache and rebuild both indexes from the files on disk')
     .action(async (_opts, cmd: Command) => {
       const app = bootstrap(globalOpts(cmd));
-      const service = new Service(app, { ...quiet, rebuildIndex: true });
+      const service = new Service(app, { ...ONE_SHOT_SERVICE, rebuildIndex: true });
       try {
         await service.start();
         out(
@@ -42,7 +40,7 @@ export function registerIndexCommand(program: Command): void {
     .description('report what is indexed')
     .action(async (_opts, cmd: Command) => {
       const app = bootstrap(globalOpts(cmd));
-      const service = new Service(app, quiet);
+      const service = new Service(app, { ...ONE_SHOT_SERVICE });
       try {
         await service.start();
         out(
@@ -67,7 +65,7 @@ export function registerIndexCommand(program: Command): void {
     .option('-k, --limit <n>', 'how many results', '5')
     .action(async (text: string, opts: { limit: string }, cmd: Command) => {
       const app = bootstrap(globalOpts(cmd));
-      const service = new Service(app, quiet);
+      const service = new Service(app, { ...ONE_SHOT_SERVICE });
       try {
         await service.start();
         const result = await service.rag.retrieve(text, Number(opts.limit));
@@ -97,7 +95,7 @@ export function registerIndexCommand(program: Command): void {
     .option('-k, --limit <n>', 'how many results', '5')
     .action(async (text: string, opts: { limit: string }, cmd: Command) => {
       const app = bootstrap(globalOpts(cmd));
-      const service = new Service(app, quiet);
+      const service = new Service(app, { ...ONE_SHOT_SERVICE });
       try {
         await service.start();
         const result = await service.fileIndex.search(text, Number(opts.limit));

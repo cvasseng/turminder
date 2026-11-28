@@ -4,7 +4,7 @@ import { UserFacingError } from '../core/errors.js';
 import { listModels, probeEndpoint } from '../model/probe.js';
 import { handleCommit } from '../net/setup-api.js';
 import { Service } from '../service.js';
-import { globalOpts } from './common.js';
+import { ONE_SHOT_SERVICE, globalOpts } from './common.js';
 
 const out = (s: string) => process.stdout.write(`${s}\n`);
 
@@ -78,7 +78,7 @@ export function registerSetupCommand(program: Command): void {
           for (const note of probe.notes) process.stderr.write(`! ${note}\n`);
           if (opts.probeOnly) return;
 
-          const service = new Service(app, { sweepMs: 0 });
+          const service = new Service(app, { ...ONE_SHOT_SERVICE });
           const result = handleCommit(service, {
             endpoints: [
               {

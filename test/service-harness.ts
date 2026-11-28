@@ -25,6 +25,8 @@ export interface BootOptions extends ServiceOptions {
    * scaffold leaves it alone and `token` is then whatever the seed says.
    */
   channels?: Record<string, unknown>;
+  /** Runs against the bootstrapped app before the Service is built and started. */
+  seed?: (app: App) => void;
 }
 
 export interface ServiceHarness {
@@ -94,11 +96,13 @@ export async function bootService(opts: BootOptions = {}): Promise<ServiceHarnes
     dataDefaults: _dd,
     config: _cfg,
     channels: _ch,
+    seed,
     ...serviceOpts
   } = opts;
   // The §3c greeting is off unless a test asks for it: it fires during
   // `start()` on any not-yet-onboarded install, and an unannounced model call
   // there would consume the response the test scripted for its own turn.
+  seed?.(app);
   const service = new Service(app, {
     pollMs: 20,
     sweepMs: 0,

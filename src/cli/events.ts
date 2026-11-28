@@ -5,7 +5,7 @@ import { UserFacingError } from '../core/errors.js';
 import { createRepos } from '../db/repos/index.js';
 import type { EventRecord } from '../db/repos/events.js';
 import type { TraceEntry } from '../db/repos/trace.js';
-import { globalOpts } from './common.js';
+import { ONE_SHOT_SERVICE, globalOpts } from './common.js';
 
 const out = (s: string) => process.stdout.write(`${s}\n`);
 
@@ -52,7 +52,11 @@ export function registerEventsCommand(program: Command): void {
     .option('--run', 'process the event before exiting')
     .action(async (opts: Record<string, string | undefined>, cmd: Command) => {
       const app = bootstrap(globalOpts(cmd));
-      const service = new Service(app, { pollMs: 50 });
+      const service = new Service(app, {
+        ...ONE_SHOT_SERVICE,
+        pollMs: 50,
+        ...(opts.run ? { runQueue: true } : {}),
+      });
       try {
         const result = service.intake.submit({
           type: String(opts.type),
