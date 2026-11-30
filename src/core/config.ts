@@ -807,7 +807,11 @@ export class Config {
         ) ?? {};
       this.bootCache = {
         secretsBackend: raw.secrets?.backend ?? DEFAULT_SETTINGS.secretsBackend,
-        secretsGpgKey: raw.secrets?.gpg_key ?? DEFAULT_SETTINGS.secretsGpgKey,
+        // A container is handed its key from outside (§36.3), so the id that
+        // goes with it arrives the same way and outranks the file; empty is unset.
+        secretsGpgKey:
+          process.env.TURMINDER_GPG_KEY ||
+          (raw.secrets?.gpg_key ?? DEFAULT_SETTINGS.secretsGpgKey),
         systoolChromium: raw.systools?.chromium ?? DEFAULT_SETTINGS.systoolChromium,
         systoolGpg: raw.systools?.gpg ?? DEFAULT_SETTINGS.systoolGpg,
         systoolGit: raw.systools?.git ?? DEFAULT_SETTINGS.systoolGit,

@@ -34,3 +34,6 @@ plan-v1.md
 JUDGMENT.md
 LIMITS.md
 DEP_TODO.md
+
+# private keys (the container gpg recipe, §36.3)
+*.asc

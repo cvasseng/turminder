@@ -1590,6 +1590,9 @@ Port `0` means "any free port", as it always has.
 `TURMINDER_PAIR_FIRST_DEVICE=1` opens the first-device door of §24.5 — an
 environment variable only, with no flag and no config key, because it is a
 decision about this one start of the process, not about the data dir.
+`TURMINDER_GPG_KEY` outranks `secrets.gpg_key` the same way (G.1): a
+container is given its key from outside (§36.3), so the key id that goes
+with it travels the same way.
 
 ```
 data/
@@ -7315,6 +7318,171 @@ the background happens twice.
    Service(` outside `serve.ts` whose options do not spread
    `ONE_SHOT_SERVICE`, plus a behavioral test of (2) and (4).
 
+## 36. The container image (normative)
+
+The service on a server somewhere is a supported shape (§18.6 is its file
+half; §24.4–24.5 its device half). The image is how it gets there. It is
+built locally from the repo; nothing publishes it (a registry push is a
+later decision, not part of this section).
+
+### 36.1 Files
+
+| Path | What |
+|---|---|
+| `Dockerfile` | at the repo root; multi-stage |
+| `.dockerignore` | at the repo root; keeps `node_modules`, `dist`, `app/`, `.git`, data dirs, every `*_plan.md`, the ledgers and any `*.asc` out of the build context (`.gitignore` ignores `*.asc` too) |
+| `contrib/docker/entrypoint.sh` | the image's entrypoint (36.3) |
+| `contrib/docker/compose.yaml` | one service, one named volume, the port; the gpg key and the first-device door present but commented out |
+| `contrib/docker/smoke.sh` | the end-to-end check of 36.5; `npm run docker:smoke` runs it |
+| `contrib/docker/seccomp-chromium.json` | Docker's default seccomp profile plus what Chromium's user-namespace sandbox needs (36.2) |
+
+### 36.2 The image
+
+- **Base:** `node:<22.x.y>-bookworm-slim` for both stages, an exact patch
+  tag at least two weeks old, the same tag in both. Build stage: `npm ci`,
+  `npm run build`, then `npm prune --omit=dev`. Runtime stage: the pruned
+  `node_modules`, `dist/`, `ui/`, `package.json`, and whatever else the
+  running service reads relative to its install (found by running the
+  image, not guessed: the UI, the setup page, the vendored scripts, the
+  bundled Google client lookup). No compiler in the runtime stage.
+- **Packages (runtime, Debian):** `git`, `gnupg`, `poppler-utils`
+  (`pdftoppm`), `chromium` (Debian's build — §23.4: Google's prebuilt
+  hangs on headless print), `fonts-dejavu-core`, `ca-certificates`,
+  `tini`, with `--no-install-recommends` and the apt lists removed.
+  `notify-send` is not installed: the bundled daemon is off on a server
+  (`daemon.bundled` defaults false) and §23.1's honest degradation covers
+  the rest.
+- **User:** `turminder`, uid/gid 1000, home `/home/turminder`; the
+  process never runs as root.
+- **Environment:** `TURMINDER_DATA_DIR=/data`, `TURMINDER_BIND=0.0.0.0:7787`,
+  `NODE_ENV=production`. `VOLUME /data`, owned by `turminder`.
+  `EXPOSE 7787`.
+- **Process:** `ENTRYPOINT ["tini", "--", "/usr/local/bin/turminder-entrypoint"]`,
+  `CMD ["serve"]`; the entrypoint ends in `exec node /app/dist/src/index.js "$@"`,
+  so `docker run <image> token create phone --qr` runs a CLI command
+  against the same data dir (a one-shot, §35.8).
+- **Health:** `HEALTHCHECK` fetches `GET /healthz` with `node -e` (no
+  curl in the image), every 30 s, 3 retries.
+- **Chromium keeps its sandbox.** Docker's default seccomp profile blocks
+  the user namespaces Chromium's sandbox is built on, and the pages it
+  prints are model-authored, so the sandbox stays and the container is
+  given what it needs instead (owner's call, 2026-11-30):
+  `contrib/docker/seccomp-chromium.json` is Docker's default profile for
+  the pinned Docker major version (moby's
+  `vendor/github.com/moby/profiles/seccomp/default.json` at the engine's
+  tag), unchanged except that `unshare` is allowed with `CLONE_NEWUSER`,
+  `clone` with any flags (Chromium's zygote forks with `CLONE_NEWPID |
+  CLONE_NEWNET` from inside its user namespace, a call with no
+  `CLONE_NEWUSER` bit), and `clone3` outright (its flags sit in a struct a
+  filter cannot read), with a `_comment` field naming the upstream source
+  and the change. It is re-derived when the Docker major changes. `compose.yaml`
+  applies it (`security_opt: [seccomp=./seccomp-chromium.json]`) and the
+  docs' `docker run` line passes `--security-opt
+  seccomp=contrib/docker/seccomp-chromium.json`. No capability is added,
+  the container is not privileged, and `src/docs/print.ts`'s flags do not
+  change; `--no-sandbox` is never used. Without the profile the service
+  still runs and PDF export fails with `print_failed`; the docs say so
+  in one sentence.
+- **CLI inside the container.** `/usr/local/bin/turminder` is a wrapper
+  that sets `GNUPGHOME=/run/turminder-gnupg` (unless already set) **only
+  when `/run/secrets/turminder-gpg.asc` exists** — the same condition the
+  entrypoint uses, so the service and the CLI always read one keyring — and
+  `exec`s `node /app/dist/src/index.js "$@"`, so `docker exec <c>
+  turminder …` sees the same keyring the service does.
+  `/run/turminder-gnupg` exists in the image, owned by `turminder`,
+  `0700`, so a start without the tmpfs still works.
+
+### 36.3 Secrets in a container
+
+There is no OS vault in a container, so `os` is never offered. Both other
+backends are supported and documented; the image pins neither.
+
+- **Quick path — `plain`.** Before onboarding the store is `auto`, which
+  is the plain file in `/data/secrets/` (§27.1); onboarding offers
+  `plain` and pins it. The documentation says the data volume is then
+  the secret, and belongs on encrypted storage.
+- **Hardened path — `gpg` with the key outside the volume.** The operator
+  generates a passphrase-less key on their own machine, exports the
+  armored secret key, and hands it to the container as a file mounted at
+  `/run/secrets/turminder-gpg.asc` (a compose secret or a read-only bind
+  mount) from a path **outside the repo checkout** — the compose comment
+  and the docs both say so and use an absolute placeholder path, never
+  `./` — plus `TURMINDER_GPG_KEY=<fingerprint>` (G.1). On every start,
+  before `exec`, the entrypoint:
+  1. sets `GNUPGHOME=/run/turminder-gnupg`, which the compose file and the
+     docs put on a `tmpfs` (the `docker run` line uses `--tmpfs`), creates
+     it `0700`, and imports the key file into it with `gpg --batch
+     --import`;
+  2. fails the start with a one-line message on stderr if the file exists
+     but the import fails, or if `TURMINDER_GPG_KEY` is set and names no
+     secret key in that keyring after the import;
+  3. does nothing gpg-related when the file is absent.
+  The key therefore never lands in `/data`: a copy of the volume carries
+  `secrets.yaml.gpg` and not the means to open it. Without the tmpfs the
+  imported key sits on the container's writable layer (so `docker commit`
+  or `docker export` would carry it); the docs say this in one sentence.
+  The entrypoint passes `TURMINDER_GPG_KEY` to gpg after `--`, so a value
+  that looks like an option is a key id that matches nothing. Onboarding sees the gpg
+  binary and a usable key and offers `gpg` (§27.1); `turminder secrets
+  migrate gpg` works the same at the terminal.
+- The entrypoint never writes `config/turminder.yaml` (its owner is the
+  scaffold, and `secrets` is pinned, §35.1).
+
+### 36.4 Reaching it
+
+The container speaks plain HTTP on 7787, as §24 describes for any LAN
+bind. The documentation (`docs/running.md`, *Running in a container*)
+says, in this order: put it on a network you trust (a tailnet or a VPN);
+https in front (a reverse proxy or `tailscale serve`) is what the
+microphone, the installable app (§9) and most OAuth providers (§19.6)
+need, and then `gateway.public_url` names that address; the first device
+connects through `TURMINDER_PAIR_FIRST_DEVICE=1` for one start (§24.5) or
+`docker exec <container> turminder token create <device> --qr` (§24.1);
+the desktop app connects in connect mode (§28.1) and syncs the files
+folder over that connection (§18.6, §28.8). Google Calendar's loopback
+sign-in does not work from a remote browser (a known limit, recorded in
+`LIMITS.md`, not fixed here).
+
+### 36.5 The smoke check
+
+`contrib/docker/smoke.sh` builds the image, runs it on a fresh named
+volume with a random host port, and exits non-zero on the first failed
+step, removing the container and the volume on every exit path. It needs
+no model endpoint. Steps:
+
+1. `/healthz` answers `status: ok` within 60 s; the container runs as uid
+   1000.
+2. `docker exec … token create smoke` mints a token (the value is read
+   from the command's output and never echoed by the script).
+3. **Host → server:** `PUT /api/files/sync?path=smoke/hello.md` with
+   `X-Turminder-Base: none` → 200 `created`; the manifest lists it with
+   the same sha256; `git log` in `/data` has `Added on smoke: smoke/hello.md`.
+4. **Server → host:** the file is changed inside the container (`docker
+   exec … sh -c 'printf … > /data/files/smoke/hello.md'`); after the
+   watcher settles, the manifest's sha256 for it changes and `GET
+   /api/files/raw` returns the new bytes with a matching
+   `X-Turminder-Sha256`.
+5. **Conflict:** a `PUT` with the step-3 hash as base → 409 `conflict`;
+   the conflict copy exists and the original holds the server's bytes.
+6. **Delete:** `DELETE` with the current hash → the file is gone from the
+   manifest.
+7. **Print:** in the container started with the seccomp profile,
+   `chromium --headless=new --dump-dom` of a three-line local file, as
+   `turminder`, finishes within 20 s and prints the DOM; and a second
+   container from the same image, entrypoint and volume, differing only in
+   the seccomp option, fails that same command with Chromium's sandbox
+   error on stderr (the
+   check proves the profile is what makes it work, not a sandbox quietly
+   switched off).
+8. **gpg:** a throwaway passphrase-less key generated into a temp dir on
+   the host, mounted per 36.3 into a second container on a second fresh
+   volume with `TURMINDER_GPG_KEY`; `docker exec … turminder secrets
+   migrate gpg` succeeds, `/data/secrets/secrets.yaml.gpg` exists, no
+   `secrets.yaml` remains, and `/data` contains no private key material
+   (no `private-keys-v1.d`, no `*.asc`). Then the same container started
+   with a corrupt key file fails to start with the entrypoint's message,
+   under a 60 s deadline (a container that keeps running is a failure).
+
 # Appendices — normative implementation detail
 
 These appendices are binding. Where an appendix is more specific than the
@@ -8722,10 +8890,13 @@ parsed with gray-matter.
 
 ### G.1 `config/turminder.yaml` — service settings
 
-Every key here is overridden only by the file itself, with one exception:
+Every key here is overridden only by the file itself, with two exceptions:
 `bind` is also settable per-process by `--bind` / `TURMINDER_BIND`, which
 outrank it (§12.1) so a supervising shell can place the service without
-writing to a file it does not own (§28.1).
+writing to a file it does not own (§28.1); and `secrets.gpg_key` by
+`TURMINDER_GPG_KEY`, read by the same no-interpolation pre-pass as the
+key it overrides (§27.1), so a container's key id arrives with its key
+(§36.3). An empty `TURMINDER_GPG_KEY` is unset.
 
 ```yaml
 bind: 127.0.0.1:7787
@@ -9359,6 +9530,7 @@ for manifests, tool conventions, sources, activation wiring, and tests.
 | Purpose | Package | Note |
 |---|---|---|
 | SQLite | `better-sqlite3` | sync API is fine — single writer, WAL |
+| Container base | `node:<22.x.y>-bookworm-slim` | §36.2; exact patch tag, both stages; Debian packages listed there |
 | Vectors | `sqlite-vec` | loaded as extension |
 | Model I/O | `ai` (Vercel AI SDK) | loop is ours (§10.4) |
 | Model provider | `@ai-sdk/openai-compatible` | llama.cpp and friends |

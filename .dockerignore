@@ -1,0 +1,31 @@
+# What the image build never needs, and in some cases must never see (§36.1).
+node_modules
+dist
+app
+.git
+.github
+.claude
+extension
+*.log
+*.asc
+.env
+coverage
+
+# Data directories and the bundled OAuth client (gitignored, a credential).
+.turminder
+data
+google-client.json
+
+# Working ledgers and plans.
+*_plan.md
+*_fixes.md
+plan.md
+plan-v1.md
+JUDGMENT.md
+LIMITS.md
+DEP_TODO.md
+
+# Scratch.
+ws-drive.mjs
+ws-activity.mjs
+.playwright-mcp

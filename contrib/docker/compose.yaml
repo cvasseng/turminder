@@ -1,0 +1,46 @@
+# One service, one named volume, the port (§36.1). Run from the repo root:
+#   docker compose -f contrib/docker/compose.yaml up -d --build
+# See docs/running.md, "Running in a container".
+services:
+  turminder:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: turminder:local
+    restart: unless-stopped
+    # Docker's default profile plus what Chromium's sandbox needs for PDF
+    # export; no capability is added (spec 36.2).
+    security_opt:
+      - seccomp=./seccomp-chromium.json
+    ports:
+      # Plain HTTP. Bind to a tailnet or VPN address rather than every
+      # interface, and put https in front (docs/running.md).
+      - '7787:7787'
+    volumes:
+      - turminder-data:/data
+    # Uncomment what you need; the environment block is one list.
+    #
+    # The first-device door (§24.5) approves the next pairing request without
+    # a human, once. Keep it for one start, then remove it again.
+    #
+    # The hardened secret path (§36.3): a passphrase-less key exported on your
+    # own machine, mounted as a file, the keyring on a tmpfs. Set the
+    # fingerprint, uncomment the secrets and tmpfs lines too, and keep the
+    # .asc file off the data volume.
+    # environment:
+    #   TURMINDER_PAIR_FIRST_DEVICE: "1"
+    #   TURMINDER_GPG_KEY: "0123456789ABCDEF0123456789ABCDEF01234567"
+    # The key file lives outside this checkout, so it can never be built into
+# the image or committed.
+# secrets:
+#   - source: turminder-gpg
+#     target: turminder-gpg.asc
+# tmpfs:
+#   - /run/turminder-gnupg:uid=1000,gid=1000,mode=0700
+
+# secrets:
+#   turminder-gpg:
+#     file: /srv/turminder-keys/turminder-gpg.asc
+
+volumes:
+  turminder-data:

@@ -276,6 +276,52 @@ describe('identifying the vault rather than believing it (§27.1)', () => {
   });
 });
 
+describe('TURMINDER_GPG_KEY outranks secrets.gpg_key in the pre-pass (G.1, §36.3)', () => {
+  let e: Env;
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    e.cleanup();
+  });
+  const gpgKey = (c: Config) =>
+    (c as unknown as { bootSettings: { secretsGpgKey: string | null } }).bootSettings
+      .secretsGpgKey;
+
+  it('uses the environment variable over the file value', () => {
+    e = env('secrets:\n  gpg_key: FILEKEY\n');
+    vi.stubEnv('TURMINDER_GPG_KEY', 'ENVKEY');
+    expect(gpgKey(new Config(e.home))).toBe('ENVKEY');
+  });
+
+  it('uses it when the file names no key and when there is no file', () => {
+    e = env();
+    vi.stubEnv('TURMINDER_GPG_KEY', 'ENVKEY');
+    expect(gpgKey(new Config(e.home))).toBe('ENVKEY');
+  });
+
+  it('treats an empty variable as unset: the file value stands', () => {
+    e = env('secrets:\n  gpg_key: FILEKEY\n');
+    vi.stubEnv('TURMINDER_GPG_KEY', '');
+    expect(gpgKey(new Config(e.home))).toBe('FILEKEY');
+  });
+
+  it('falls back to the file value, then null, when unset', () => {
+    e = env('secrets:\n  gpg_key: FILEKEY\n');
+    vi.stubEnv('TURMINDER_GPG_KEY', undefined);
+    expect(gpgKey(new Config(e.home))).toBe('FILEKEY');
+    e.cleanup();
+    e = env();
+    expect(gpgKey(new Config(e.home))).toBeNull();
+  });
+
+  it('is never run through ${secret:} interpolation', () => {
+    e = env();
+    vi.stubEnv('TURMINDER_GPG_KEY', '${secret:SOMEKEY}');
+    const config = new Config(e.home);
+    config.secretStore.merge({ SOMEKEY: 'resolved' });
+    expect(gpgKey(new Config(e.home))).toBe('${secret:SOMEKEY}');
+  });
+});
+
 describe('migration (§27.1)', () => {
   let e: Env;
   afterEach(() => e.cleanup());

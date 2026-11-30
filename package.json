@@ -25,6 +25,7 @@
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "docker:smoke": "bash contrib/docker/smoke.sh",
     "daemon": "tsx daemon/bin.ts",
     "app:dev": "npm run build && cd app && nix-shell --run 'node stage-service.mjs && cargo tauri dev'",
     "app:build": "npm run build && cd app && nix-shell --run 'node stage-service.mjs && cargo tauri build'"
