@@ -1,5 +1,23 @@
  # Next
 
+ * A container image to run it on a server: a `Dockerfile`, a compose file
+   and `npm run docker:smoke`, which builds it and checks file sync in both
+   directions, a conflict, PDF export and gpg-held secrets end to end.
+   Secrets go either in a plain file on the data volume or in gpg with the key
+   mounted from outside, so a copy of the volume can't open them;
+   `TURMINDER_GPG_KEY` names that key. Chromium keeps its sandbox through a
+   shipped seccomp profile.
+
+ * A device can be given a voice-only token (`turminder token create <name>
+   --kind voice`). It can talk and listen, and nothing else: it can't answer an
+   approval, pair a device or open a chat session, and a device changed to
+   voice-only while connected is disconnected.
+
+ * Commands other than `serve` no longer run the scheduler, sources, work
+   queue or bundled daemon beside a running service, so a timer can't fire
+   twice and a one-shot command can't take a message the service was about to
+   answer. Two processes sharing a data dir never run the same event.
+
  * The assistant can't change what it's allowed to do without asking. The
    settings that decide that (which tools chat may use, which ones ask first,
    where secrets are kept, what the service runs and where files land) are

@@ -31,7 +31,7 @@ is no tagged release, only a rolling `nightly` prerelease built from `main`.
 The context rules are what make a local model workable: 30,000 tokens per
 run, tool results capped at 4,000 characters where they enter the transcript,
 and 8 tool namespaces in the prompt until the model asks for more. The suite
-is 98 test files (`npm test`), three of which exist to keep those numbers
+is 101 test files (`npm test`), three of which exist to keep those numbers
 from drifting.
 
 ## Run it
@@ -56,7 +56,8 @@ Then open `http://127.0.0.1:7787`:
 
 State lives in `~/.turminder`, a git repo of markdown plus `events.db`. Back
 it up by copying the folder. [Daemon, systemd, LAN access and device
-pairing](docs/running.md).
+pairing](docs/running.md), and [running it in a container on a
+server](docs/running.md#running-in-a-container).
 
 ## What it can do
 
