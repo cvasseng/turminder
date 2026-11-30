@@ -656,6 +656,49 @@ describe('the first-device door end to end (§24.5, App. E)', () => {
       expect(fs.readFileSync(path.join(configDir, file), 'utf8')).not.toContain(value);
     }
   });
+
+  it('is not shut by a voice device authenticating, nor by its being refused (§24.6)', async () => {
+    h = await bootService({ onboarded: true, pairFirstDevice: true });
+    const mic = h.app.tokens.create('kitchen-mic', { kind: 'voice' });
+    if ('error' in mic) throw new Error('create refused');
+    const bearer = { authorization: `Bearer ${mic.token}` };
+
+    // An allowed route: an ordinary authentication, and still not "a device is in".
+    expect((await fetch(`${h.baseUrl}/api/whoami`, { headers: bearer })).status).toBe(200);
+    // A refused route and a refused socket: not authentications at all.
+    expect(
+      (await fetch(`${h.baseUrl}/api/events`, { method: 'POST', headers: bearer, body: '{}' }))
+        .status,
+    ).toBe(403);
+    await expect(TestClient.connect(h.baseUrl, mic.token)).rejects.toThrow(/HTTP 403/);
+    expect(h.service.pairing.doorOpen).toBe(true);
+    expect(await health(h)).toMatchObject({ pair_open: true });
+    expect(h.service.repos.meta.get(FIRST_DEVICE_DOOR_KEY)).toBeNull();
+
+    // A screen device authenticating shuts it, exactly as before.
+    await fetch(`${h.baseUrl}/api/whoami`, { headers: { authorization: `Bearer ${h.token}` } });
+    expect(h.service.pairing.doorOpen).toBe(false);
+  });
+
+  it('lets a screen device in when the only device is a voice one (§24.6)', async () => {
+    h = await bootService({ onboarded: true, pairFirstDevice: true });
+    h.app.tokens.revoke('ui');
+    const mic = h.app.tokens.create('kitchen-mic', { kind: 'voice' });
+    if ('error' in mic) throw new Error('create refused');
+    await fetch(`${h.baseUrl}/api/whoami`, {
+      headers: { authorization: `Bearer ${mic.token}` },
+    });
+    expect(h.service.pairing.doorOpen).toBe(true);
+
+    const asked = await postJson(`${h.baseUrl}/api/pair/request`, { kind: 'browser' });
+    const claimed = await postJson(`${h.baseUrl}/api/pair/claim`, {
+      ticket: asked.body.ticket,
+    });
+    expect(claimed.body).toMatchObject({ status: 'approved', device: 'browser' });
+    // The door mints a screen device and takes no kind.
+    expect(h.app.tokens.list().find((d) => d.device === 'browser')).not.toHaveProperty('kind');
+    expect(h.service.pairing.doorOpen).toBe(false);
+  });
 });
 
 /**

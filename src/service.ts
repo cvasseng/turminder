@@ -266,10 +266,13 @@ export class Service {
     });
     // Any device token authenticating anywhere shuts the first-device door
     // (§24.5): once somebody holds a working token, there is a device to
-    // approve the next one. A no-op when the door was never open.
-    this.unsubscribeDoor = app.tokens.onAuthenticated(() =>
-      this.pairing.shutDoor('a device authenticated'),
-    );
+    // approve the next one. A no-op when the door was never open. A voice
+    // device is not "a device is in" (§24.6): it can approve nothing, so its
+    // authenticating leaves the door as it was.
+    this.unsubscribeDoor = app.tokens.onAuthenticated((_device, kind) => {
+      if (kind === 'voice') return;
+      this.pairing.shutDoor('a device authenticated');
+    });
     this.files = createFileStore(app, (rel, content, change) =>
       this.onFileWrite(rel, content, change),
     );

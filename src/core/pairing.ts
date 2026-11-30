@@ -212,7 +212,8 @@ export class PairingBroker {
     const door = this.doorOpen;
     // Nobody to approve it: the same install whose gate points at the CLI
     // (§24.3), and a pending request there would wait out its TTL for nothing.
-    if (!door && this.tokens.list().length === 0) {
+    // A voice device is nobody to approve it either (§24.6 item 4).
+    if (!door && !this.tokens.linked()) {
       return {
         error: 'nothing_linked',
         message:

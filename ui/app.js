@@ -4051,6 +4051,9 @@ function renderDevices() {
     const name = document.createElement('span');
     name.className = 'title';
     name.textContent = d.label ? `${d.label} (${d.device})` : d.device;
+    // A voice-only device (§24.6) says so, so nobody wonders why it never
+    // shows up in chat.
+    if (d.kind === 'voice') name.textContent += ' (voice only)';
     const when = document.createElement('span');
     when.className = 'when';
     const created = d.created_at ? new Date(d.created_at).toLocaleDateString() : 'unknown date';

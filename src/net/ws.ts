@@ -3,7 +3,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { log } from '../core/logger.js';
 import { errMessage } from '../core/errors.js';
-import { tokenSha256 } from '../core/tokens.js';
+import { tokenSha256, VOICE_DEVICE_REFUSAL } from '../core/tokens.js';
 import { toCallFrame } from '../model/feed.js';
 import type { Service } from '../service.js';
 import { ChannelSession } from './session.js';
@@ -179,16 +179,25 @@ export class WsGateway {
     return this.connections.size;
   }
 
-  /** Token auth on the upgrade (App. D): browsers cannot set headers here. */
-  private deviceForToken(token: string | null): string | null {
-    if (!token) return null;
-    return this.service.app.tokens.authenticate(token);
-  }
-
   private onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const url = new URL(req.url ?? '/', 'http://localhost');
     if (url.pathname !== '/ws') return;
-    const device = this.deviceForToken(url.searchParams.get('token'));
+    // Token auth on the upgrade (App. D): browsers cannot set headers here. A
+    // voice token opens no session (§24.6) — that is what keeps it from
+    // answering a confirm or approving a pairing — and is refused 403, never
+    // 401, because a 401 tells a client its token is dead (§24.4).
+    const token = url.searchParams.get('token') ?? '';
+    const auth = token ? this.service.app.tokens.verify(token, { voiceAllowed: false }) : null;
+    if (auth && 'error' in auth) {
+      l.warn(
+        { ip: req.socket.remoteAddress },
+        `ws upgrade rejected: ${VOICE_DEVICE_REFUSAL.error}`,
+      );
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const device = auth?.device ?? null;
     if (!device) {
       l.warn({ ip: req.socket.remoteAddress }, 'ws upgrade rejected: bad token');
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
@@ -244,7 +253,8 @@ export class WsGateway {
 
   /**
    * Close every socket whose token no longer authenticates — revoked, or
-   * rotated out from under it (§24.1). Driven by the store's change
+   * rotated out from under it (§24.1), or whose row has become a voice device
+   * (§24.6 item 8: a voice token opens no session, so it keeps none). Driven by the store's change
    * notification for in-process revocations, and by the heartbeat for
    * everything else: a `turminder token revoke` in another terminal is a
    * different process, and one heartbeat is the interval it takes to bite.

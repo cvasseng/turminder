@@ -1775,7 +1775,10 @@ execution on a client machine.
 Listening is not executing. A device that captures audio (§28.6) sends the
 server one utterance per trigger and receives audio back; the server still
 cannot make it do anything, and a spoken word cannot approve a `confirm`
-(§33.1) — a microphone in a room is not a device the user holds.
+(§33.1) — a microphone in a room is not a device the user holds. A device
+that only listens is given a `voice` token (§24.6), which opens no session
+and so can neither answer a confirm nor approve a pairing, whatever it
+sends.
 
 ### 14.4 Setup and file-store containment
 
@@ -1986,8 +1989,8 @@ under their own grants.
   Porcupine is ruled out by its licence. (§28.6)
 - **Voice satellites** (an M5Stack Atom on an Echo Base, or a Wyoming-style
   satellite) — the server half is device-agnostic by construction (§33): a
-  satellite is one more consumer of `/api/voice` and `/api/speak`, built when
-  someone owns the hardware. Parked 2026-08-30 for want of it.
+  satellite is one more consumer of `/api/voice` and `/api/speak`, holding a
+  `voice` token (§24.6), built when someone owns the hardware. Parked 2026-08-30 for want of it.
 - **Routing editable from chat** (a `setup.route` form rewriting
   `routes:`) — the handler-routing form (F.6) covers the one place a model's
   own choice had to be fenced; editing the purpose→route table itself is
@@ -4091,7 +4094,7 @@ machine's concern, §16.)
   reached by the assistant through `setup.token_create` and by the user
   through the UI's "connect a device" (`token.create`, App. D.1); either
   way the answer is a one-time reveal with a QR (§24.3). The CLI
-  `turminder token create <device> [--label]` exists for the one moment
+  `turminder token create <device> [--label] [--kind screen|voice]` (§24.6) exists for the one moment
   conversation is impossible — a first run in server mode, before any
   device is connected — and user-facing copy points at the assistant, not
   at it. The CLI **rotates in place** when the device exists (a person at
@@ -4400,6 +4403,70 @@ process — the same person who could have read the token off the terminal.
   install the first device is a browser (§16 holds shell-side pairing).
 
 ---
+
+### 24.6 Device kinds (normative)
+
+A device token is one of two kinds. The kind is a property of the row in
+`channels.yaml` (G.4), so it is decided by whoever created the token and
+cannot be claimed by the device that presents it.
+
+- **`screen`** — the default, and what every existing row is. Never
+  written: a row without `kind` is a screen device. It may do everything
+  §24 describes.
+- **`voice`** — a device that only listens and speaks (a satellite, a
+  button on a shelf, §16). Its token is accepted on exactly three routes:
+  `POST /api/voice`, `POST /api/speak` and `GET /api/whoami` (App. E).
+
+1. **One gate, ahead of routing.** Every other HTTP route — present or
+   future, whether or not it reads a device token (`/api/events`,
+   `/api/files/*`, uploads, embeds, `/healthz`, the static UI, pairing,
+   the OAuth callback) — answers a request bearing a voice token with `403
+   {error: "voice_device", message: "This token belongs to a voice-only
+   device. It can use /api/voice and /api/speak and nothing else."}`, and
+   the `/ws` upgrade answers it `403 Forbidden` and opens no session. The
+   allowed routes are one constant (`VOICE_DEVICE_ROUTES`); a route that
+   is not in it is refused without having to remember to check. It is
+   `403` and never `401`: a `401` tells a client its token is dead (§24.4).
+2. **What that closes.** Answering a confirm (§35.3.2), approving a
+   pairing (§24.4), `token.create`, `token.revoke`, `token.list`, sending
+   chat, and injecting an event all need a session or one of the refused
+   routes, so a voice token can do none of them. This is the mechanism
+   behind §14.3's "a microphone in a room is not a device the user holds".
+   What a voice token can still do is what speaking in the room can do: one
+   utterance in, one reply out, under the chat grant, with every `se` call
+   confirmed on a screen (§33.1).
+3. **Creating one is a terminal act.** `turminder token create <device>
+   --kind voice` is the only way to mint a voice token. `--kind` takes
+   `screen` or `voice`; anything else is a usage error, and so is `--kind
+   voice` with `--qr` (a connect link opens the chat page, which a voice
+   device cannot use). `setup.token_create` (§24.2), the `token.create`
+   frame, page-initiated pairing (§24.4) and the first-device door (§24.5)
+   always mint a screen device and take no kind. The first-device door
+   does not count a voice device as "a device is in": a voice token
+   authenticating never shuts it (§24.5's other closing conditions are
+   unchanged). Rotating an existing voice device with `--qr` and no
+   `--kind` is the same usage error, since the device stays voice.
+4. **"Linked" means a screen device.** Everything that asks whether some
+   device could approve a pairing — `GET /healthz`'s `linked`, the pairing
+   broker's `nothing_linked` — counts screen devices only. An install
+   whose only device is a voice device is not linked: the page offers the
+   first-device paths of §24.4–24.5, not "ask a linked device".
+5. **Rotation keeps the kind.** `token create` on an existing device
+   without `--kind` keeps the row's kind; with `--kind` it sets it. A
+   voice device therefore never becomes a screen device by being rotated,
+   only by a person at the terminal saying so.
+6. **Listings say it.** `kind: "voice"` rides `token.list.result` (D.1),
+   `GET /api/whoami` and `turminder token list`, present only for a voice
+   device; the UI's device list shows such a row as "<name> (voice only)".
+7. **Auth hooks.** A voice token on an allowed route is an ordinary
+   successful authentication. A voice token on a refused route is not one:
+   it fires no `onAuthenticated` hook.
+8. **A live session follows its row.** The gateway's live-socket check
+   (§24.1, revocation) treats a row that is now `voice` as gone: a screen
+   session whose row became voice without a rotation (a hand edit, a
+   revert in the data dir) is closed with `auth_failed` like a revoked
+   one, at once for an in-process change and within one heartbeat for an
+   outside one.
 
 ## 25. Conversation history search
 
@@ -6321,7 +6388,9 @@ concern. (Christer, 2026-08-29/30.)
 - **Nothing about tools changes.** The voice turn has the chat grant; the
   tiers and confirms of §11.3 apply. A `confirm` raised by a voice turn is
   delivered and *spoken* (§33.3) but **never approved by voice** in v1 —
-  a microphone in a room is not a device the user holds (§14.3, §16).
+  a microphone in a room is not a device the user holds (§14.3, §16). A
+  voice-only device's token cannot reach the door a confirm is answered
+  at (§24.6).
 
 ### 33.2 `POST /api/voice` — one utterance in, one reply out
 
@@ -7012,7 +7081,7 @@ where the answer is applied and how the wait ends.
    orphaned events, is done by `serve` alone — recovery is off unless the
    caller asks for it; a one-shot CLI command that boots the service against a live data
    dir (`tools list`, `events … --run`) never touches another process's
-   runs or cards.
+   runs or cards. §35.8 is the rest of that rule.
 
 ### 35.4 Tool results say what happened
 
@@ -7196,6 +7265,55 @@ row, every row has a tool, and the tier (`ro`/`se`) agrees. It has no
 exception list. A second test changes `turminder.yaml`, reloads, and
 asserts a tool observes the new value (35.4.4); a third asserts a declined
 form leaves `bulkArgs` and `effect` unreported (35.4.3).
+
+### 35.8 One-shot commands start no background work
+
+A CLI command other than `serve` may run beside a live service on the same
+data dir. It reads and writes the same database, so anything it starts in
+the background happens twice.
+
+1. **One profile.** Every `new Service(` in `src/cli/` except `serve`'s
+   spreads one shared constant, `ONE_SHOT_SERVICE` (`src/cli/common.ts`):
+
+   ```ts
+   { sweepMs: 0, watchMemory: false, watchFiles: false,
+     runScheduler: false, runSources: false, runQueue: false,
+     bundledDaemon: { enabled: false }, greetOnStart: false }
+   ```
+
+   A command adds to it (`rebuildIndex: true`) and never repeats or
+   re-enables one of its keys, with the one exception in (3).
+   `recoverOrphans` stays off by default (35.3.7).
+2. **`runQueue`** is a `ServiceOptions` key, on by default. Off, `start()`
+   starts neither the work queue nor the outbox's expiry sweep: no event is
+   claimed and no delivery is expired by that process. `intake.submit`
+   still writes the event, for the live service to process.
+3. **Two commands process events on purpose** and set `runQueue: true`
+   after the spread: `events inject --run` and `sources poll` without
+   `--no-process`. They drain the shared queue, so they may process an
+   event the live service would have; an event is still claimed by one
+   process only. **The claim is one conditional write:** the transition
+   to `processing` is `UPDATE events SET status = 'processing', attempts =
+   … WHERE id = ? AND status IN ('received','failed') AND attempts = ?`
+   (the `attempts` value the claimant read, so a claimant acting on a
+   stale read can neither lower the count nor skip a backoff), and a claimant
+   whose write changed no row has lost the claim — it writes no state
+   trace row, does not mark the event or its key in flight, and looks for
+   the next candidate. Every other status transition stays unconditional.
+   Nothing else in the profile comes back on for them.
+4. **So, beside a live service:** no schedule fires from a one-shot, no
+   source is polled except by `sources poll` itself, no bundled daemon
+   shows or acks a card, no onboarding greeting is requested, no
+   conversation is distilled or archived, and no memory or file watcher
+   runs. Two things still happen, on purpose: the embed and upload
+   reapers run (each deletes only what is already past its expiry, so a
+   second pass deletes nothing the first would not have), and `setup`'s
+   commit writes the `system.onboarding_ready` event it exists to write,
+   for the live service to process — that is the command's job, not
+   background work.
+5. **Guarded by a test** that reads `src/cli/*.ts` and fails on a `new
+   Service(` outside `serve.ts` whose options do not spread
+   `ONE_SHOT_SERVICE`, plus a behavioral test of (2) and (4).
 
 # Appendices — normative implementation detail
 
@@ -7742,7 +7860,7 @@ server closes.
 | `chat.send` | `{conversation_id?, text, attachments?: [upload_id], pins?: {endpoint?: string, effort?: string}}` | `chat.accepted {conversation_id, event_id}` — omitted conversation_id creates one; an unknown or expired upload id → `error(not_found)` at send time, never silently dropped (§26.2). `pins` applies the §10.6 overrides to the conversation **before the run is dequeued** — it exists because a pick made while composing the first message must govern that very message, not the one after (the one-turn lag, found live 2026-08-22); validation identical to `conversation.model`, and an invalid pin fails the send rather than half-applying |
 | `chat.history` | `{conversation_id, before_seq?, limit?=50}` | `chat.history.result {turns: [{seq, role, text, created_at, attachments?: [{upload_id, name, mime}], activity?: [{tool, ok, summary}]}], more: bool}` — the UI re-renders thumbnails via `GET /api/uploads/<id>` (§26.2). `activity` is present only on an assistant turn whose run still has `tool_call` trace rows: one entry per row in `seq` order, `summary` = `result_excerpt` cut to 200 chars. Display only, never model context (§9) |
 | `chat.stop` | `{conversation_id}` | `chat.stopped {conversation_id, run_id\|null}` — aborts the conversation's in-flight run: generation stops mid-token, what was already said persists as the turn (§20.2, no banner — the person who ended it knows), and the run settles with `error: "stopped_by_user"` (`done` when it had said something, `failed` when it had not). **The event is complete either way — a stop must never retry into a second answer.** Idempotent, the `ack` precedent: nothing running → `run_id: null`, still success, because a race with the run's own end is not an error anyone can act on |
-| `token.list` | `{}` | `token.list.result {devices: [{device, label?, created_at?, last_seen}]}` — metadata only, **never token values** (§24.1) |
+| `token.list` | `{}` | `token.list.result {devices: [{device, label?, created_at?, kind?, last_seen}]}` (`kind: "voice"` only for a voice-only device, §24.6) — metadata only, **never token values** (§24.1) |
 | `token.create` | `{device, label?}` | `token.reveal` (D.2) — the UI's "connect a device" (§24.3), driving the same create-blind machinery as `setup.token_create` rather than a second writer of G.4. The value is in the reveal and nowhere else; a duplicate name → `error(bad_frame)` naming the clash |
 | `token.revoke` | `{device}` | `token.revoked {device}` — removes the row and closes that device's live sessions immediately (§24.1); the user holding a device token is the confirmation, per the `embed.promote` precedent |
 | `conversation.list` | `{}` | `conversation.list.result {conversations: [{id, title, status, mode, last_activity_at, voice_device?}]}` — `voice_device` names the device speaking to a voice conversation (§33.1); `mode` reads `voice` for those, by derivation |
@@ -7945,7 +8063,7 @@ localStorage and uses it for `/ws`.
 | `POST /api/setup/probe` | `{url, api_key?, model?, kind?: "chat"="chat"\|"embedding"}` → chat: `{reachable, model_id?, models?: [string], context_size?, caps: {json: bool, tools: bool}, error?}`; `models` is every id the endpoint lists and `model_id` is the one these caps were **measured against** — absent `model`, the first it lists, which is all an endpoint serving one model can mean. The page re-probes with `model` when someone picks another, because a capability tag describes a model rather than an address (§10.2). The chat result also carries `efforts?: ["none"]` — the one reasoning level a probe can *verify* (§10.6): the same question asked twice, once with the endpoint's `no_think` fragment, tagged only when it reasoned the first time and not the second. Reported, never auto-written into G.2: a partial `efforts` list would deny the levels nobody measured. The key is presented as **both** `Authorization: Bearer` and `x-api-key`, since `/v1/models` is commonly served from a provider's native API rather than its OpenAI-compatible layer and the two disagree on how a key travels; embedding: `{reachable, model_id?, dimensions?, error?}` — a real `/v1/embeddings` (then native `/embedding`) round-trip whose vector length is `dimensions`; "answered at all" is never the question (§27.1's lesson). Only enabled while unconfigured |
 | `POST /api/setup/commit` | `{endpoints: [ModelEndpoint], embedding?: bool, embedding_url?}` (App. G.2) — `embedding: false` is a decline and writes no block; otherwise the URL defaults to the first endpoint's root and inherits that endpoint's `${secret:}` key reference when it *is* that root (§28.5) → writes `models.yaml`, git commit, 200. The embedding field is **offered on the setup page, optional, with the honest consequence stated** ("without it, semantic search runs on keyword overlap — everything works, recall is cruder"); it landed here after the block spent a day hand-edited and silently broken (2026-08-23). First run only, the response also carries `ui_token` so the page can open `/ws` without the operator copying it out of the terminal — the value comes from the scaffold's in-memory carrier, never from disk (§24: there is only a hash there), so a service that did not create this data dir omits the field |
 | `POST /api/events` | inject an event: `{type, payload, occurred_at?, idempotency_key?, serialization_key?}` → `{event_id}` — generic webhook/testing ingress; `webhook.<name>` types conventionally. **`source` is stamped server-side from the authenticated device** (matching the WS `event` frame, D.1) — a caller-supplied `source` is ignored: provenance comes from the token, identity from the type. Payload caps per App. A where the type declares them (§29.3) → `{error: "too_large"}` |
-| `GET /api/whoami` | bearer auth → `{device, label?}` — the authenticated identity probe; pairing UIs (§29.5) verify a token and show what it authenticated as |
+| `GET /api/whoami` | bearer auth → `{device, label?, kind?}` (`kind: "voice"` only for a voice-only device, §24.6) — the authenticated identity probe; pairing UIs (§29.5) verify a token and show what it authenticated as |
 | `POST /api/pair/request` | no auth; `{kind?: "phone"\|"browser"\|"desktop"}` → `{code, ticket, expires_in_s}` — page-initiated pairing (§24.4): the code goes on the asking device's screen, the ticket stays in it, and the approval dialog goes to the linked devices. `kind` only picks the name that dialog offers, from that closed set (the chat UI's gate sends `phone` when `matchMedia('(pointer: coarse)')` matches and `browser` otherwise; the desktop shell would send `desktop`) — anything else, or any other key, is 400 `{error: "bad_request"}`, because an unauthenticated caller writes none of the text a person reads. Past `pair_pending_max` → `{error: "too_many_pending"}`; on an install with no device token → `{error: "nothing_linked"}` |
 | `POST /api/pair/claim` | no auth; `{ticket}` → `{status: "pending"}` \| `{status: "approved", token, device}` \| `{status: "declined"}` \| `{status: "expired"}` — the waiting gate's poll (§24.4). Delivered exactly once, after which the pairing is gone; `declined` is a human cancelling the approval dialog, distinct from a code going stale; the ticket rides the body, never the URL |
 | `POST /v1/chat/completions` | OpenAI-compatible adapter (§9), streaming via SSE when `stream:true`; maps onto a fresh conversation per request unless the client passes header `X-Turminder-Conversation` |
@@ -7992,7 +8110,7 @@ CORS never gated the sending of a request, only the reading of answers, and
 bearer auth still decides both; no other `/api/*` route participates.
 
 CLI token management:
-`turminder token list|create <device> [--label] [--qr]|revoke <device>`
+`turminder token list|create <device> [--label] [--qr] [--kind screen|voice]|revoke <device>`
 — the terminal path for a first run in server mode, before any device is
 connected; once conversation exists, tokens come from asking the assistant
 (§24.1, canonical). Hashes live in `config/channels.yaml` (App. G.4);
@@ -8769,6 +8887,9 @@ devices:
     label: Work laptop            # optional; §24.1
     created_at: 2026-08-22T…Z     # optional; written by create flows
     created_by_run: 01M0…         # optional; set by setup.token_create
+  - device: kitchen-mic
+    token_sha256: …
+    kind: voice                   # optional; a voice-only device (§24.6). Absent = a screen device; `screen` is accepted on load, never written
 ```
 
 Written only by the token flows — the CLI and `setup.token_create`

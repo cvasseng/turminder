@@ -16,6 +16,7 @@ import { NoteCapturedPayload, PageCapturedPayload } from '../core/config-schemas
 import { PathRejected } from '../tools/paths.js';
 import { WsGateway } from './ws.js';
 import { handleOAuthCallback } from './oauth-callback.js';
+import { VOICE_DEVICE_REFUSAL, voiceDeviceAllowed } from '../core/tokens.js';
 
 const l = log('http');
 
@@ -45,6 +46,12 @@ const PairStartRequest = z.strictObject({
  * everything, CORS only lets the browser ask.
  */
 const EXTENSION_CORS_PATHS = new Set(['/api/whoami', '/api/events']);
+
+/** The bearer token a request presents, or '' (App. E). */
+function bearerOf(req: http.IncomingMessage): string {
+  const header = req.headers.authorization ?? '';
+  return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+}
 
 /** Raw bytes, refused past `limit` rather than buffered and then rejected. */
 async function readBytes(req: http.IncomingMessage, limit: number): Promise<Buffer> {
@@ -198,12 +205,17 @@ export class HttpServer {
   }
 
   /** Which device this request authenticated as — `/api/whoami`, and the
-   *  server-side `source` stamp on injected events (App. E, §29.3). */
+   *  server-side `source` stamp on injected events (App. E, §29.3). A voice
+   *  token counts only on a route it may use (§24.6); the gate in `handle`
+   *  has already answered it everywhere else. */
   private deviceFor(req: http.IncomingMessage): string | null {
-    const header = req.headers.authorization ?? '';
-    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const token = bearerOf(req);
     if (!token) return null;
-    return this.service.app.tokens.authenticate(token);
+    const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+    const result = this.service.app.tokens.verify(token, {
+      voiceAllowed: voiceDeviceAllowed(`${req.method} ${path}`),
+    });
+    return result && !('error' in result) ? result.device : null;
   }
 
   private json(res: http.ServerResponse, status: number, body: unknown): void {
@@ -216,6 +228,19 @@ export class HttpServer {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const route = `${req.method} ${url.pathname}`;
     try {
+      // Device kinds (§24.6): one gate, ahead of every route, so a route added
+      // later is closed to a voice token without having to remember to close
+      // it. A 403 and never a 401 — a 401 tells a client its token is dead
+      // (§24.4). The lookup fires no auth hook: a refused voice token is not
+      // an authentication, and an allowed one authenticates at its route.
+      const bearer = bearerOf(req);
+      if (
+        bearer &&
+        !voiceDeviceAllowed(route) &&
+        this.service.app.tokens.kindOf(bearer) === 'voice'
+      ) {
+        return this.json(res, 403, VOICE_DEVICE_REFUSAL);
+      }
       // Before the switch: these paths carry an id, and they are the one family
       // of routes that must never see a device token (§22.3.2).
       if (EmbedRoutes.owns(url.pathname)) return await this.embeds.handle(req, res, url);
@@ -236,12 +261,14 @@ export class HttpServer {
             status: 'ok',
             db_version: dbVersion(this.service.app.db),
             layout_version: LAYOUT_VERSION,
-            // Whether any device holds a token (§24). The chat UI's gate has to
+            // Whether any screen device holds a token (§24). The chat UI's gate has to
             // choose what to tell someone *before* it has a credential to ask
             // with: an install with devices sends them to the assistant for a
             // QR, one without has nobody to ask and gets the CLI. A boolean is
             // the whole answer — never how many, never which.
-            linked: this.service.app.tokens.list().length > 0,
+            // A voice device cannot approve anything, so it does not count
+            // (§24.6 item 4).
+            linked: this.service.app.tokens.linked(),
             // The first-device door (§24.5): present, as `true`, only while it
             // is open — the gate pairs at once when it sees it.
             ...(this.service.pairing.doorOpen ? { pair_open: true } : {}),
@@ -324,6 +351,7 @@ export class HttpServer {
           return this.json(res, 200, {
             device: identity,
             ...(row?.label ? { label: row.label } : {}),
+            ...(row?.kind ? { kind: row.kind } : {}),
           });
         }
 

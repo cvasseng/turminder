@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import YAML from 'yaml';
 import { bootstrap, type App } from '../src/app.js';
 import { tokenSha256 } from '../src/core/tokens.js';
-import { tmpDir, write } from './helpers.js';
+import { runCli, tmpDir, write } from './helpers.js';
 import { bootService, postJson, TestClient, type ServiceHarness } from './service-harness.js';
 
 /**
@@ -591,4 +591,174 @@ describe('connect.js consumes the fragment (§24.3)', () => {
     const { stored } = run('#connect=a%2Bb%2Fc&device=app');
     expect(stored['turminder.token']).toBe('a+b/c');
   });
+});
+
+/**
+ * Device kinds at the store and the terminal (§24.6). The kind is a property of
+ * the row, decided by whoever minted it: written only for a voice device, kept
+ * across a rotation that does not name one, and reachable only from the CLI.
+ */
+describe('device kinds in channels.yaml (§24.6, G.4)', () => {
+  let boot: ReturnType<typeof bootTmp> | null = null;
+  afterEach(() => {
+    boot?.cleanup();
+    boot = null;
+  });
+
+  const rowsOf = (dataDir: string): Record<string, unknown>[] =>
+    (YAML.parse(channelsText(dataDir)) as { devices: Record<string, unknown>[] }).devices;
+
+  it('writes kind: voice for a voice device and never a kind key for a screen one', () => {
+    boot = bootTmp();
+    const { app, dataDir } = boot;
+    const mic = app.tokens.create('kitchen-mic', { kind: 'voice' });
+    if ('error' in mic) throw new Error('create refused');
+    app.tokens.create('laptop');
+    app.tokens.create('tablet', { kind: 'screen' });
+
+    const rows = rowsOf(dataDir);
+    expect(rows.find((r) => r.device === 'kitchen-mic')?.kind).toBe('voice');
+    for (const device of ['ui', 'laptop', 'tablet']) {
+      expect(Object.keys(rows.find((r) => r.device === device)!)).not.toContain('kind');
+    }
+    expect(app.tokens.list().find((d) => d.device === 'kitchen-mic')?.kind).toBe('voice');
+    expect(app.tokens.list().find((d) => d.device === 'laptop')).not.toHaveProperty('kind');
+  });
+
+  it('keeps the kind across a rotation that does not name one, and changes it when one does', () => {
+    boot = bootTmp();
+    const { app, dataDir } = boot;
+    app.tokens.create('kitchen-mic', { kind: 'voice' });
+
+    app.tokens.create('kitchen-mic', { rotate: true });
+    expect(rowsOf(dataDir).find((r) => r.device === 'kitchen-mic')?.kind).toBe('voice');
+
+    app.tokens.create('kitchen-mic', { rotate: true, kind: 'screen' });
+    expect(Object.keys(rowsOf(dataDir).find((r) => r.device === 'kitchen-mic')!)).not.toContain(
+      'kind',
+    );
+  });
+
+  it('refuses a voice token to a caller that names no route, and fires no hook (default deny)', () => {
+    boot = bootTmp();
+    const { app } = boot;
+    const mic = app.tokens.create('kitchen-mic', { kind: 'voice' });
+    if ('error' in mic) throw new Error('create refused');
+    const seen: string[] = [];
+    app.tokens.onAuthenticated((device, kind) => void seen.push(`${device}:${kind}`));
+
+    expect(app.tokens.authenticate(mic.token)).toBeNull();
+    expect(app.tokens.verify(mic.token, { voiceAllowed: false })).toEqual({
+      error: 'voice_device',
+      message:
+        'This token belongs to a voice-only device. It can use /api/voice and /api/speak and nothing else.',
+    });
+    expect(seen).toEqual([]);
+    expect(app.tokens.kindOf(mic.token)).toBe('voice');
+    expect(seen).toEqual([]);
+
+    expect(app.tokens.verify(mic.token, { voiceAllowed: true })).toEqual({
+      device: 'kitchen-mic',
+      kind: 'voice',
+    });
+    expect(seen).toEqual(['kitchen-mic:voice']);
+    // A screen token is unaffected by the flag either way.
+    expect(app.tokens.authenticate(app.newUiToken!)).toBe('ui');
+    expect(seen).toEqual(['kitchen-mic:voice', 'ui:screen']);
+  });
+
+  it('refuses a kind it does not know at load', () => {
+    const t = tmpDir('turminder-tokens-');
+    try {
+      const dataDir = path.join(t.dir, 'home');
+      write(
+        path.join(dataDir, 'config', 'channels.yaml'),
+        YAML.stringify({
+          devices: [{ device: 'ui', token_sha256: 'a'.repeat(64), kind: 'speaker' }],
+        }),
+      );
+      expect(() => bootstrap({ dataDir })).toThrow(/channels\.yaml/);
+    } finally {
+      t.cleanup();
+    }
+  });
+});
+
+describe('turminder token create --kind (§24.6)', () => {
+  let t: { dir: string; cleanup: () => void };
+  afterEach(() => t?.cleanup());
+
+  const rowsAt = (root: string): Record<string, unknown>[] =>
+    (YAML.parse(channelsText(root)) as { devices: Record<string, unknown>[] }).devices;
+
+  it('mints, keeps, changes and lists the kind, and refuses what it cannot mean', async () => {
+    t = tmpDir('turminder-kind-cli-');
+    const root = path.join(t.dir, 'home');
+    expect((await runCli(['--data-dir', root, 'doctor'])).code).toBe(0);
+
+    const made = await runCli([
+      '--data-dir',
+      root,
+      'token',
+      'create',
+      'kitchen-mic',
+      '--kind',
+      'voice',
+    ]);
+    expect(made.code).toBe(0);
+    const value = made.stdout.trim();
+    expect(value).toMatch(/^[0-9a-f]{64}$/);
+    expect(rowsAt(root).find((r) => r.device === 'kitchen-mic')?.kind).toBe('voice');
+
+    const listed = await runCli(['--data-dir', root, 'token', 'list']);
+    const micLine = listed.stdout.split('\n').find((l) => l.startsWith('kitchen-mic\t'))!;
+    expect(micLine.split('\t').at(-1)).toBe('kind=voice');
+    const uiLine = listed.stdout.split('\n').find((l) => l.startsWith('ui\t'))!;
+    expect(uiLine).not.toContain('kind=');
+    expect(listed.stdout).not.toContain(value);
+
+    // Rotation without --kind keeps it.
+    expect((await runCli(['--data-dir', root, 'token', 'create', 'kitchen-mic'])).code).toBe(0);
+    expect(rowsAt(root).find((r) => r.device === 'kitchen-mic')?.kind).toBe('voice');
+
+    // Usage errors write nothing: the file is byte-identical afterwards.
+    const before = channelsText(root);
+    const qr = await runCli([
+      '--data-dir',
+      root,
+      'token',
+      'create',
+      'kitchen-mic',
+      '--kind',
+      'voice',
+      '--qr',
+    ]);
+    expect(qr.code).toBe(1);
+    expect(qr.stdout + qr.stderr).toMatch(/bad_option|--qr/);
+    const bogus = await runCli([
+      '--data-dir',
+      root,
+      'token',
+      'create',
+      'speaker',
+      '--kind',
+      'bogus',
+    ]);
+    expect(bogus.code).toBe(1);
+    expect(bogus.stdout + bogus.stderr).toMatch(/--kind must be screen\|voice/);
+    const keptQr = await runCli(['--data-dir', root, 'token', 'create', 'kitchen-mic', '--qr']);
+    expect(keptQr.code).toBe(1);
+    expect(channelsText(root)).toBe(before);
+    expect(rowsAt(root).some((r) => r.device === 'speaker')).toBe(false);
+
+    // --kind screen on a voice row makes it a screen row, with no kind key.
+    expect(
+      (await runCli(['--data-dir', root, 'token', 'create', 'kitchen-mic', '--kind', 'screen']))
+        .code,
+    ).toBe(0);
+    expect(Object.keys(rowsAt(root).find((r) => r.device === 'kitchen-mic')!)).not.toContain(
+      'kind',
+    );
+    expect(Object.keys(rowsAt(root).find((r) => r.device === 'ui')!)).not.toContain('kind');
+  }, 60_000);
 });

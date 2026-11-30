@@ -538,6 +538,8 @@ export const ChannelsDeviceSchema = z
     label: z.string().min(1).optional(),
     created_at: z.string().min(1).optional(),
     created_by_run: z.string().min(1).optional(),
+    /** §24.6: a voice-only device. Absent is a screen device; `screen` is never written. */
+    kind: z.enum(['screen', 'voice']).optional(),
   })
   .refine((d) => d.token !== undefined || d.token_sha256 !== undefined, {
     message: 'a device needs token_sha256 (or a legacy token to be healed into one)',
