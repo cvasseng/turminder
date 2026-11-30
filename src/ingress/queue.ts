@@ -133,11 +133,14 @@ export class WorkQueue {
     }
   }
 
-  /** The next runnable event, respecting per-key ordering. Does not claim it. */
-  private claimable(): EventRecord | null {
+  /**
+   * The next runnable event, respecting per-key ordering. Does not claim it.
+   * `skip` holds claims this tick already lost to another process.
+   */
+  private claimable(skip?: ReadonlySet<string>): EventRecord | null {
     const candidates = this.repos.events.eligible(nowIso(), this.maxConcurrent * 8);
     for (const ev of candidates) {
-      if (this.inFlightIds.has(ev.id)) continue;
+      if (this.inFlightIds.has(ev.id) || skip?.has(ev.id)) continue;
       const key = ev.serialization_key;
       if (key) {
         if (this.activeKeys.has(key)) continue;
@@ -150,15 +153,31 @@ export class WorkQueue {
     return null;
   }
 
-  /** Pick and claim one runnable event. */
+  /**
+   * Pick and claim one runnable event. Another process may drain the same
+   * queue (§35.8), so the claim is a conditional write: losing it leaves no
+   * trace row, no attempt and nothing in flight here, and the search goes on
+   * past the lost event rather than waiting for the next poll.
+   */
   private claimNext(): EventRecord | null {
-    const ev = this.claimable();
-    if (!ev) return null;
-    const attempts = ev.attempts + 1;
-    this.transition(ev, 'processing', { attempts });
-    if (ev.serialization_key) this.activeKeys.add(ev.serialization_key);
-    this.inFlightIds.add(ev.id);
-    return { ...ev, status: 'processing', attempts };
+    const lost = new Set<string>();
+    for (;;) {
+      const ev = this.claimable(lost);
+      if (!ev) return null;
+      const attempts = ev.attempts + 1;
+      if (!this.repos.events.claim(ev.id, ev.attempts)) {
+        lost.add(ev.id);
+        continue;
+      }
+      this.repos.trace.append(
+        'state',
+        { from: ev.status, to: 'processing' },
+        { eventId: ev.id },
+      );
+      if (ev.serialization_key) this.activeKeys.add(ev.serialization_key);
+      this.inFlightIds.add(ev.id);
+      return { ...ev, status: 'processing', attempts };
+    }
   }
 
   private async execute(event: EventRecord): Promise<void> {

@@ -166,6 +166,28 @@ export class EventsRepo {
     if (this.observer) this.announce(this.get(id));
   }
 
+  /**
+   * Claim an event for processing: the one conditional transition (§35.8).
+   * Two processes may drain one queue, and each picked its candidate from a
+   * read that is already stale by the time it writes — so the write itself
+   * decides. False means another claimant got there first and this one owns
+   * nothing; every other transition stays unconditional through `setStatus`.
+   * `readAttempts` is the count the claimant saw: a read stale enough to have
+   * missed another claimant's whole attempt must neither lower the count nor
+   * jump the backoff that attempt set.
+   */
+  claim(id: string, readAttempts: number): boolean {
+    const r = this.db
+      .prepare(
+        `UPDATE events SET status = 'processing', attempts = ?
+          WHERE id = ? AND status IN ('received','failed') AND attempts = ?`,
+      )
+      .run(readAttempts + 1, id, readAttempts);
+    if (r.changes === 0) return false;
+    if (this.observer) this.announce(this.get(id));
+    return true;
+  }
+
   setSummary(id: string, summary: string): void {
     this.db.prepare(`UPDATE events SET summary = ? WHERE id = ?`).run(summary, id);
   }
