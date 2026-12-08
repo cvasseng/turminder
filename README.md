@@ -31,7 +31,7 @@ is no tagged release, only a rolling `nightly` prerelease built from `main`.
 The context rules are what make a local model workable: 30,000 tokens per
 run, tool results capped at 4,000 characters where they enter the transcript,
 and 8 tool namespaces in the prompt until the model asks for more. The suite
-is 101 test files (`npm test`), three of which exist to keep those numbers
+is 102 test files (`npm test`), three of which exist to keep those numbers
 from drifting.
 
 ## Run it

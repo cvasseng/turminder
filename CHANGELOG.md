@@ -8,6 +8,15 @@
    `TURMINDER_GPG_KEY` names that key. Chromium keeps its sandbox through a
    shipped seccomp profile.
 
+ * `web.fetch` and `web.query` say when a site sent them to a different page
+   than the one asked for. A run that keeps missing on one host (errors,
+   redirects, empty pages) is told to stop trying addresses there, from the
+   third miss by default (`futile_target_threshold`).
+
+ * A handler that stops on its token, turn or time budget says where the run
+   went, for example `stopped: max_tokens — 9 of 13 tool calls were
+   web.fetch; 8 missed at example.test`, and the failure notice relays it.
+
  * A device can be given a voice-only token (`turminder token create <name>
    --kind voice`). It can talk and listen, and nothing else: it can't answer an
    approval, pair a device or open a chat session, and a device changed to
