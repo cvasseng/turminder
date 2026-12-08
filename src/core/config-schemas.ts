@@ -44,6 +44,7 @@ export const DataDefaultsSchema = z.strictObject({
   elide_threshold_chars: z.number().int().positive().optional(),
   elide_after_turns: z.number().int().nonnegative().optional(),
   futile_streak_threshold: z.number().int().positive().optional(),
+  futile_target_threshold: z.number().int().positive().optional(),
   spa_text_floor_chars: z.number().int().positive().optional(),
   ws_heartbeat_s: z.number().int().positive().optional(),
   ws_miss_limit: z.number().int().positive().optional(),

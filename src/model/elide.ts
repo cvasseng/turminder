@@ -427,7 +427,10 @@ function isWrapper(value: unknown): value is Record<string, unknown> & { result:
     typeof value === 'object' &&
     !Array.isArray(value) &&
     'result' in value &&
-    ('repeated_call' in value || 'repeated_write' in value || 'futile_streak' in value)
+    ('repeated_call' in value ||
+      'repeated_write' in value ||
+      'futile_streak' in value ||
+      'futile_target' in value)
   );
 }
 

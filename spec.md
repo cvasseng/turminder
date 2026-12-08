@@ -270,7 +270,8 @@ Each matched handler gets an independent agentic run:
   - schedule future events (§6);
   - **emit new events** (`events.emit`) — see provenance limits below.
 - **Budgets** (global defaults, per-handler overrides): `max_turns`,
-  `max_tokens`, `timeout_s`. Budget exhaustion → `failed`. On local
+  `max_tokens`, `timeout_s`. Budget exhaustion → `failed`, with a reason
+  that says where the run went (§37.3). On local
   inference, budgets are a *liveness* requirement, not hygiene: a runaway
   loop starves every other consumer of the GPU.
 
@@ -3149,6 +3150,10 @@ prompted into noticing this reliably; the loop can count.
   (C.1), so the pattern is measurable — how often streaks happen and
   where is a query, and the threshold gets tuned from data (§17.11), not
   anecdotes.
+- **Streaks reset; hunts don't.** A model guessing addresses on one host
+  interleaves calls that work, so this streak never builds. §37.2 counts
+  misses per target, never reset, and its wrapper takes precedence over
+  this one on the same result.
 
 ### 20.10 The silent turn
 
@@ -7243,7 +7248,7 @@ where the answer is applied and how the wait ends.
    the hint to narrow the call. Each pass frees only the deficit (a result
    is cut to `max(2000, its size − what is still owed)`), repeats until the
    room is met or nothing shrinks, and writes a `compacted` trace row with
-   `rung: 4`. A `repeated_call` / `futile_streak` wrapper keeps its note:
+   `rung: 4`. A `repeated_call` / `futile_streak` / `futile_target` (§37.2) wrapper keeps its note:
    the wrapped result is what is cut. A list the hub already capped
    (§20.3) keeps its original `_truncated.total` through the re-cut, and a
    bare string result is cut as an excerpt like any other.
@@ -7483,6 +7488,130 @@ no model endpoint. Steps:
    with a corrupt key file fails to start with the entrypoint's message,
    under a 60 s deadline (a container that keeps running is a failure).
 
+## 37. Runs that lose their way say where (normative)
+
+Observed 2026-11-28 to 2026-12-08: a news site behind a scheduled handler
+replaced its RSS feed with a redirect to its homepage. `web.fetch` reported
+`status: 200` for the feed URL, with the homepage's text. The handler said
+"use the feed, never fabricate", so the model hunted for the feed: up to 18
+fetches in a run against one host (`/rss`, `/rss.xml`, `/feed.xml`,
+`/api/rss`, `/manifest.json`, a third-party feed service). Each guess
+returned either the homepage again (not empty) or a not-found page served
+with status 200 (not an error), so neither §20.7 (the args differ) nor
+§20.9 (the results are not empty, and the homepage fetch in between reset
+the streak) fired. Runs stopped at `max_tokens`, and the failure notice
+said only "stopped: max_tokens". Six of seven days failed before the owner
+noticed. Three mechanisms, one per gap.
+
+### 37.1 `web.fetch` and `web.query` say when they were sent elsewhere
+
+`fetchPage` follows redirects (§11.2). The result now says so when the
+page that answered is a different page from the one asked for.
+
+- **Compare** the requested URL (the one `checkFetchUrl` returned, as a
+  string) with the answering URL (`res.url`, or the requested one when the
+  response has none). Normalize both the same way: lowercase the host and
+  strip one leading `www.`; strip one trailing `/` from the path (so `/`
+  becomes the empty path); drop the fragment. Scheme and port are ignored,
+  so an `http` → `https` upgrade is not a redirect. They differ when host,
+  path or query differ after normalization.
+- **When they differ**, the success result gains
+  `redirected_from: <requested URL>` (its `url` already carries the
+  answering URL) and a `note`, exactly:
+  `you asked for <requested>, but the site sent you to <answering> instead — a different page. What you asked for is not at that address.`
+  When the F.5 JS-rendered tell also applies, both ride in the one `note`
+  field, redirect sentence first, joined by one space.
+- The comparison happens on every result, cached ones included (the page
+  cache stores the answering URL; the requested key is known at the call).
+- **Not detected, deliberately:** a not-found page served with status 200.
+  Its tell is language- and site-specific prose ("Beklager, denne siden
+  finnes ikke"), and deterministic layers may only state structural facts
+  (§5.2). The target backstop below catches it by count instead, when it
+  also redirects or comes back empty.
+
+### 37.2 The target backstop
+
+§20.9 counts *consecutive* empties per namespace. A model hunting on one
+host interleaves productive calls (the homepage, which has text), so the
+streak resets. This backstop counts **misses per target, per run, never
+reset**.
+
+- **A miss is a structural fact the tool declares.** A `ToolDefinition`
+  may provide `missTarget(args, result): string | null`: the target this
+  call failed to reach, or `null` when it reached it (or has no target).
+  `ToolHandle` carries it like `isEmpty`, bundled integrations only, never
+  external MCP tools. Only `ro` tools are consulted (§20.9's reasoning: a
+  failed write names its own fix). The dispatcher calls it on the real
+  result (never the capped form) and puts the string on the outcome as
+  `missed`; a throw from it counts as `null` (fail-open).
+- **v1 ships it on `web.fetch` and `web.query`.** The target is the
+  hostname of `args.url`, lowercased, one leading `www.` stripped; `null`
+  when `args.url` does not parse. The call missed when the result is an
+  `{error}` (any code), when the tool's `isEmpty` says empty (§20.9; for
+  `web.query`, `match_count === 0`), or when it carries `redirected_from`
+  (§37.1).
+- **The loop counts** misses in a per-run map keyed by the target string
+  alone, so `web.fetch` and `web.query` against one host share a count.
+  From the `futile_target_threshold`-th miss on one target (App. A,
+  default 3), every further miss on it comes back wrapped:
+
+```jsonc
+{
+  "futile_target": "example.test",
+  "misses": 3,
+  "note": "3 calls this run to example.test have not found what you asked for (errors, redirects or empty pages). It is not there — stop trying addresses on example.test. Answer with what you have and name what is missing. 6 of 10 turns remain.",
+  "result": { /* the real output, always */ }
+}
+```
+
+  The note is that template verbatim: count, target (twice), and the
+  remaining turns computed exactly as §20.9 computes them. A call to the
+  target that did not miss is returned unwrapped and does not reset the
+  count. A §20.7 cached answer (the fourth repeat on) carries its source's
+  miss along with its emptiness, so a cached re-miss counts like any
+  other; a `ro` bundled call that throws in the dispatcher is an `{error}`
+  and is asked about like a returned one.
+- **One futility wrapper per result.** When the §20.9 streak wrapper would
+  also apply to the same result, only the target wrapper is applied (it is
+  the more specific claim); the trace records both counts. The
+  `repeated_call` / `repeated_write` wrappers stay inside it, exactly where
+  the streak wrapper sits today. `unwrapResult` and the §20.11 rung-4
+  compaction treat `futile_target` like `futile_streak`.
+- **Trace**: `tool_call` rows gain `futile_target?: int` (the miss count)
+  on results this backstop wrapped (C.1).
+- Pressure, never refusal: the call always executes and the data always
+  arrives.
+
+### 37.3 A budget stop says where the run went
+
+A run that stops on a budget (`max_tokens`, `max_turns`, `timeout`) ends
+with a reason that names the limit, not the cause. The loop knows the
+cause; it now says it.
+
+- `AgentRunResult` gains `hotspot?: string`, set only for those three stop
+  reasons and only when the run made at least one tool call. It is built
+  from the run's own calls, deterministically:
+  `<n> of <total> tool calls were <tool>` — `<tool>` the name called most
+  often (ties: the one called first), `<total>` every tool call the run
+  made (`toolCallCount`) — followed, when any target missed at least
+  `futile_target_threshold` times, by `; <m> missed at <target>`, the
+  target with the most misses (ties: the one whose final miss came first,
+  i.e. the one that reached that tied count first — not the threshold). Example: `9 of 13 tool calls were web.fetch; 8 missed at
+  example.test`.
+- The handler executor (§5.4) reports, when there is a hotspot, exactly
+  `stopped: <stopReason> — <hotspot>` (one space, em dash, one space),
+  in place of the loop's own error text — so a timeout reads
+  `stopped: timeout — …`, not `timeout after 180s — …`. Without a hotspot
+  the reported string is unchanged from before this section.
+  That string is what reaches `events.last_error`, the `error` of
+  `system.handler_failed` (App. B) and so the shipped `failure-notice`
+  handler, which relays it. `runs.error` is untouched by this section (the
+  loop's own error, else the bare stop reason): it is the queryable
+  column, and the hotspot never enters it.
+- A hostname is not a secret: §11.2's URL policy refuses in-URL
+  credentials, and only the host is kept.
+- Chat runs are untouched; their stop line already says what to raise.
+
 # Appendices — normative implementation detail
 
 These appendices are binding. Where an appendix is more specific than the
@@ -7598,6 +7727,7 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | Capture note cap (`capture_note_max_chars`) | 2000 chars | §29.3 |
 | Quick note cap (`quick_note_max_chars`) | 2000 chars | §28.7 |
 | Futility streak threshold (`futile_streak_threshold`) | 3 consecutive empty results per namespace | §20.9 |
+| Target miss threshold (`futile_target_threshold`) | 3 misses on one target per run, never reset → wrapped | §37.2 |
 | Silent-turn retries (`silent_turn_retries`) | 1 per run | §20.10 |
 | Output reserve (`output_reserve_tokens`) | max(6000, 20% of the window) | §20.11 |
 | Token estimate (`chars_per_token_estimate`) | 3 chars per token, lowered per run to the measured ratio, never raised | §20.11 |
@@ -7635,7 +7765,7 @@ the keys named there; the table above is the shipped default set.
 | `email.received` | `imap.<account>` | `{message_id, thread_id, from, to[], subject, date, body_text, attachments[{filename, mime, size}]}` |
 | `asana.inbox_item` | `asana.<workspace>` | `{section, task: {gid, name, notes, completed, due_on, due_at, created_at, modified_at, created_by, assignee, projects[], tags[], parent, permalink_url}, comments: [{at, by, text}]}` — a task arrived in (or, on other than the first poll, was already sitting in) the configured My Tasks inbox section (the `AsanaInboxSource` poller). `notes` is de-HTML'd and capped at 4000 chars. Idempotency key `asana:<gid>:<section>:<modified_at>`; serialization key `asana:<gid>` |
 | `asana.task_scheduled` | `asana.<workspace>` | same shape as `asana.inbox_item` — a task moved into the configured "do it today" section instead of the inbox, only emitted when `asana.watch_daily` is on. Same keys, section-scoped |
-| `system.handler_failed` | `system` | `{event_id, handler, error, attempts}` |
+| `system.handler_failed` | `system` | `{event_id, handler, error, attempts}` — `error` carries the run's §37.3 hotspot after a budget stop (`stopped: max_tokens — 9 of 13 tool calls were web.fetch; 8 missed at example.test`) |
 | `system.loop_suspected` | `system` | `{rejected_type, caused_by, depth}` |
 | `system.schedule_missed` | `system`, or `scheduler` when `also_fired` (§6.1 S3) | `{schedule_id, fire_at, late_by_s, note, on_miss, skipped, next_fire_at, also_fired: bool}` — one per catch-up, never one per occurrence (§6.1): `skipped` says how many went by, so a week away is one honest event rather than seven runs. Emitted whether the policy fired the occurrence late or skipped it — the miss happened either way. `also_fired` is true exactly when `fire_late` also emitted a `timer.fired` for this occurrence, which already carries `late_by_s` to its own handler — the source becomes `scheduler` rather than `system` for that case only, structurally excluding it from the shipped `failure-notice` handler (whose `match` cannot see payload fields, only the envelope, §5.2), because one outage earns one notice, not two |
 | `system.conversation_closed` | `system` | `{conversation_id, turn_count, since, auto?: true}` — it was archived: by the user, or by the §9 sweep after `conversation_archive_days` of silence, which is what `auto` says. `since` = the `distilled_at` mark before this trigger claimed it (null on a first pass); the distillation pass reads only turns after it (§8.2) |
@@ -7962,9 +8092,12 @@ default.
   field existed.
 - `tool_call` — `{tool, args, ok: bool, result_excerpt, duration_ms,
   denied?: 'not_granted'|'confirm_denied'|'confirm_timeout',
-  implicit_open?: string, futile_streak?: int, truncated_from?: int}` —
+  implicit_open?: string, futile_streak?: int, futile_target?: int,
+  truncated_from?: int}` —
   `result_excerpt` is truncated to 1000 chars; `futile_streak` present only
-  on results the §20.9 backstop wrapped; `truncated_from` only on results
+  on results the §20.9 backstop wrapped, or would have wrapped when the
+  §37.2 target wrapper took precedence; `futile_target` (the miss count)
+  only on results the §37.2 backstop wrapped; `truncated_from` only on results
   the §20.3 cap truncated, carrying what the full serialization measured, so
   the cap is tunable from queries rather than anecdotes;
   `args` stored verbatim; `implicit_open` names the namespace a
@@ -8335,9 +8468,9 @@ itself during the §11.3 confirmation round-trip. No model ever requests one.
 | tool | tier | args | returns |
 |---|---|---|---|
 | `web.search` | ro | `{query: string, max_results?: int=5, category?: "general"\|"news"\|"it"\|"science"}` | `{results: [{title, url, snippet, engine}]}` — result strings are untrusted (App. H.2) |
-| `web.fetch` | ro | `{url: string, max_chars?: int=web.fetch_max_chars, format?: "text"\|"html"="text"}` | `{url, title?, content, truncated}` — extracted text (or raw HTML); content untrusted (App. H.2). URL policy: http(s) only, no in-URL credentials, cloud-metadata addresses refused; private/LAN hosts gated by `web.fetch_allow_private_hosts` (default true). Readable types are an **allowlist**, not a blocklist (§23.6): `text/*`, `application/json`, `application/xml`, `+json`, `+xml`. Anything else → `{error: "unsupported_content", content_type, url, message}` whose message names `web.download` then `docs.outline` — it never extracts a document itself |
+| `web.fetch` | ro | `{url: string, max_chars?: int=web.fetch_max_chars, format?: "text"\|"html"="text"}` | `{url, title?, content, truncated, redirected_from?, note?}` — extracted text (or raw HTML); content untrusted (App. H.2). `url` is the page that answered; `redirected_from` and its `note` appear when that is a different page from the one asked for (§37.1). Misses (error, empty, redirected) count toward the §37.2 target backstop, keyed by host. URL policy: http(s) only, no in-URL credentials, cloud-metadata addresses refused; private/LAN hosts gated by `web.fetch_allow_private_hosts` (default true). Readable types are an **allowlist**, not a blocklist (§23.6): `text/*`, `application/json`, `application/xml`, `+json`, `+xml`. Anything else → `{error: "unsupported_content", content_type, url, message}` whose message names `web.download` then `docs.outline` — it never extracts a document itself |
 | `web.download` | se | `{url: string, path?: string (store-relative; default `download_dir`/<name from the URL>.<ext from the content type>)}` | `{path, content_type, bytes, url}` — fetches a URL and writes the bytes into the files store, so `docs.outline`/`docs.read` (F.14), `print.document` (F.19) and the index can all reach it (§23.6). Same URL policy as `web.fetch` — one door, never two. `{error: "too_large", limit_mb, message}` above `download_max_mb`, checked against `Content-Length` *and* the bytes actually read; `{error: "fetch_failed"\|"url_refused", message}` otherwise. Side-effecting because it writes the user's store, and the file is kept on purpose |
-| `web.query` | ro | `{url: string, selector?: string (CSS), find?: string (text search), attr?: string, max_matches?: int=20}` | `{url, matches: [...], match_count, truncated}` — pull specific things from a page instead of reading it whole |
+| `web.query` | ro | `{url: string, selector?: string (CSS), find?: string (text search), attr?: string, max_matches?: int=20}` | `{url, matches: [...], match_count, truncated, redirected_from?, note?}` — pull specific things from a page instead of reading it whole. `redirected_from`/`note` and the §37.2 miss rule exactly as `web.fetch` (§37.1) |
 
 `web.query` semantics (all content untrusted per H.2; same URL policy as
 `web.fetch`):

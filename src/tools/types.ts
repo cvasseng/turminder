@@ -103,6 +103,12 @@ export interface ToolDefinition<A = any> {
    */
   isEmpty?(result: unknown): boolean;
   /**
+   * The target this call failed to reach, or null when it reached it or has
+   * none (§37.2). A structural fact the tool declares, like `isEmpty`; the loop
+   * counts misses per target for the run and says so. Only `ro` tools are asked.
+   */
+  missTarget?(args: A, result: any): string | null;
+  /**
    * Arg fields that carry authored content (§20.6). After the call runs they
    * are stubbed out of the transcript, so an artifact is paid for once as
    * output tokens and never again as context. Name only the fields whose value
@@ -165,6 +171,8 @@ export interface ToolHandle {
   neverElide?: boolean;
   /** Structural emptiness (§20.9); bundled integrations only — never MCP. */
   isEmpty?(result: unknown): boolean;
+  /** The target a call missed (§37.2); bundled integrations only — never MCP. */
+  missTarget?(args: unknown, result: unknown): string | null;
   /** Content-bearing arg fields to stub after execution (§20.6). */
   bulkArgs?: readonly string[];
   /** This tool's own words for an approval dialog (§7.3); bundled only. */

@@ -96,6 +96,7 @@ data_defaults:
   conversation_idle_min: 30
   conversation_archive_days: 30 # §9 — 0 never archives
   futile_streak_threshold: 3   # §20.9
+  futile_target_threshold: 3   # §37.2
   spa_text_floor_chars: 500    # §20.9, App. F.5
 search:
   searxng_url: http://127.0.0.1:8080

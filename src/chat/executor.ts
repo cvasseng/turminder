@@ -540,6 +540,7 @@ export class ChatExecutor {
           afterTurns: config.settings.elideAfterTurns,
         },
         futileThreshold: config.settings.futileStreakThreshold,
+        futileTargetThreshold: config.settings.futileTargetThreshold,
         system,
         messages,
         ...(toolsAvailable ? { dispatcher } : {}),

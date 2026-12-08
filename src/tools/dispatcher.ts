@@ -252,6 +252,13 @@ export class GrantedDispatcher implements ToolDispatcher {
         // Structural emptiness, decided here because this is where the handle
         // is (§20.9). The loop counts; it does not judge.
         empty: isEmptyResult(handle, outcome.output),
+        // The target this read failed to reach (§37.2). From the real result:
+        // the capped excerpt form drops `redirected_from`.
+        ...missedOf(
+          handle,
+          call.args,
+          outcome.traceOutput !== undefined ? outcome.traceOutput : outcome.output,
+        ),
       };
     } catch (e) {
       l.warn({ tool: call.name, err: errMessage(e) }, 'tool execution failed');
@@ -266,6 +273,8 @@ export class GrantedDispatcher implements ToolDispatcher {
         // A write that blew up is a broken write, not a search that found
         // nothing — the same distinction `isEmptyResult` draws below.
         empty: handle.tier === 'ro',
+        // A read that threw is a miss like a returned error (§37.2).
+        ...missedOf(handle, call.args, toolError('tool_failed', errMessage(e))),
       };
     }
   }
@@ -314,6 +323,20 @@ function isEmptyResult(handle: ToolHandle, output: unknown): boolean {
     }
   }
   return handle.tier === 'ro' && isErrorReturn(output);
+}
+
+/**
+ * §37.2: only a read is asked, a throw is "no target" (fail-open), and a tool
+ * that declares nothing contributes nothing. External handles never carry one.
+ */
+function missedOf(handle: ToolHandle, args: unknown, output: unknown): { missed?: string } {
+  if (handle.tier !== 'ro' || !handle.missTarget) return {};
+  try {
+    const target = handle.missTarget(args, output);
+    return target ? { missed: target } : {};
+  } catch {
+    return {};
+  }
 }
 
 /**

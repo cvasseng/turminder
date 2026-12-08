@@ -47,6 +47,13 @@ export const DEFAULT_BUDGETS: Budgets = { maxTurns: 10, maxTokens: 30_000, timeo
 const FUTILE_STREAK_THRESHOLD = 3;
 
 /**
+ * The target backstop (§37.2, App. A `futile_target_threshold`). Misses per
+ * target, per run, never reset: a model hunting on one host interleaves calls
+ * that work, so the consecutive streak above never builds.
+ */
+const FUTILE_TARGET_THRESHOLD = 3;
+
+/**
  * Fabrication-guard retries (App. A): one per assistant response, then the
  * reserved patterns are stripped and the run carries on (§20.8). A dead run
  * would punish the user for the model imitating our own annotation.
@@ -207,6 +214,8 @@ export interface AgentRunRequest {
    * Absent uses the App. A default.
    */
   futileThreshold?: number;
+  /** Misses on one target before the §37.2 note. Absent uses the App. A default. */
+  futileTargetThreshold?: number;
   onDelta?: (text: string) => void;
   /**
    * Take back everything streamed for the turn in flight (§20.8).
@@ -280,6 +289,12 @@ export interface AgentRunResult {
   reasoningChars: number;
   stopReason: StopReason;
   error?: string;
+  /**
+   * Where a budget stop went (§37.3): `<n> of <total> tool calls were <tool>`,
+   * then `; <m> missed at <target>` once a target reached the §37.2 threshold.
+   * Set only for max_tokens / max_turns / timeout, and only after a tool call.
+   */
+  hotspot?: string;
   /**
    * Set when a dispatch result ended the run (§35.3.3) — the same value as
    * `error`, kept apart so the record can tell it from an endpoint failure.
@@ -444,6 +459,12 @@ export async function runAgent(
   // Consecutive empty results per tool namespace (§20.9), reset by any
   // non-empty result from that namespace.
   const futile = new Map<string, number>();
+  // Misses per target (§37.2), never reset, plus the call index of each
+  // target's latest miss — the hotspot's tie-break (§37.3).
+  const targetMisses = new Map<string, number>();
+  const targetLastMiss = new Map<string, number>();
+  // Calls per tool name, in first-called order (§37.3).
+  const callsByTool = new Map<string, number>();
   /**
    * Tools whose results the elision pass must leave alone (§20.4), learned
    * from the calls this run actually made. Declared statically by the tool and
@@ -452,6 +473,7 @@ export async function runAgent(
    */
   const neverElide = new Set<string>();
   const futileThreshold = req.futileThreshold ?? FUTILE_STREAK_THRESHOLD;
+  const targetThreshold = req.futileTargetThreshold ?? FUTILE_TARGET_THRESHOLD;
   let reasoningChars = 0;
   let text = '';
   const spoken: string[] = [];
@@ -1036,7 +1058,32 @@ export async function runAgent(
           let streak = futile.get(namespace) ?? 0;
           streak = outcome.empty ? streak + 1 : 0;
           futile.set(namespace, streak);
-          if (streak >= futileThreshold) {
+          let targetCount = 0;
+          let missedTarget: string | undefined;
+          if (outcome.missed) {
+            missedTarget = outcome.missed;
+            targetCount = (targetMisses.get(missedTarget) ?? 0) + 1;
+            targetMisses.set(missedTarget, targetCount);
+            targetLastMiss.set(missedTarget, toolCallCount);
+          }
+          if (missedTarget && targetCount >= targetThreshold) {
+            // One futility wrapper per result (§37.2): the target is the more
+            // specific claim, so it takes the streak wrapper's place.
+            const remaining = Math.max(0, budgets.maxTurns - turns);
+            outcome = {
+              ...outcome,
+              output: {
+                futile_target: missedTarget,
+                misses: targetCount,
+                note:
+                  `${targetCount} calls this run to ${missedTarget} have not found what you ` +
+                  `asked for (errors, redirects or empty pages). It is not there — stop trying ` +
+                  `addresses on ${missedTarget}. Answer with what you have and name what is ` +
+                  `missing. ${remaining} of ${budgets.maxTurns} turns remain.`,
+                result: outcome.output,
+              },
+            };
+          } else if (streak >= futileThreshold) {
             const remaining = Math.max(0, budgets.maxTurns - turns);
             outcome = {
               ...outcome,
@@ -1052,6 +1099,7 @@ export async function runAgent(
             };
           }
           toolCallCount += 1;
+          callsByTool.set(call.toolName, (callsByTool.get(call.toolName) ?? 0) + 1);
           toolsUsed.add(call.toolName);
           calls.push(
             outcome.effect
@@ -1082,6 +1130,9 @@ export async function runAgent(
               : {}),
             // Tuning data for §17.11: how often streaks happen, and where.
             ...(streak >= futileThreshold ? { futile_streak: streak } : {}),
+            ...(missedTarget && targetCount >= targetThreshold
+              ? { futile_target: targetCount }
+              : {}),
             ...(outcome.denied ? { denied: outcome.denied } : {}),
             // Why the toolset grew mid-run (§21.2.4).
             ...(outcome.implicitOpen ? { implicit_open: outcome.implicitOpen } : {}),
@@ -1273,6 +1324,39 @@ export async function runAgent(
     messages,
   };
   if (error) result.error = error;
+  if (
+    toolCallCount > 0 &&
+    (stopReason === 'max_tokens' || stopReason === 'max_turns' || stopReason === 'timeout')
+  ) {
+    // Where the run went (§37.3): the most-called tool (ties: first called),
+    // and the target that missed most once one reached the threshold.
+    let top = '';
+    let topCount = 0;
+    for (const [name, n] of callsByTool) {
+      if (n > topCount) {
+        top = name;
+        topCount = n;
+      }
+    }
+    let hotspot = `${topCount} of ${toolCallCount} tool calls were ${top}`;
+    let worst = '';
+    let worstCount = 0;
+    // Ties go to the target whose final miss came first, i.e. the one that
+    // reached the tied count first.
+    for (const [target, n] of targetMisses) {
+      if (n < targetThreshold) continue;
+      if (
+        n > worstCount ||
+        (n === worstCount &&
+          (targetLastMiss.get(target) ?? 0) < (targetLastMiss.get(worst) ?? 0))
+      ) {
+        worst = target;
+        worstCount = n;
+      }
+    }
+    if (worst) hotspot += `; ${worstCount} missed at ${worst}`;
+    result.hotspot = hotspot;
+  }
   if (fatalError) result.fatal = fatalError;
   return result;
 }
@@ -1350,7 +1434,7 @@ function runOutcome(
 type ToolMessage = Extract<ModelMessage, { role: 'tool' }>;
 
 /** What a §20.7 cached answer keeps of the dispatch it repeats (§35.6.3). */
-type SameCall = Pick<DispatchResult, 'traceArgs' | 'bulkArgs' | 'empty' | 'source'>;
+type SameCall = Pick<DispatchResult, 'traceArgs' | 'bulkArgs' | 'empty' | 'source' | 'missed'>;
 
 /**
  * The parts of a dispatch that describe the *call* rather than this answer to
@@ -1366,6 +1450,8 @@ function sameCall(r: DispatchResult): SameCall {
     ...(r.empty !== undefined ? { empty: r.empty } : {}),
     // So a cached repeat of an external tool stays in its server's streak.
     ...(r.source !== undefined ? { source: r.source } : {}),
+    // So a cached re-miss still counts toward its target (§37.2).
+    ...(r.missed !== undefined ? { missed: r.missed } : {}),
   };
 }
 
@@ -1445,7 +1531,10 @@ function unwrapResult(value: unknown): unknown {
     typeof v === 'object' &&
     !Array.isArray(v) &&
     'result' in v &&
-    ('repeated_call' in v || 'repeated_write' in v || 'futile_streak' in v)
+    ('repeated_call' in v ||
+      'repeated_write' in v ||
+      'futile_streak' in v ||
+      'futile_target' in v)
   ) {
     v = (v as { result: unknown }).result;
   }

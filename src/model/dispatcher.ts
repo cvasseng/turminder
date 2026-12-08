@@ -57,6 +57,12 @@ export interface DispatchResult {
    */
   empty?: boolean;
   /**
+   * The target this call failed to reach (§37.2), declared by the tool and
+   * read by the dispatcher off the real result. Absent: it reached it, or the
+   * tool names no target. The loop counts these per target for the run.
+   */
+  missed?: string;
+  /**
    * The server that serves this tool, set by the dispatcher for an external
    * (MCP) tool and only for one (§35.2). The loop counts an external tool's
    * §20.9 futility streak under it: a server's tools keep their bare names, so

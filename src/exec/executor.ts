@@ -161,6 +161,7 @@ export class HandlerExecutor {
           afterTurns: config.settings.elideAfterTurns,
         },
         futileThreshold: config.settings.futileStreakThreshold,
+        futileTargetThreshold: config.settings.futileTargetThreshold,
         system,
         messages,
         dispatcher,
@@ -197,7 +198,15 @@ export class HandlerExecutor {
       runId,
       ok,
       toolCalls: result.toolCallCount,
-      ...(ok ? {} : { error: result.error ?? `stopped: ${result.stopReason}` }),
+      // The failure a person reads says where the run went (§37.3); the
+      // `runs.error` column above keeps the bare reason, an enum to query.
+      ...(ok
+        ? {}
+        : {
+            error: result.hotspot
+              ? `stopped: ${result.stopReason} — ${result.hotspot}`
+              : (result.error ?? `stopped: ${result.stopReason}`),
+          }),
     };
   }
 }

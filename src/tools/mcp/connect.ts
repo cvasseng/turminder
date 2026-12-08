@@ -103,6 +103,11 @@ export class McpConnection {
       string,
       (args: unknown, result: unknown) => string | null
     > = new Map(),
+    /** Per-tool miss targets (§37.2). Bundled integrations only, like `isEmpty`. */
+    private readonly missTargets: ReadonlyMap<
+      string,
+      (args: unknown, result: unknown) => string | null
+    > = new Map(),
     /**
      * In-process connections are trivially alive and must stay that way: a
      * bundled integration is the same process, and it cannot drop. Read by
@@ -183,6 +188,17 @@ export class McpConnection {
         .filter((d) => d.isEmpty)
         .map((d) => [d.name, d.isEmpty!.bind(d) as (r: unknown) => boolean] as const),
     );
+    const missTargets = new Map(
+      defs
+        .filter((d) => d.missTarget)
+        .map(
+          (d) =>
+            [
+              d.name,
+              d.missTarget!.bind(d) as (args: unknown, result: unknown) => string | null,
+            ] as const,
+        ),
+    );
     const summaries = new Map(
       defs
         .filter((d) => d.confirmSummary)
@@ -219,6 +235,7 @@ export class McpConnection {
       summaries,
       awaitsHuman,
       effects,
+      missTargets,
     );
   }
 
@@ -238,6 +255,7 @@ export class McpConnection {
       new Map(),
       new Map(),
       new Set(),
+      new Map(),
       new Map(),
       new Map(),
       new Map(),
@@ -271,6 +289,7 @@ export class McpConnection {
         ...(this.bulkArgs.has(t.name) ? { bulkArgs: this.bulkArgs.get(t.name)! } : {}),
         ...(this.neverElide.has(t.name) ? { neverElide: true } : {}),
         ...(this.emptiness.has(t.name) ? { isEmpty: this.emptiness.get(t.name)! } : {}),
+        ...(this.missTargets.has(t.name) ? { missTarget: this.missTargets.get(t.name)! } : {}),
         ...(this.summaries.has(t.name) ? { confirmSummary: this.summaries.get(t.name)! } : {}),
         ...(this.effects.has(t.name) ? { effect: this.effects.get(t.name)! } : {}),
         // Half of the tool's identity (§35.2.1): an external tool is matched

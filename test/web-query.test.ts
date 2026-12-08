@@ -349,3 +349,30 @@ describe('why the tool exists (phase 19 exit criteria)', () => {
     expect(asked.matches).toEqual(['1 499 kr']);
   });
 });
+
+describe('web.query redirects (§37.1)', () => {
+  it('says so, joined with nothing else when matches were found', async () => {
+    const fetch = (async () => {
+      const res = new Response('<html><body><p id="a">hello</p></body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+      Object.defineProperty(res, 'url', { value: 'https://example.test/' });
+      return res;
+    }) as unknown as typeof globalThis.fetch;
+    const t = webQueryTools({ settings: () => DEFAULT_SETTINGS, fetch })[0]!;
+    const r = (await t.execute(
+      { url: 'https://example.test/feed/', selector: '#a' },
+      ctx,
+    )) as any;
+    expect(r.redirected_from).toBe('https://example.test/feed/');
+    expect(r.note).toBe(
+      'you asked for https://example.test/feed/, but the site sent you to https://example.test/ instead — a different page. What you asked for is not at that address.',
+    );
+    const same = (await t.execute(
+      { url: 'https://example.test/', selector: '#a' },
+      ctx,
+    )) as any;
+    expect(same.redirected_from).toBeUndefined();
+  });
+});

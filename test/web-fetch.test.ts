@@ -5,6 +5,7 @@ import { DEFAULT_SETTINGS } from '../src/core/config.js';
 import {
   checkFetchUrl,
   htmlToText,
+  PageCache,
   UrlRefused,
   webFetchTools,
 } from '../src/tools/integrations/web-fetch.js';
@@ -199,5 +200,97 @@ describe('web.fetch against a real server', () => {
 
   it('is read-only so it can auto-execute', () => {
     expect(fetchTool().tier).toBe('ro');
+  });
+});
+
+/** §37.1: said when the answering page is a different page from the one asked for. */
+describe('web.fetch redirects (§37.1)', () => {
+  const HOME =
+    '<html><head><title>Home</title></head><body><p>The homepage has plenty of readable words on it.</p></body></html>';
+  const NOTE = (asked: string, got: string) =>
+    `you asked for ${asked}, but the site sent you to ${got} instead — a different page. What you asked for is not at that address.`;
+
+  /** An upstream that answers every request as `answering`, the way a redirect does. */
+  function sending(answering: string, body = HOME) {
+    let calls = 0;
+    const fetch = (async () => {
+      calls += 1;
+      const res = new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+      Object.defineProperty(res, 'url', { value: answering });
+      return res;
+    }) as unknown as typeof globalThis.fetch;
+    return { fetch, calls: () => calls };
+  }
+  const tool = (fetch: typeof globalThis.fetch, pages?: PageCache) =>
+    webFetchTools({
+      settings: () => DEFAULT_SETTINGS,
+      fetch,
+      ...(pages ? { pages } : {}),
+    })[0]!;
+  const run = (t: ReturnType<typeof tool>, url: string) =>
+    t.execute({ url }, ctx) as Promise<any>;
+
+  it('flags a feed that redirects to the homepage, with the exact note', async () => {
+    const up = sending('https://example.test/');
+    const r = await run(tool(up.fetch), 'https://example.test/feed/');
+    expect(r.redirected_from).toBe('https://example.test/feed/');
+    expect(r.url).toBe('https://example.test/');
+    expect(r.note).toBe(NOTE('https://example.test/feed/', 'https://example.test/'));
+  });
+
+  it('does not flag an http to https upgrade on the same path', async () => {
+    const r = await run(tool(sending('https://example.test/a').fetch), 'http://example.test/a');
+    expect(r.redirected_from).toBeUndefined();
+    expect(r.note).toBeUndefined();
+  });
+
+  it('does not flag www versus the bare host, or a port', async () => {
+    const t = tool(sending('https://www.example.test/a').fetch);
+    expect((await run(t, 'https://example.test/a')).redirected_from).toBeUndefined();
+    const u = tool(sending('https://example.test:8443/a').fetch);
+    expect((await run(u, 'https://EXAMPLE.test/a')).redirected_from).toBeUndefined();
+  });
+
+  it('does not flag a trailing slash, or a fragment', async () => {
+    const t = tool(sending('https://example.test/a/').fetch);
+    expect((await run(t, 'https://example.test/a')).redirected_from).toBeUndefined();
+    const u = tool(sending('https://example.test/a').fetch);
+    expect((await run(u, 'https://example.test/a#top')).redirected_from).toBeUndefined();
+  });
+
+  it('flags a changed query', async () => {
+    const r = await run(
+      tool(sending('https://example.test/a?page=2').fetch),
+      'https://example.test/a?page=1',
+    );
+    expect(r.redirected_from).toBe('https://example.test/a?page=1');
+  });
+
+  it('joins the redirect sentence and the JS-rendered tell, redirect first', async () => {
+    const shell = `<html><body><div id="root"></div>${'<script>x</script>'.repeat(
+      1000,
+    )}</body></html>`;
+    const r = await run(
+      tool(sending('https://example.test/app', shell).fetch),
+      'https://example.test/x',
+    );
+    expect(
+      r.note.startsWith(
+        NOTE('https://example.test/x', 'https://example.test/app') + ' this page returned',
+      ),
+    ).toBe(true);
+  });
+
+  it('still flags the redirect when the page comes from the cache', async () => {
+    const up = sending('https://example.test/');
+    const t = tool(up.fetch, new PageCache());
+    await run(t, 'https://example.test/feed/');
+    const again = await run(t, 'https://example.test/feed/');
+    expect(up.calls()).toBe(1);
+    expect(again.redirected_from).toBe('https://example.test/feed/');
+    expect(again.note).toBe(NOTE('https://example.test/feed/', 'https://example.test/'));
   });
 });

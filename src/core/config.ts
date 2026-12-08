@@ -395,6 +395,8 @@ export interface Settings {
   elideAfterTurns: number;
   /** Consecutive empty results per namespace before the §20.9 note. */
   futileStreakThreshold: number;
+  /** Misses on one target per run before the §37.2 note. */
+  futileTargetThreshold: number;
   /** Extracted text below this, with 10× the markup, reads as JS-rendered. */
   spaTextFloorChars: number;
   wsHeartbeatS: number;
@@ -487,6 +489,7 @@ export const DEFAULT_SETTINGS: Settings = {
   elideThresholdChars: 2000,
   elideAfterTurns: 2,
   futileStreakThreshold: 3,
+  futileTargetThreshold: 3,
   spaTextFloorChars: 500,
   wsHeartbeatS: 30,
   wsMissLimit: 2,
@@ -664,6 +667,9 @@ export function resolveSettings(
   if (d.elide_after_turns !== undefined) s.elideAfterTurns = d.elide_after_turns;
   if (d.futile_streak_threshold !== undefined) {
     s.futileStreakThreshold = d.futile_streak_threshold;
+  }
+  if (d.futile_target_threshold !== undefined) {
+    s.futileTargetThreshold = d.futile_target_threshold;
   }
   if (d.spa_text_floor_chars !== undefined) s.spaTextFloorChars = d.spa_text_floor_chars;
   if (d.ws_heartbeat_s !== undefined) s.wsHeartbeatS = d.ws_heartbeat_s;

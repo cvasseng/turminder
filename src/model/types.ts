@@ -288,6 +288,8 @@ export interface ToolCallTrace {
   truncated_from?: number;
   /** Set on results the §20.9 backstop wrapped (C.1) — tuning data for §17.11. */
   futile_streak?: number;
+  /** Set on results the §37.2 target backstop wrapped: the target's miss count. */
+  futile_target?: number;
 }
 
 /**
