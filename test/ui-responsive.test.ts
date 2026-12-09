@@ -118,11 +118,52 @@ describe('the shell at any width (§9.1)', () => {
     );
   });
 
-  it('never focuses a text input smaller than 16px on a phone', () => {
-    const compact = css.slice(css.indexOf('@media (max-width: 639.98px)'));
-    const body = compact.slice(0, compact.indexOf('\n}\n'));
+  it('never focuses a text input smaller than 16px on a phone or any touch screen', () => {
+    // A thumb is a media feature, not a width: a landscape phone and a tablet
+    // are past `ui_compact_max` and still zoom on a 15px field.
+    const touch = css.slice(css.indexOf('@media (max-width: 639.98px), (pointer: coarse)'));
+    const body = touch.slice(0, touch.indexOf('\n}\n'));
     expect(body).toMatch(/font-size:\s*16px/);
-    expect(body).toContain('#composer textarea');
+    // Every field that sets its own smaller size, named — a generic selector
+    // loses to their ids.
+    for (const field of [
+      '#composer textarea',
+      '#gate-token',
+      '#file-editor',
+      '.form-field input',
+    ])
+      expect(body).toContain(field);
+  });
+
+  it('never lets a wide-layout splitter poke past a phone screen', () => {
+    // Unscoped, `body.drawer-open #resize-drawer { display: block }` came after
+    // the sheet rule at the same specificity and won; its -2px margin made the
+    // page 2px wider than the phone, so it panned and zoomed out.
+    const at = css.indexOf('body.drawer-open #resize-drawer {\n    display: block');
+    expect(at).toBeGreaterThan(-1);
+    expect(css.lastIndexOf('@media (min-width: 1100px)', at)).toBeGreaterThan(
+      css.lastIndexOf('\n}\n', at),
+    );
+  });
+
+  it('gives the model selector its own strip row below the sheet threshold', () => {
+    // In one row the selector's two controls pushed the rail off a phone's
+    // right edge, where `overflow-x: clip` made it simply not there.
+    const sheet = css.slice(css.indexOf('@media (max-width: 1099.98px)'));
+    const body = sheet.slice(0, sheet.indexOf('\n}\n'));
+    expect(body).toMatch(/#status\s*\{[^}]*flex-wrap:\s*wrap/);
+    expect(body).toMatch(/#model-selector\s*\{[^}]*order:\s*1;[^}]*flex:\s*1 0 100%/);
+    // Only the identity yields on the first row; no control is squeezed.
+    expect(body).toMatch(/#status > \*[^{]*\{[^}]*flex-shrink:\s*0/);
+  });
+
+  it("lets the product name give way before the Mind's name", () => {
+    expect(css).toMatch(/\.brand-name\s*\{[^}]*flex:\s*0 1000 auto/);
+  });
+
+  it('keeps the root from bouncing, pulling to refresh, or double-tap zooming', () => {
+    expect(css).toMatch(/html\s*\{[^}]*overscroll-behavior:\s*none/s);
+    expect(css).toMatch(/html\s*\{[^}]*touch-action:\s*manipulation/s);
   });
 
   it('gives the home-indicator allowance to the last row in the column', () => {
@@ -418,10 +459,12 @@ describe('the visible viewport is what the layout owns (§9.1)', () => {
     // composer is behind the keyboard. That is the entire Android bug.
     expect(viewport).toContain('interactive-widget=resizes-content');
     expect(viewport).toContain('width=device-width');
-    // 16px inputs are the no-zoom rule (§9.1); an explicit maximum-scale would
-    // be the other way of stopping zoom, and it stops pinch-zoom too.
-    expect(viewport).not.toContain('maximum-scale');
-    expect(viewport).not.toContain('user-scalable');
+    // The shell is not page-zoomable (§9.1): a zoomed shell is a composer and
+    // a strip off screen. Safari ignores `user-scalable` for pinch, so its
+    // gesture events are cancelled too.
+    expect(viewport).toContain('maximum-scale=1');
+    expect(viewport).toContain('user-scalable=no');
+    expect(js).toMatch(/'gesturestart', 'gesturechange'/);
   });
 
   it('measures for Safari, which implements neither', () => {
@@ -498,13 +541,16 @@ describe('the account overflow at phone width (§9.1)', () => {
     expect(css).toMatch(/\.strip-overflow-menu\s*\{[^}]*display:\s*contents/s);
   });
 
-  it('hides the status text and grows the glyphs at the same breakpoint', () => {
+  it('hides the status text on a phone and grows the glyphs under any thumb', () => {
     const compact = css.slice(css.indexOf('@media (max-width: 639.98px)'));
     const body = compact.slice(0, compact.indexOf('\n}\n'));
     expect(body).toMatch(/#status-text\s*\{[^}]*display:\s*none/);
-    // 18–20px: thin at 16px under a thumb, even though a mouse reads it fine.
-    expect(body).toMatch(/button\.icon svg\s*\{[^}]*width:\s*(1[89]|20)px/);
     expect(body).toContain('.strip-overflow[open]');
+    // The glyphs grow wherever there is a thumb, which includes the phone band.
+    const touch = css.slice(css.indexOf('@media (max-width: 639.98px), (pointer: coarse)'));
+    const touchBody = touch.slice(0, touch.indexOf('\n}\n'));
+    // 18–20px: thin at 16px under a thumb, even though a mouse reads it fine.
+    expect(touchBody).toMatch(/button\.icon svg\s*\{[^}]*width:\s*(1[89]|20)px/);
   });
 });
 

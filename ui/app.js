@@ -3797,16 +3797,19 @@ function sizeInput() {
 $('input').addEventListener('input', sizeInput);
 
 /* The desktop placeholder teaches a keyboard shortcut that a phone does not
-   have, in three lines of a one-line box. Compact gets the short version. */
+   have, in three lines of a one-line box. Compact gets the short version —
+   and so does any touch screen, whatever its width: an on-screen keyboard has
+   no shift+enter to teach. */
 const COMPACT = window.matchMedia('(max-width: 639.98px)');
+const SHORT_PLACEHOLDER = window.matchMedia('(max-width: 639.98px), (pointer: coarse)');
 
 function applyPlaceholder() {
-  $('input').placeholder = COMPACT.matches
+  $('input').placeholder = SHORT_PLACEHOLDER.matches
     ? 'Say something…'
     : 'Say something. Enter sends, shift+enter for a newline.';
 }
 
-COMPACT.addEventListener('change', applyPlaceholder);
+SHORT_PLACEHOLDER.addEventListener('change', applyPlaceholder);
 // Crossing the breakpoint changes how many figures the strip carries, and a
 // window that just got wider should not keep a phone's abbreviation.
 COMPACT.addEventListener('change', () => {
@@ -4547,11 +4550,13 @@ function trackVisibleViewport() {
     } else {
       root.style.setProperty('--visible-height', `${Math.round(vv.height)}px`);
       root.style.setProperty('--keyboard-inset', `${occluded}px`);
-      // iOS scrolls the layout viewport to reveal a focused field before it
-      // tells us the viewport moved. The shell has just been shortened to sit
-      // on the keyboard, so that scroll is a gap at the top and nothing else.
-      if (window.scrollY !== 0) window.scrollTo(0, 0);
     }
+    // iOS scrolls the layout viewport to reveal a focused field before it
+    // tells us the viewport moved, and does not always scroll it back when the
+    // keyboard goes. The shell is exactly as tall as what is visible either
+    // way, so any offset is a gap at one end and the strip or the composer
+    // cut off at the other.
+    if (window.scrollY !== 0) window.scrollTo(0, 0);
     // The composer's ceiling is a fraction of a number that just changed, and
     // the transcript's bottom moved with it. Follow mode decides whether we
     // chase it — the keyboard opening is not the reader asking to leave.
@@ -4566,6 +4571,14 @@ function trackVisibleViewport() {
   vv.addEventListener('resize', schedule);
   vv.addEventListener('scroll', schedule);
   measure();
+}
+
+/* The page does not zoom (§9.1). The viewport meta says so, and Chrome obeys;
+   Safari ignores `user-scalable` for pinch and only offers its own non-standard
+   gesture events to say no with. Nothing else listens for them, and a browser
+   that does not fire them loses nothing. */
+for (const type of ['gesturestart', 'gesturechange']) {
+  document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
 }
 
 $('jump').onclick = () => {

@@ -5,6 +5,7 @@ import { parseFrontmatter } from '../core/config.js';
 import {
   HandlerFrontmatterSchema,
   IdentitySchema,
+  ModelsYamlSchema,
   PersonalitySchema,
   SkillFrontmatterSchema,
   TurminderYamlSchema,
@@ -81,6 +82,16 @@ export function validateWrite(relPath: string, content: string): WriteCheck {
 
   if (normalised === 'config/turminder.yaml') {
     return checkYaml(normalised, content, TurminderYamlSchema);
+  }
+
+  // An invalid models.yaml is not a degraded install, it is an unconfigured
+  // one: the loader treats it as absent and every chat answers `not_ready`.
+  // Nothing rebuilds the model stack after a `config.write`, so the write
+  // reports success and the break waits for the next restart (2026-12-09: an
+  // endpoint "made dormant" with `classes: []`). `${secret:…}` references are
+  // plain strings to this schema, so the check needs no secrets.
+  if (normalised === 'config/models.yaml') {
+    return checkYaml(normalised, content, ModelsYamlSchema);
   }
 
   return { ok: true };

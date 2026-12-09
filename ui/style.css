@@ -23,6 +23,15 @@
 * {
   box-sizing: border-box;
 }
+/* The shell is a fixed-viewport app, not a document (§9.1). The root never
+   scrolls, so a drag that runs off the end of the transcript must not bounce
+   the whole page — on iOS that slides the strip and the composer with it — or
+   pull-to-refresh it on Android, which throws away a run mid-stream. And no
+   double-tap zoom: a double tap on a message is a reader selecting a word. */
+html {
+  overscroll-behavior: none;
+  touch-action: manipulation;
+}
 body {
   margin: 0;
   background: var(--bg);
@@ -167,6 +176,7 @@ body.sidebar-collapsed #expand {
 }
 #conversations {
   overflow-y: auto;
+  overscroll-behavior: contain;
   flex: 1;
 }
 .conv {
@@ -324,12 +334,18 @@ main {
   color: var(--line);
   flex: 0 0 auto;
 }
+/* The product name gives way first (§9.1): its shrink factor dwarfs the
+   name's, so it clips to nothing before the Mind's name loses a letter. With
+   both fixed-size, a landscape phone showed `L… | TURMINDER` — the one word
+   every reader already knows, at the cost of the one they came for. */
 .brand-name {
   font-size: 11px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--dim);
-  flex: 0 0 auto;
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 /* A hairline, not a gap: the strip runs identity → state → account → panels,
    and without it the account pair reads as two more tabs. */
@@ -375,6 +391,7 @@ main {
 #messages {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   /* The bottom is deliberately roomy: the jump badge floats over this strip,
      and without the clearance it sits on top of the last row — which, during a
      run, is the activity header the reader is watching. */
@@ -1615,16 +1632,23 @@ code {
   display: none;
   position: fixed;
   inset: 0;
+  /* Ends at the keyboard where Safari reports one (§9.1), so the token field
+     is not typed into blind. */
+  bottom: var(--keyboard-inset, 0px);
   z-index: 10;
   background: var(--bg);
-  align-items: center;
-  justify-content: center;
+  /* Centred by the form's auto margins rather than `align-items: center`:
+     on a landscape phone the form is taller than the screen, and flex centring
+     would push its top above the viewport where no scroll can reach it. */
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 24px;
 }
 body.locked #gate {
   display: flex;
 }
 #gate-form {
+  margin: auto;
   width: 100%;
   max-width: 420px;
   background: var(--panel);
@@ -2140,6 +2164,33 @@ body.locked #gate {
   body.sheet-open #scrim {
     display: block;
   }
+
+  /* The strip in one row was the wide layout's arithmetic. Here the controls
+     and the rail alone fill a phone, and two selects of up to 260px each
+     pushed the rail off the right edge, where `overflow-x: clip` hid it. So
+     the model selector is the strip's second row (§9.1), last in flex order
+     and full width, and on the first row only the name yields — every control
+     keeps its box, because a squeezed tab is a missed tap. */
+  #status {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  #status > *,
+  #status .strip-overflow-menu > * {
+    flex-shrink: 0;
+  }
+  #brand {
+    flex: 1 1 0;
+  }
+  #model-selector {
+    order: 1;
+    flex: 1 0 100%;
+    padding: 0 0 4px 6px;
+  }
+  #model-selector select {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
 }
 
 /* ── the splitters (§9.1) ──────────────────────────────────────────────────
@@ -2178,8 +2229,14 @@ body.sidebar-collapsed #resize-sidebar,
 #resize-drawer {
   display: none;
 }
-body.drawer-open #resize-drawer {
-  display: block;
+/* Wide layout only. Unscoped, this rule comes after the sheet-mode one at the
+   same specificity and wins, and the handle's -2px margin then pokes past the
+   right edge of a phone — which makes the page wider than the screen, so it
+   pans sideways and zooms out. */
+@media (min-width: 1100px) {
+  body.drawer-open #resize-drawer {
+    display: block;
+  }
 }
 /* While dragging, the pointer owns the page: a text selection started on the
    transcript would otherwise follow the drag across it. */
@@ -2218,6 +2275,35 @@ body.resizing {
     min-height: 44px;
     gap: 4px;
   }
+  /* On a phone the controls and the rail are the whole first row, so the
+     Mind's name had a dozen pixels — an ellipsis, not a name. It moves down
+     beside the model selector instead: one row that says who you are talking
+     to and on what. The `::before` is a zero-height line break, so the name
+     starts the second row at every phone width rather than tagging along
+     after the tabs on whichever phone happens to have room. */
+  #status::before {
+    content: '';
+    order: 1;
+    flex: 0 0 100%;
+  }
+  #brand,
+  #model-selector {
+    order: 2;
+  }
+  #brand {
+    flex: 0 1 auto;
+    max-width: 40%;
+    padding: 0 0 4px 6px;
+  }
+  #model-selector {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0 0 4px;
+  }
+  #model-selector select {
+    flex: 1 1 0;
+    max-width: none;
+  }
   /* The strip has run out of room for a title, a live state and a word about
      it (§9.1); the dot alone still says connected or not. */
   #status-text {
@@ -2241,36 +2327,6 @@ body.resizing {
   }
   #composer button.send {
     width: 46px;
-  }
-  /* 16px is not a taste decision: mobile Safari zooms the page in whenever a
-     focused field is smaller, and never zooms back out. */
-  #composer textarea,
-  #gate-token,
-  #device-name,
-  #device-label {
-    font-size: 16px;
-  }
-
-  /* The status bar has to hold a title, a model selector and a state dot. The
-     selector is the one that can afford to give. */
-  #model-selector select {
-    max-width: 40vw;
-  }
-
-  /* Touch targets. The box around the glyph grows to the 40px minimum, and
-     the glyph itself grows with it — 16px reads fine next to a mouse pointer
-     but is thin under a thumb at arm's length. */
-  button.icon {
-    width: 40px;
-    height: 40px;
-  }
-  button.icon svg {
-    width: 18px;
-    height: 18px;
-  }
-  .conv-btn {
-    width: 40px;
-    height: 40px;
   }
   #sidebar footer {
     padding: 6px 8px;
@@ -2332,6 +2388,41 @@ body.resizing {
   .device-fields input,
   .device-fields button {
     flex: 1 1 100%;
+  }
+}
+
+/* A thumb, at any width (§9.1). A landscape phone and a tablet are wider than
+   the phone band but no less touch, and keying these on width alone left them
+   with 28px targets and 13px fields. A narrow desktop window keeps them too,
+   as it always had. */
+@media (max-width: 639.98px), (pointer: coarse) {
+  /* 16px is not a taste decision: mobile Safari zooms the page in whenever a
+     focused field is smaller, and never zooms back out. Every text field the
+     UI has, named — the ones that set their own smaller size do it by id. */
+  #composer textarea,
+  #gate-token,
+  #device-name,
+  #device-label,
+  .device-fields input,
+  #file-editor,
+  .form-field input,
+  .form-field textarea {
+    font-size: 16px;
+  }
+  /* Touch targets. The box around the glyph grows to the 40px minimum, and
+     the glyph itself grows with it — 16px reads fine next to a mouse pointer
+     but is thin under a thumb at arm's length. */
+  button.icon {
+    width: 40px;
+    height: 40px;
+  }
+  button.icon svg {
+    width: 18px;
+    height: 18px;
+  }
+  .conv-btn {
+    width: 40px;
+    height: 40px;
   }
 }
 

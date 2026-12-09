@@ -7,10 +7,13 @@
          viewport at full height when the on-screen keyboard opens, so `dvh`
          still means the un-shrunk viewport and the composer — the last thing
          in a full-height column — sits behind the keyboard. Safari implements
-         neither this nor a `dvh` that moves; app.js measures for it (§9.1). -->
+         neither this nor a `dvh` that moves; app.js measures for it (§9.1).
+         The page does not zoom (§9.1): a zoomed shell is a composer and a
+         strip pushed off screen with no way back. `maximum-scale` is also what
+         stops Safari's zoom-on-focus; its pinch is cancelled in app.js. -->
     <meta
       name="viewport"
-      content="width=device-width, initial-scale=1, interactive-widget=resizes-content"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, interactive-widget=resizes-content"
     />
     <title>Turminder</title>
     <link rel="stylesheet" href="/style.css" />

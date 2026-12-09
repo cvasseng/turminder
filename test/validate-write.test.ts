@@ -104,6 +104,16 @@ describe('validateWrite', () => {
     expect(validateWrite('config/turminder.yaml', 'chat:\n  max_tokens: 100\n').ok).toBe(true);
   });
 
+  it('catches a models.yaml the loader would treat as no configuration at all', () => {
+    const endpoint = (classes: string) =>
+      `endpoints:\n  - name: main\n    url: https://llm.example/v1\n    api_key: \${secret:MODEL_API_KEY_MAIN}\n    classes: ${classes}\n`;
+    const result = validateWrite('config/models.yaml', endpoint('[]'));
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.detail).toMatch(/at least one class/);
+    expect(validateWrite('config/models.yaml', endpoint('[fast]')).ok).toBe(true);
+  });
+
   it('leaves paths it does not know alone', () => {
     expect(validateWrite('config/notes.md', 'anything at all').ok).toBe(true);
   });

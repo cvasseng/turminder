@@ -1,5 +1,19 @@
  # Next
 
+ * The chat UI on a phone or tablet stays put. It no longer zooms (on pinch,
+   double tap or tapping a field), pans sideways with the drawer open, bounces
+   the whole page at the end of the transcript or pulls to refresh, and
+   doesn't leave a gap where the keyboard was once it closes. Landscape phones
+   and tablets get the larger touch targets and 16px fields that phones
+   already had, and the sign-in screen scrolls when it is taller than the
+   screen. On a phone or tablet the top bar is now two rows: the model and
+   effort pickers are the second, so they and the panel buttons stay on
+   screen, and on a phone the assistant's name sits beside them.
+
+ * A `config.write` to `config/models.yaml` that the loader would reject is
+   refused with the reason, rather than committed and leaving every chat
+   answering "no model endpoint is configured yet" from the next restart.
+
  * A container image to run it on a server: a `Dockerfile`, a compose file
    and `npm run docker:smoke`, which builds it and checks file sync in both
    directions, a conflict, PDF export and gpg-held secrets end to end.

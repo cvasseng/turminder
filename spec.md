@@ -866,9 +866,19 @@ drawer's tab rail.
 
 The Mind's name leads the pair and carries the accent, because it is the one a
 reader is looking for and the one that differs between installs; the product
-name behind it is context and is set smaller. The name is also the half that
-truncates, and below `ui_compact_max` the product name is dropped entirely
-rather than costing the Mind's name the room to be legible. **The sidebar has
+name behind it is context and is set smaller. When the pair is squeezed the
+product name gives way first — it clips to nothing before the Mind's name
+loses a letter — and below `ui_compact_max` it is dropped entirely rather
+than costing the Mind's name the room to be legible.
+
+**Below `ui_sheet_max` the strip is two rows.** The controls and the rail
+alone fill a phone, and the model selector's two controls pushed the rail
+off the right edge. So the selector is the strip's second row, full width,
+and on the first row only the identity yields — no control is ever squeezed
+below its target size. Below `ui_compact_max` the Mind's name moves down to
+start that second row beside the selector (a phone's first row has no room
+for it), so the second row reads *who you are talking to, and on what*.
+Nothing in the strip is ever clipped off the edge of the page. **The sidebar has
 no header**: it is the conversation list and its footer, and nothing else.
 
 **Both columns are resizable** by a splitter on their inner edge, and the
@@ -932,7 +942,22 @@ Two further requirements, because they are correctness rather than taste:
   revealed only by `:hover` must have a `hover: none` equivalent, or it does
   not exist on a phone. Controls are at least 44px on a coarse pointer, and
   focusable text inputs are at least 16px — below that, mobile Safari zooms
-  the page and does not zoom back.
+  the page and does not zoom back. "Coarse pointer" is the media feature, not
+  a width: a landscape phone and a tablet are past `ui_compact_max` and still
+  touch, so these rules apply below `ui_compact_max` **or** under
+  `pointer: coarse`.
+- **The shell is not page-zoomable.** It is a fixed-viewport app whose
+  composer and strip are pinned to the visible edges; a zoomed page puts them
+  off screen with no way back. The viewport meta carries `maximum-scale=1,
+  user-scalable=no`, the root is `touch-action: manipulation` (no double-tap
+  zoom) and `overscroll-behavior: none` (no rubber-band of the whole shell, no
+  pull-to-refresh mid-run), and Safari's `gesturestart`/`gesturechange` are
+  cancelled because it ignores `user-scalable` for pinch. Reading size is focus
+  mode's business (`ui_focus_max`), not the browser's zoom.
+- **Nothing in the shell may be wider than the viewport.** On a phone one
+  pixel past the right edge makes the page pannable sideways and zoomed out to
+  fit — a wide-layout-only element (the splitters) is scoped to the wide
+  layout, not merely hidden by a rule a later one can override.
 
 **The visible viewport is what the layout owns**, and the on-screen keyboard is
 what makes that different from `dvh`. A keyboard changes what the reader can
@@ -8544,6 +8569,15 @@ form flow, §14.4.1), **`config/integrations.yaml`** (written only by the
 activation flows, §19.6), **`config/grants.yaml`** (written only by
 `setup.request_access`, §19.4), and **`config/channels.yaml`** (device tokens
 are CLI-managed, App. E). `message` becomes the git commit message.
+
+**A file whose shape this build defines is validated before it is written**
+— `skills/*.md`, `handlers/*.md`, `config/identity.md`,
+`config/personality.md`, `config/turminder.yaml` and `config/models.yaml` —
+and refused `{error: "invalid_content", message, detail}`, nothing written,
+when the loader would reject it. `models.yaml` matters most: the loader
+treats an invalid one as absent, so a write that committed one would leave
+every chat answering `not_ready` from the next restart, with the tool having
+reported success (2026-12-09).
 
 **`handlers/*.md` is the one carve-out with logic, not just a path fence**
 (§10.6, §19.2): `model_class`, `endpoint` and `effort` are never accepted
