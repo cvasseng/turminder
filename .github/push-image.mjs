@@ -56,7 +56,8 @@ const loaded = docker(['load', '--input', archive])
   .split('\n')
   .map((line) => /^Loaded image: (.+)$/.exec(line)?.[1])
   .filter(Boolean);
-if (loaded.length !== 1) die(`expected one image in ${archive}, docker loaded: ${loaded.join(', ') || 'none'}`);
+if (loaded.length !== 1)
+  die(`expected one image in ${archive}, docker loaded: ${loaded.join(', ') || 'none'}`);
 const source = loaded[0];
 
 const repo = `ghcr.io/${GITHUB_REPOSITORY.toLowerCase()}`;
@@ -68,6 +69,12 @@ for (const tag of tags) {
   process.stdout.write(`pushed ${repo}:${tag}\n`);
 }
 
-const digest = docker(['image', 'inspect', '--format', '{{index .RepoDigests 0}}', `${repo}:${tags[0]}`]);
+const digest = docker([
+  'image',
+  'inspect',
+  '--format',
+  '{{index .RepoDigests 0}}',
+  `${repo}:${tags[0]}`,
+]);
 process.stdout.write(`digest ${digest}\n`);
 docker(['logout', 'ghcr.io']);
