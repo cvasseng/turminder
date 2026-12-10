@@ -107,7 +107,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-22.04, macos-14, windows-latest]
+        # macos-15: the macos-14 image is retired, and GitHub cancels rather
+        # than fails a job that asks for it (see build.yml).
+        runner: [ubuntu-22.04, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v7
 

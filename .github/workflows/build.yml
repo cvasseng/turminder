@@ -98,8 +98,12 @@ jobs:
             bundles: deb,appimage
           - target: linux-arm64
             runner: ubuntu-22.04-arm
+          # macos-15, not 14: GitHub retired the macos-14 image, and a job
+          # asking for a retired image is not failed but *cancelled* within a
+          # second ("configuration … is not supported") — which marks the whole
+          # run cancelled and hides every real result beside it.
           - target: darwin-arm64
-            runner: macos-14
+            runner: macos-15
           - target: win32-x64
             runner: windows-latest
     steps:
@@ -274,3 +278,33 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
           retention-days: ${{ inputs.channel == 'nightly' && 7 || 30 }}
+
+  # §36: the service as a container image. Built and smoke-checked here so the
+  # Dockerfile is exercised every night rather than whenever someone last ran
+  # it by hand — and *only* built: nothing publishes the image (§36 leaves a
+  # registry push as a later decision), so there is no artifact to upload.
+  # The smoke script builds the image itself; running it is the build.
+  container:
+    name: container image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # The script's own JSON helper is a `node -e`; it needs no packages.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      # Ubuntu 23.10+ hosts refuse unprivileged user namespaces through
+      # AppArmor (`kernel.apparmor_restrict_unprivileged_userns`), on top of
+      # anything a container's seccomp profile allows. §36.5 step 7 checks the
+      # *image's* half — that `seccomp-chromium.json` is what lets Chromium
+      # keep its sandbox — so the runner's host policy is lifted for the job
+      # rather than letting it masquerade as a broken profile. The negative
+      # half of step 7 (no profile → sandbox error) still runs and still fails
+      # Chromium, because Docker's default seccomp profile is still applied.
+      - name: Allow user namespaces on the runner host
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build and smoke-check the image
+        run: npm run docker:smoke

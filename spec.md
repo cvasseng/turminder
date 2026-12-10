@@ -6328,7 +6328,23 @@ and smoke-tested, and Tauri bundles it.
   (`turminder-<version>-<label>.<ext>`), and exits non-zero if the tree held
   nothing for this target or two candidates for one published name. A
   release that quietly contains nothing for a platform is worse than a
-  failed build.
+  failed build. **Only the bundler's outputs are candidates:** files directly
+  under a bundle kind's directory (`bundle/<kind>/`) whose name starts with
+  `<productName>_`. The deb staging tree, the AppImage's AppDir and the
+  AppImage bundler's own helper (`bundle/appimage/tools/linuxdeploy-*.AppImage`,
+  there since late 2026-11) sit in the same tree and carry the same
+  extensions; a recursive walk lets them compete for the release's names.
+- **The container image is built and smoke-checked, not published.** A
+  `container image` job runs §36.5's `smoke.sh` on an Ubuntu runner, so the
+  Dockerfile is exercised by every release and nightly; it uploads nothing,
+  since §36 leaves a registry push for later. The runner's AppArmor
+  user-namespace restriction is lifted for the job — it is a host policy
+  stacked on top of seccomp, and step 7 checks the image's seccomp profile,
+  not the host it happens to run on.
+- **Runner images are named, and named current.** GitHub *cancels* rather
+  than fails a job whose image it has retired, which marks the whole run
+  cancelled and hides every real result in it; the macOS legs moved from
+  `macos-14` to `macos-15` when that happened (2026-12).
 - **Every release carries a `SHA256SUMS`.** Someone who did not watch the
   run has no other way to tell whether the file they downloaded is the file
   it built.
@@ -7352,7 +7368,8 @@ the background happens twice.
 
 The service on a server somewhere is a supported shape (§18.6 is its file
 half; §24.4–24.5 its device half). The image is how it gets there. It is
-built locally from the repo; nothing publishes it (a registry push is a
+built locally from the repo, and CI builds and smoke-checks it on every
+release and nightly (§32.3); nothing publishes it (a registry push is a
 later decision, not part of this section).
 
 ### 36.1 Files

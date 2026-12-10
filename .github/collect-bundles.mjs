@@ -73,18 +73,40 @@ const shippable = SHIPPABLE[target.split('-')[0]];
 const bundles = path.join(repo, 'app', 'src-tauri', 'target', 'release', 'bundle');
 if (!fs.existsSync(bundles)) die(`no bundle tree at ${bundles} — did 'tauri build' run?`);
 
+/**
+ * The bundler's own outputs are exactly the files one level under a bundle
+ * kind's directory (`bundle/deb/…`, `bundle/appimage/…`, `bundle/nsis/…`) that
+ * carry the product's name. Everything else in the tree is scaffolding: the
+ * deb's staging directory and the AppImage's AppDir hold the whole app, and
+ * the AppImage bundler now keeps its own helper beside its output
+ * (`bundle/appimage/tools/linuxdeploy-<rev>-x86_64.AppImage`). A recursive
+ * walk let that helper compete for the release's one AppImage name, and the
+ * linux-x64 leg failed on exactly that from 2026-11-28 on. The dmg
+ * bundler's read-write scratch image (`rw.<name>.dmg`) fails the prefix too.
+ */
+const productName = JSON.parse(
+  fs.readFileSync(path.join(repo, 'app', 'src-tauri', 'tauri.conf.json'), 'utf8'),
+).productName;
+if (!productName) die('app/src-tauri/tauri.conf.json names no productName');
+const prefix = `${productName}_`;
+
 fs.mkdirSync(out, { recursive: true });
 
 const collected = [];
 const taken = new Map();
-for (const entry of fs.readdirSync(bundles, { recursive: true, withFileTypes: true })) {
-  if (!entry.isFile()) continue;
-  // The dmg bundler builds through a read-write scratch image beside the real
-  // one; a run that dies mid-way leaves it there, and it is not an artifact.
-  if (entry.name.startsWith('rw.')) continue;
+const candidates = fs
+  .readdirSync(bundles, { withFileTypes: true })
+  .filter((kind) => kind.isDirectory())
+  .flatMap((kind) =>
+    fs
+      .readdirSync(path.join(bundles, kind.name), { withFileTypes: true })
+      .map((entry) => ({ entry, dir: path.join(bundles, kind.name) })),
+  );
+for (const { entry, dir } of candidates) {
+  if (!entry.isFile() || !entry.name.startsWith(prefix)) continue;
   const suffix = shippable[path.extname(entry.name).toLowerCase()];
   if (!suffix) continue;
-  const from = path.join(entry.parentPath ?? entry.path, entry.name);
+  const from = path.join(dir, entry.name);
   const name = `turminder-${version}-${label}${suffix}`;
   // Two candidates for one published name means the tree holds something this
   // run did not build; picking one silently is how the wrong bytes ship.
