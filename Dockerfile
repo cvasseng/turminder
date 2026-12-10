@@ -1,7 +1,9 @@
-# The service as a container image (§36). Built locally from the repo; nothing
-# publishes it. Both stages share one base tag so the native modules compiled
-# in the build stage load in the runtime stage (the tag is an exact patch,
-# at least two weeks old; bump both lines together).
+# The service as a container image (§36). CI builds it from a clean checkout,
+# smoke-checks it and pushes that same image to ghcr.io (§32.3, §36.6); a
+# local `docker build .` makes the same image. Both stages share one base tag
+# so the native modules compiled in the build stage load in the runtime stage
+# (the tag is an exact patch, at least two weeks old; bump both lines
+# together).
 
 FROM node:22.23.4-bookworm-slim AS build
 WORKDIR /app
@@ -35,7 +37,10 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
-COPY --from=build /app/dist ./dist
+# dist/src and dist/daemon only: tsc also compiles test/ (tsconfig includes it
+# for typechecking), and test fakes have no business in a published image.
+COPY --from=build /app/dist/src ./dist/src
+COPY --from=build /app/dist/daemon ./dist/daemon
 COPY package.json ./
 COPY ui ./ui
 COPY contrib/docker/entrypoint.sh /usr/local/bin/turminder-entrypoint

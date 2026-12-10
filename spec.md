@@ -6270,7 +6270,8 @@ number.
 
 Pushing `vX.Y.Z` is the human act; everything after it is transcription.
 `.github/release-notes.mjs` lifts that version's section out of CHANGELOG.md
-and the release body is exactly that, unedited — the changelog is already
+and the release body is exactly that, unedited apart from the generated
+lines §32.4 and §36.6 add — the changelog is already
 written for someone reading release notes rather than someone reading
 history, so a second place to say what changed is a second place to be
 wrong.
@@ -6334,13 +6335,16 @@ and smoke-tested, and Tauri bundles it.
   AppImage bundler's own helper (`bundle/appimage/tools/linuxdeploy-*.AppImage`,
   there since late 2026-11) sit in the same tree and carry the same
   extensions; a recursive walk lets them compete for the release's names.
-- **The container image is built and smoke-checked, not published.** A
-  `container image` job runs §36.5's `smoke.sh` on an Ubuntu runner, so the
-  Dockerfile is exercised by every release and nightly; it uploads nothing,
-  since §36 leaves a registry push for later. The runner's AppArmor
-  user-namespace restriction is lifted for the job — it is a host policy
-  stacked on top of seccomp, and step 7 checks the image's seccomp profile,
-  not the host it happens to run on.
+- **The container image is built, smoke-checked, then handed on.** A
+  `container image` job builds the image from the clean checkout with OCI
+  labels (`source`, `revision`, `version`, `licenses`), runs §36.5's
+  `smoke.sh` against *that* image (`TURMINDER_SMOKE_IMAGE`), and uploads it
+  as a `docker save` archive. The caller's publish job pushes those bytes
+  (§36.6); nothing rebuilds the image between the check and the registry.
+  The job is given no secrets. The runner's AppArmor user-namespace
+  restriction is lifted for the job: it is a host policy stacked on top of
+  seccomp, and step 7 checks the image's seccomp profile, not the host it
+  happens to run on.
 - **Runner images are named, and named current.** GitHub *cancels* rather
   than fails a job whose image it has retired, which marks the whole run
   cancelled and hides every real result in it; the macOS legs moved from
@@ -7368,9 +7372,10 @@ the background happens twice.
 
 The service on a server somewhere is a supported shape (§18.6 is its file
 half; §24.4–24.5 its device half). The image is how it gets there. It is
-built locally from the repo, and CI builds and smoke-checks it on every
-release and nightly (§32.3); nothing publishes it (a registry push is a
-later decision, not part of this section).
+built from the repo: CI builds and smoke-checks it on every release and
+nightly (§32.3) and publishes it to ghcr.io (36.6), and `docker build .`
+makes the same image locally. Publishing it was the owner's call, after an
+audit of what the image carries (2026-12-10).
 
 ### 36.1 Files
 
@@ -7388,7 +7393,9 @@ later decision, not part of this section).
 - **Base:** `node:<22.x.y>-bookworm-slim` for both stages, an exact patch
   tag at least two weeks old, the same tag in both. Build stage: `npm ci`,
   `npm run build`, then `npm prune --omit=dev`. Runtime stage: the pruned
-  `node_modules`, `dist/`, `ui/`, `package.json`, and whatever else the
+  `node_modules`, `dist/src/` and `dist/daemon/` (not `dist/test/`: tsc
+  compiles the tests for typechecking, and test fakes have no place in a
+  published image), `ui/`, `package.json`, and whatever else the
   running service reads relative to its install (found by running the
   image, not guessed: the UI, the setup page, the vendored scripts, the
   bundled Google client lookup). No compiler in the runtime stage.
@@ -7492,8 +7499,9 @@ sign-in does not work from a remote browser (a known limit, recorded in
 
 ### 36.5 The smoke check
 
-`contrib/docker/smoke.sh` builds the image, runs it on a fresh named
-volume with a random host port, and exits non-zero on the first failed
+`contrib/docker/smoke.sh` builds the image (or, with
+`TURMINDER_SMOKE_IMAGE` set, uses that already-built image and leaves it in
+place), runs it on a fresh named volume with a random host port, and exits non-zero on the first failed
 step, removing the container and the volume on every exit path. It needs
 no model endpoint. Steps:
 
@@ -7529,6 +7537,36 @@ no model endpoint. Steps:
    (no `private-keys-v1.d`, no `*.asc`). Then the same container started
    with a corrupt key file fails to start with the entrypoint's message,
    under a 60 s deadline (a container that keeps running is a failure).
+
+### 36.6 Publishing
+
+The image is pushed to the GitHub container registry under the
+repository's own name, `ghcr.io/<owner>/<repo>` lowercased, by the
+publish job of the channel that built it. `.github/push-image.mjs` loads
+the archive the container job saved, logs in with the workflow's token
+(`packages: write`, on stdin), and tags and pushes it:
+
+| Channel | Tags |
+|---|---|
+| release `vX.Y.Z` | `X.Y.Z`, `latest` |
+| nightly | `nightly` only: one rolling tag, for the reason §32.5 keeps one rolling release |
+
+- **Pushed before the release is created**, and the release notes gain one
+  line naming the `docker pull` command and linking *Running in a
+  container*. The line is generated, like §32.4's notices, so it cannot
+  name an image that was not pushed.
+- **amd64 only.** An arm64 image would need its own native build and smoke
+  check (§32.3's rule against cross-built artifacts applies), and is not
+  built yet.
+- **What the image may carry.** It is built from a clean checkout, so it
+  holds only what the repository already publishes, filtered further by
+  `.dockerignore`; the build stage's sources, compiler and npm cache never
+  reach the runtime stage; no build argument, label or environment variable
+  carries a secret; and the container job receives no secrets, so the
+  bundled Google client (`google-client.json`, gitignored) is never in it.
+  Container users bring their own client. A change that would put anything from the secret store, a
+  credential, or a user's data into the image is a §27 violation, not a
+  packaging detail.
 
 ## 37. Runs that lose their way say where (normative)
 

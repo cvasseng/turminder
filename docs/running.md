@@ -90,15 +90,22 @@ or the QR codes guess it from your interfaces.
 
 ## Running in a container
 
-The image is built from the repo and runs the service as an unprivileged user
-(uid 1000) with its data directory at `/data`, on one volume. Nothing publishes
-it; you build it yourself:
+The image runs the service as an unprivileged user (uid 1000) with its data
+directory at `/data`, on one volume. Each release is published as
+`ghcr.io/cvasseng/turminder:<version>` and `:latest`, and each nightly as
+`:nightly`. All of them are amd64 only. Every published image passed the same
+end-to-end check `npm run docker:smoke` runs. The seccomp profile below is
+`contrib/docker/seccomp-chromium.json` from the repo:
 
 ```sh
-docker build -t turminder:local .
 docker run -d --name turminder -p 192.0.2.10:7787:7787 -v turminder-data:/data \
-  --security-opt seccomp=contrib/docker/seccomp-chromium.json turminder:local
+  --security-opt seccomp=contrib/docker/seccomp-chromium.json \
+  ghcr.io/cvasseng/turminder:latest
 ```
+
+To build it yourself instead, run `docker build -t turminder:local .` from the
+repo root and use `turminder:local` wherever these examples name the
+published image.
 
 The seccomp profile is Docker's default plus the user-namespace calls Chromium's
 sandbox needs, with no capability added. Without it the service runs but PDF
@@ -107,7 +114,9 @@ export fails with `print_failed`. Add the same `--security-opt` to the other
 
 `contrib/docker/compose.yaml` is the same thing as a compose file, with the
 optional parts below commented out. Run it from the repo root with
-`docker compose -f contrib/docker/compose.yaml up -d --build`. The image
+`docker compose -f contrib/docker/compose.yaml up -d --build`; it builds the
+image from your checkout, and replacing its `build:` block with
+`image: ghcr.io/cvasseng/turminder:latest` runs the published one. The image
 carries git, gpg, poppler and Debian's chromium. It has no desktop
 notification tool, and the bundled daemon is off on a server anyway, so
 notifications reach you through the chat and your connected devices.
@@ -115,7 +124,7 @@ notifications reach you through the chat and your connected devices.
 The service listens on `0.0.0.0:7787` inside the container (`TURMINDER_BIND`),
 so publish the port on the address you want it reached on, as above, rather
 than on every interface. A one-off command runs against the same volume, for
-example `docker run --rm -v turminder-data:/data turminder:local token list`.
+example `docker run --rm -v turminder-data:/data ghcr.io/cvasseng/turminder:latest token list`.
 
 ### Where to put it
 
@@ -166,7 +175,7 @@ docker run -d --name turminder -p 192.0.2.10:7787:7787 -v turminder-data:/data \
   --tmpfs /run/turminder-gnupg:uid=1000,gid=1000,mode=0700 \
   -e TURMINDER_GPG_KEY=0123456789ABCDEF0123456789ABCDEF01234567 \
   --security-opt seccomp=contrib/docker/seccomp-chromium.json \
-  turminder:local
+  ghcr.io/cvasseng/turminder:latest
 ```
 
 With compose, uncomment the `secrets`, `tmpfs` and `TURMINDER_GPG_KEY` lines

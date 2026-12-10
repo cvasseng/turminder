@@ -8,7 +8,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 RUN_ID="smoke-$$-$(date +%s)"
-IMAGE="turminder:$RUN_ID"
+# TURMINDER_SMOKE_IMAGE names an image already built (CI checks the exact image
+# it then publishes, §32.3): the build step is skipped and the image is kept.
+IMAGE="${TURMINDER_SMOKE_IMAGE:-turminder:$RUN_ID}"
 C1="tm-$RUN_ID-a"
 C2="tm-$RUN_ID-b"
 C3="tm-$RUN_ID-c"
@@ -25,7 +27,7 @@ cleanup() {
   set +e
   docker rm -f "$C1" "$C2" "$C3" "$C4" >/dev/null 2>&1
   docker volume rm -f "$V1" "$V2" >/dev/null 2>&1
-  docker image rm -f "$IMAGE" >/dev/null 2>&1
+  [ -n "${TURMINDER_SMOKE_IMAGE:-}" ] || docker image rm -f "$IMAGE" >/dev/null 2>&1
   rm -rf "$WORK"
   if [ "$rc" -ne 0 ]; then echo "SMOKE FAILED (exit $rc)" >&2; fi
   exit "$rc"
@@ -77,9 +79,15 @@ manifest_sha() { # <path> -> sha256 or empty
       });' "$1"
 }
 
-step "build the image"
-docker build -t "$IMAGE" . >"$WORK/build.log" 2>&1 || { tail -30 "$WORK/build.log" >&2; fail "docker build"; }
-ok "built $IMAGE ($(docker image inspect -f '{{.Size}}' "$IMAGE") bytes)"
+if [ -n "${TURMINDER_SMOKE_IMAGE:-}" ]; then
+  step "use the prebuilt image"
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "no image $IMAGE"
+  ok "using $IMAGE ($(docker image inspect -f '{{.Size}}' "$IMAGE") bytes)"
+else
+  step "build the image"
+  docker build -t "$IMAGE" . >"$WORK/build.log" 2>&1 || { tail -30 "$WORK/build.log" >&2; fail "docker build"; }
+  ok "built $IMAGE ($(docker image inspect -f '{{.Size}}' "$IMAGE") bytes)"
+fi
 
 # 1 ---------------------------------------------------------------------------
 step "1. healthz answers ok; the process is uid 1000"

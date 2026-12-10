@@ -14,9 +14,12 @@
    refused with the reason, rather than committed and leaving every chat
    answering "no model endpoint is configured yet" from the next restart.
 
- * A container image to run it on a server: a `Dockerfile`, a compose file
-   and `npm run docker:smoke`, which builds it and checks file sync in both
-   directions, a conflict, PDF export and gpg-held secrets end to end.
+ * A container image to run it on a server, published as
+   `ghcr.io/cvasseng/turminder` (`:latest` and the version for each release,
+   `:nightly` for nightlies; amd64). The repo carries the `Dockerfile`, a
+   compose file and `npm run docker:smoke`, which every published image has
+   passed: it checks file sync in both directions, a conflict, PDF export and
+   gpg-held secrets end to end.
    Secrets go either in a plain file on the data volume or in gpg with the key
    mounted from outside, so a copy of the volume can't open them;
    `TURMINDER_GPG_KEY` names that key. Chromium keeps its sandbox through a

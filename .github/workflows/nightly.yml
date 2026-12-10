@@ -60,6 +60,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # ghcr.io (§36.6): the image is pushed under this repository's name.
+      packages: write
     steps:
       - uses: actions/checkout@v7
 
@@ -125,6 +127,26 @@ jobs:
 
       # Replaced rather than added to: the release named `nightly` is a
       # position, not an event, and it holds exactly one night's build.
+      # Before the release exists, so the pull line in its notes never names
+      # an image that is not there yet.
+      - name: Push the container image
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node .github/push-image.mjs \
+            --archive incoming/container-image/turminder-image.tar.gz \
+            --tags nightly
+          {
+            cat notes.md
+            echo
+            echo "---"
+            echo
+            echo "Container image: \`docker pull ghcr.io/${GITHUB_REPOSITORY,,}:nightly\` — see"
+            echo "[Running in a container](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/running.md)."
+          } > notes.new
+          mv notes.new notes.md
+
       - name: Publish
         shell: bash
         env:

@@ -279,21 +279,37 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.channel == 'nightly' && 7 || 30 }}
 
-  # §36: the service as a container image. Built and smoke-checked here so the
-  # Dockerfile is exercised every night rather than whenever someone last ran
-  # it by hand — and *only* built: nothing publishes the image (§36 leaves a
-  # registry push as a later decision), so there is no artifact to upload.
-  # The smoke script builds the image itself; running it is the build.
+  # §36: the service as a container image, built here and smoke-checked
+  # (§36.5) so the Dockerfile is exercised by every release and nightly. The
+  # image the smoke check passed is the one handed on: the callers' publish
+  # jobs push exactly these bytes to ghcr.io (§36.6), never a rebuild.
+  #
+  # No secrets reach this job or the build: the image is built from the clean
+  # checkout, so it can only hold what the repository already publishes, and
+  # the bundled Google client (`google-client.json`) stays out; container
+  # users bring their own.
   container:
     name: container image
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
-      # The script's own JSON helper is a `node -e`; it needs no packages.
+      # The smoke script's JSON helper is a `node -e`; it needs no packages.
       - uses: actions/setup-node@v5
         with:
           node-version: '22'
+
+      # OCI labels: `source` is what links the package on ghcr.io to this
+      # repository (and lets it inherit the repository's visibility); the
+      # version is the channel's, as every other artifact's name carries it.
+      - name: Build the image
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${{ inputs.version }}" \
+            --label "org.opencontainers.image.licenses=$(node -p "require('./package.json').license")" \
+            -t turminder:ci .
 
       # Ubuntu 23.10+ hosts refuse unprivileged user namespaces through
       # AppArmor (`kernel.apparmor_restrict_unprivileged_userns`), on top of
@@ -306,5 +322,19 @@ jobs:
       - name: Allow user namespaces on the runner host
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Build and smoke-check the image
+      - name: Smoke-check the image
         run: npm run docker:smoke
+        env:
+          TURMINDER_SMOKE_IMAGE: turminder:ci
+
+      - name: Save the image
+        run: docker save turminder:ci | gzip -1 > turminder-image.tar.gz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: container-image
+          path: turminder-image.tar.gz
+          if-no-files-found: error
+          # Already gzipped; a second pass costs minutes and saves nothing.
+          compression-level: 0
+          retention-days: ${{ inputs.channel == 'nightly' && 7 || 30 }}
