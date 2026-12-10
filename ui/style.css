@@ -1586,6 +1586,10 @@ button.icon[aria-selected='true'] {
 .setup h1 {
   font-size: 20px;
 }
+.setup h2 {
+  font-size: 16px;
+  margin-top: 32px;
+}
 .setup p {
   color: var(--dim);
 }

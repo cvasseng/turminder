@@ -72,6 +72,78 @@
       </p>
       <p class="hint" id="embeddings-note"></p>
 
+      <div class="row">
+        <input
+          id="emb-url"
+          placeholder="Separate embeddings address (optional), e.g. http://localhost:8081"
+          spellcheck="false"
+        />
+        <button id="emb-probe">Probe</button>
+      </div>
+      <div class="row">
+        <input
+          id="emb-key"
+          type="password"
+          placeholder="Key for that address (optional)"
+          spellcheck="false"
+          autocomplete="off"
+        />
+      </div>
+      <p class="hint">
+        A llama.cpp chat server started without <code>--embeddings</code> cannot embed, so
+        embeddings often live on a second server. An address here wins over the box above. With
+        no key typed, the chat key is reused only when the address is on the same host as the
+        chat endpoint — never sent anywhere else.
+      </p>
+      <div id="emb-result" class="hint"></div>
+
+      <h2>Speech</h2>
+      <p class="hint">
+        Optional. Without a speech-to-text and a text-to-speech endpoint, voice is off and
+        everything else works. They can be added later from chat. Each address is probed before
+        anything is written, and one you fill in must pass before Save.
+      </p>
+
+      <div class="row">
+        <input
+          id="stt-url"
+          placeholder="Speech to text address (optional), e.g. http://localhost:8082"
+          spellcheck="false"
+        />
+        <button id="stt-probe">Probe</button>
+      </div>
+      <div class="row">
+        <input
+          id="stt-key"
+          type="password"
+          placeholder="Key for that address (optional)"
+          spellcheck="false"
+          autocomplete="off"
+        />
+      </div>
+      <div id="stt-result" class="hint"></div>
+
+      <div class="row">
+        <input
+          id="tts-url"
+          placeholder="Text to speech address (optional), e.g. http://localhost:8083"
+          spellcheck="false"
+        />
+        <button id="tts-probe">Probe</button>
+      </div>
+      <div class="row">
+        <input
+          id="tts-key"
+          type="password"
+          placeholder="Key for that address (optional)"
+          spellcheck="false"
+          autocomplete="off"
+        />
+      </div>
+      <div id="tts-result" class="hint"></div>
+
+      <div id="services-note" class="note" hidden></div>
+
       <div id="result"></div>
     </div>
     <script src="/connect.js"></script>
