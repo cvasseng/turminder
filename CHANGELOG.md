@@ -1,5 +1,13 @@
  # Next
 
+ * The setup page can point embeddings, speech-to-text and text-to-speech at
+   their own addresses, each with its own optional key, for an install that
+   runs them on separate servers. Each address is probed before Save, and one
+   that is filled in but hasn't passed blocks it. A blank key reuses the chat
+   key only for an address on the same server. Probing a speech server that
+   offers both directions (Speaches, for example) now picks a model of the
+   right kind, instead of trying to transcribe with a voice.
+
  * The chat UI on a phone or tablet stays put. It no longer zooms (on pinch,
    double tap or tapping a field), pans sideways with the drawer open, bounces
    the whole page at the end of the transcript or pulls to refresh, and

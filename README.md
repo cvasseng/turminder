@@ -48,7 +48,8 @@ Then open `http://127.0.0.1:7787`:
 
 1. Setup. Pick one of 11 provider presets or type your own base URL, choose
    which model to use, and it probes what that model can actually do before
-   writing any config.
+   writing any config. Embeddings, speech-to-text and text-to-speech can
+   optionally point at their own addresses, and each one is probed too.
 2. Onboarding. The assistant introduces itself, picks its name, asks yours,
    and writes its own identity files.
 3. Talk to it. "Set up asana", "set up google calendar", or ask it to
