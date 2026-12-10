@@ -6,7 +6,12 @@ import { errMessage } from '../core/errors.js';
 import { ModelEndpointSchema } from '../core/config-schemas.js';
 import { modelApiKeyName } from '../core/config.js';
 import { DEFAULT_ROUTES } from '../model/routes.js';
-import { normaliseEndpointUrl, probeEmbeddings, probeEndpoint } from '../model/probe.js';
+import {
+  normaliseEndpointUrl,
+  probeEmbeddings,
+  probeEndpoint,
+  probeSpeech,
+} from '../model/probe.js';
 import type { Service } from '../service.js';
 
 const l = log('setup');
@@ -24,9 +29,17 @@ export const ProbeRequest = z.object({
    * Which half of App. E's probe to run. `embedding` asks whether this address
    * can embed at all — the setup page asks before offering the box, because a
    * hardcoded list of who has an embeddings API is a list that goes stale
-   * (§28.5: the provider list is a convenience, never an authority).
+   * (§28.5: the provider list is a convenience, never an authority). `stt` and
+   * `tts` run §10.9's speech probe against the address given.
    */
-  kind: z.enum(['chat', 'embedding']).default('chat'),
+  kind: z.enum(['chat', 'embedding', 'stt', 'tts']).default('chat'),
+});
+
+/** A speech endpoint the page probed at its own address (§28.5, App. E). */
+const SpeechCommit = z.object({
+  url: z.string().min(1),
+  api_key: z.string().optional(),
+  model: z.string().optional(),
 });
 
 export const CommitRequest = z.object({
@@ -37,8 +50,13 @@ export const CommitRequest = z.object({
    * provider that charges per embedding is a reason to say no.
    */
   embedding_url: z.string().optional(),
+  /** The key typed for `embedding_url` alone — never the chat key (§28.5). */
+  embedding_api_key: z.string().optional(),
   /** `false` when the user declined an embedding endpoint outright. */
   embedding: z.boolean().optional(),
+  /** Optional speech endpoints at their own addresses (§28.5). */
+  stt: SpeechCommit.optional(),
+  tts: SpeechCommit.optional(),
 });
 
 export interface SetupStatus {
@@ -71,6 +89,9 @@ export async function handleProbe(body: unknown): Promise<unknown> {
     // watching a setup page.
     return probeEmbeddings(req.url, { ...opts, timeoutMs: 30_000 });
   }
+  if (req.kind === 'stt' || req.kind === 'tts') {
+    return probeSpeech(req.kind, req.url, { ...opts, timeoutMs: 90_000 });
+  }
   return probeEndpoint(req.url, { ...opts, timeoutMs: 90_000 });
 }
 
@@ -85,6 +106,21 @@ export function handleCommit(
   const req = CommitRequest.parse(body);
   const home = service.app.home;
   const file = home.path('config', 'models.yaml');
+
+  /**
+   * A key typed for an added endpoint goes to the secret store under that
+   * endpoint's own name and the config holds the reference (§27). `undefined`
+   * when none was typed — the caller decides whether to inherit.
+   */
+  const storeOwnKey = (endpointName: string, typed: string | undefined): string | undefined => {
+    if (!typed) return undefined;
+    if (typed.startsWith('${secret:')) return typed;
+    const key = modelApiKeyName(endpointName);
+    const stored = service.app.config.secretStore.set(key, typed);
+    if ('error' in stored) throw new Error(stored.message);
+    service.app.config.reload();
+    return `\${secret:${key}}`;
+  };
 
   /**
    * An API key is a credential, so it goes to the secret store and the config
@@ -122,24 +158,41 @@ export function handleCommit(
   // user did not say no, and never point a hosted endpoint at one implicitly.
   const derived = req.endpoints[0] ? normaliseEndpointUrl(req.endpoints[0].url).root : null;
   const embeddingUrl = req.embedding === false ? null : (req.embedding_url ?? derived);
+  const inherited = (url: string): unknown =>
+    derived && normaliseEndpointUrl(url).root === derived ? endpoints[0]?.api_key : undefined;
   if (embeddingUrl) {
     /**
-     * The same credential, when it is the same address.
+     * The same credential, when it is the same root.
      *
      * The setup page offers the box because a probe *carrying the key* got a
      * vector back; committing the URL without the key would auto-check a
      * capability that then 401s on the first index build. The reference is
      * reused rather than the value — the endpoint above already put it in the
-     * secret store (§27), and there is no second copy to keep in step.
+     * secret store (§27), and there is no second copy to keep in step. A
+     * different root gets no inherited key: a credential is never sent to an
+     * address it was not typed for (§28.5).
      */
-    const sameHost = embeddingUrl === derived;
-    const key = sameHost ? endpoints[0]?.api_key : undefined;
+    const key = storeOwnKey('embedding', req.embedding_api_key) ?? inherited(embeddingUrl);
     endpoints.push({
       name: 'embedding',
       kind: 'embedding',
       url: embeddingUrl,
       ...(key ? { api_key: key } : {}),
     });
+  }
+  const speech: ('stt' | 'tts')[] = [];
+  for (const kind of ['stt', 'tts'] as const) {
+    const s = req[kind];
+    if (!s) continue;
+    const key = storeOwnKey(kind, s.api_key) ?? inherited(s.url);
+    endpoints.push({
+      name: kind,
+      kind,
+      url: normaliseEndpointUrl(s.url).api,
+      ...(s.model ? { model: s.model } : {}),
+      ...(key ? { api_key: key } : {}),
+    });
+    speech.push(kind);
   }
   const doc: Record<string, unknown> = { endpoints };
   /**
@@ -157,6 +210,7 @@ export function handleCommit(
     memory: DEFAULT_ROUTES.memory,
   };
   if (embeddingUrl) routes.embedding = { endpoint: 'embedding' };
+  for (const kind of speech) routes[kind] = { endpoint: kind };
   doc.routes = routes;
 
   const yamlDoc = new YAML.Document(doc);

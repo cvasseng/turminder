@@ -284,6 +284,79 @@ describe('probeSpeech (§10.2, §10.9, V1.4)', () => {
   });
 });
 
+describe('probeSpeech picks a model of its own kind (§10.9)', () => {
+  let fake: FakeSpeech;
+  let url: string;
+
+  beforeEach(async () => {
+    fake = new FakeSpeech();
+    url = await fake.start();
+  });
+  afterEach(async () => {
+    await fake.stop();
+  });
+
+  /** `/models` answers with this listing; every other route reaches the fake. */
+  const listing =
+    (entries: Record<string, unknown>[]): typeof globalThis.fetch =>
+    (input, init) => {
+      const target =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (target.endsWith('/models') && !init?.method) {
+        return Promise.resolve(Response.json({ object: 'list', data: entries }));
+      }
+      return globalThis.fetch(input, init);
+    };
+
+  // Speaches' shape: synthesisers listed before transcribers.
+  const speaches = [
+    { id: 'voice-a', task: 'text-to-speech' },
+    { id: 'voice-b', task: 'text-to-speech' },
+    { id: 'whisper-a', task: 'automatic-speech-recognition' },
+    { id: 'whisper-b', task: 'automatic-speech-recognition' },
+  ];
+
+  it('measures the first transcriber, not the first listed id, and offers only transcribers', async () => {
+    const r = (await probeSpeech('stt', url, { fetch: listing(speaches) })) as SttProbeResult;
+    expect(r.model_id).toBe('whisper-a');
+    expect(r.models).toEqual(['whisper-a', 'whisper-b']);
+    expect(
+      fake.requests.find((q) => q.path.endsWith('/audio/transcriptions'))!.fields.model,
+    ).toBe('whisper-a');
+  });
+
+  it('measures the first synthesiser for tts and offers only synthesisers', async () => {
+    const r = (await probeSpeech('tts', url, { fetch: listing(speaches) })) as TtsProbeResult;
+    expect(r.model_id).toBe('voice-a');
+    expect(r.models).toEqual(['voice-a', 'voice-b']);
+  });
+
+  it('lets an explicit model win over the candidates', async () => {
+    const r = (await probeSpeech('stt', url, {
+      fetch: listing(speaches),
+      model: 'whisper-b',
+    })) as SttProbeResult;
+    expect(r.model_id).toBe('whisper-b');
+    expect(r.models).toEqual(['whisper-a', 'whisper-b']);
+  });
+
+  it('treats every id as a candidate when no entry carries a task (regression)', async () => {
+    const r = (await probeSpeech('stt', url, {
+      fetch: listing([{ id: 'one' }, { id: 'two' }]),
+    })) as SttProbeResult;
+    expect(r.model_id).toBe('one');
+    expect(r.models).toEqual(['one', 'two']);
+  });
+
+  it('omits `models` when the filter leaves no candidates', async () => {
+    const r = (await probeSpeech('stt', url, {
+      fetch: listing([{ id: 'voice-a', task: 'text-to-speech' }]),
+    })) as SttProbeResult;
+    expect(r.models).toBeUndefined();
+    expect(r.model_id).toBeUndefined();
+  });
+});
+
 describe('the `none` effort probe (§10.6, V2.3)', () => {
   let fake: FakeLlama;
   let url: string;

@@ -1,10 +1,14 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import YAML from 'yaml';
 import { LAYOUT_VERSION } from '../src/core/datadir.js';
 import { DB_VERSION } from '../src/db/index.js';
+import { FakeLlama } from './fake-llama.js';
+import { FakeSpeech } from './fake-speech.js';
 import { bootService, postJson, TestClient, type ServiceHarness } from './service-harness.js';
 
 let h: ServiceHarness;
@@ -275,6 +279,255 @@ describe('setup api (plan §3b)', () => {
     expect(doc.endpoints.some((e: { kind?: string }) => e.kind === 'embedding')).toBe(false);
     expect(doc.routes.embedding).toBeUndefined();
     expect(doc.routes.chat).toEqual({ class: 'best' });
+  });
+
+  describe('optional services at their own addresses (§28.5)', () => {
+    const readYaml = () =>
+      fs.readFileSync(path.join(h.dataDir, 'config', 'models.yaml'), 'utf8');
+    const main = (extra: Record<string, unknown> = {}) => ({
+      name: 'main',
+      url: h.fake.baseUrl,
+      classes: ['fast', 'best'],
+      caps: [],
+      ...extra,
+    });
+    const closers: (() => Promise<void>)[] = [];
+    afterEach(async () => {
+      for (const close of closers.splice(0)) await close();
+    });
+
+    /**
+     * A Speaches-shaped speech server: one `/v1/models` listing synthesisers
+     * first, each entry carrying a `task`; every other route is a FakeSpeech.
+     */
+    async function speachesShaped(): Promise<{ url: string; fake: FakeSpeech }> {
+      const fake = new FakeSpeech();
+      const upstream = await fake.start();
+      const server = http.createServer((req, res) => {
+        if (req.url === '/v1/models') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              data: [
+                { id: 'voice-a', task: 'text-to-speech' },
+                { id: 'whisper-a', task: 'automatic-speech-recognition' },
+              ],
+            }),
+          );
+          return;
+        }
+        const out = http.request(
+          new URL(req.url ?? '/', upstream),
+          { method: req.method, headers: req.headers },
+          (back) => {
+            res.writeHead(back.statusCode ?? 502, back.headers);
+            back.pipe(res);
+          },
+        );
+        req.pipe(out);
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      closers.push(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+        () => fake.stop(),
+      );
+      return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, fake };
+    }
+
+    it('probes stt and tts through the route, each against a model of its own kind', async () => {
+      h = await bootService({ configured: false, watchFiles: false });
+      const speech = await speachesShaped();
+      speech.fake.script('Reminder is ready to help you today.');
+      const stt = await postJson(`${h.baseUrl}/api/setup/probe`, {
+        url: speech.url,
+        kind: 'stt',
+      });
+      expect(stt.status).toBe(200);
+      expect(stt.body).toMatchObject({
+        reachable: true,
+        matched: true,
+        model_id: 'whisper-a',
+        models: ['whisper-a'],
+      });
+      const tts = await postJson(`${h.baseUrl}/api/setup/probe`, {
+        url: speech.url,
+        kind: 'tts',
+      });
+      expect(tts.body).toMatchObject({
+        reachable: true,
+        ok: true,
+        model_id: 'voice-a',
+        models: ['voice-a'],
+      });
+    });
+
+    it('sends no key to an embedding address at a different root', async () => {
+      h = await bootService({ configured: false, watchFiles: false });
+      await postJson(`${h.baseUrl}/api/setup/commit`, {
+        endpoints: [main({ api_key: 'sentinel-chat-key' })],
+        embedding_url: 'http://127.0.0.1:9',
+      });
+      const yaml = readYaml();
+      expect(yaml).not.toContain('sentinel-chat-key');
+      const embedding = YAML.parse(yaml).endpoints.find(
+        (e: { name: string }) => e.name === 'embedding',
+      );
+      expect(embedding.url).toBe('http://127.0.0.1:9');
+      expect(embedding.api_key).toBeUndefined();
+    });
+
+    it('stores an embedding key under its own name and writes only the reference', async () => {
+      h = await bootService({ configured: false, watchFiles: false });
+      await postJson(`${h.baseUrl}/api/setup/commit`, {
+        endpoints: [main({ api_key: 'sentinel-chat-key' })],
+        embedding_url: 'http://127.0.0.1:9',
+        embedding_api_key: 'sentinel-embed-key',
+      });
+      const yaml = readYaml();
+      expect(yaml).not.toContain('sentinel-embed-key');
+      expect(yaml).not.toContain('sentinel-chat-key');
+      const embedding = YAML.parse(yaml).endpoints.find(
+        (e: { name: string }) => e.name === 'embedding',
+      );
+      expect(embedding.api_key).toBe('${secret:MODEL_API_KEY_EMBEDDING}');
+      expect(h.app.config.secretStore.get('MODEL_API_KEY_EMBEDDING')).toBe(
+        'sentinel-embed-key',
+      );
+    });
+
+    it('writes stt and tts as their own endpoints with routes, keys as references', async () => {
+      h = await bootService({ configured: false, watchFiles: false });
+      const res = await postJson(`${h.baseUrl}/api/setup/commit`, {
+        endpoints: [main()],
+        embedding: false,
+        stt: { url: 'http://127.0.0.1:9', api_key: 'sentinel-stt-key', model: 'whisper-a' },
+        tts: { url: 'http://127.0.0.1:9/v1', api_key: 'sentinel-tts-key', model: 'voice-a' },
+      });
+      expect(res.status).toBe(200);
+      const yaml = readYaml();
+      expect(yaml).not.toContain('sentinel-stt-key');
+      expect(yaml).not.toContain('sentinel-tts-key');
+      const doc = YAML.parse(yaml);
+      const byName = (n: string) => doc.endpoints.find((e: { name: string }) => e.name === n);
+      expect(byName('stt')).toMatchObject({
+        kind: 'stt',
+        url: 'http://127.0.0.1:9/v1',
+        model: 'whisper-a',
+        api_key: '${secret:MODEL_API_KEY_STT}',
+      });
+      expect(byName('tts')).toMatchObject({
+        kind: 'tts',
+        url: 'http://127.0.0.1:9/v1',
+        model: 'voice-a',
+        api_key: '${secret:MODEL_API_KEY_TTS}',
+      });
+      expect(doc.routes.stt).toEqual({ endpoint: 'stt' });
+      expect(doc.routes.tts).toEqual({ endpoint: 'tts' });
+      expect(h.app.config.secretStore.get('MODEL_API_KEY_STT')).toBe('sentinel-stt-key');
+      expect(h.app.config.secretStore.get('MODEL_API_KEY_TTS')).toBe('sentinel-tts-key');
+      const loaded = h.app.config.models();
+      expect(loaded?.endpoints.map((e) => e.name)).toEqual(
+        expect.arrayContaining(['main', 'stt', 'tts']),
+      );
+    });
+
+    it('lets stt at the chat root inherit the chat key reference', async () => {
+      h = await bootService({ configured: false, watchFiles: false });
+      await postJson(`${h.baseUrl}/api/setup/commit`, {
+        endpoints: [main({ api_key: 'sentinel-chat-key' })],
+        embedding: false,
+        stt: { url: h.fake.baseUrl },
+      });
+      const stt = YAML.parse(readYaml()).endpoints.find(
+        (e: { name: string }) => e.name === 'stt',
+      );
+      expect(stt.api_key).toBe('${secret:MODEL_API_KEY_MAIN}');
+    });
+
+    it('treats the chat root spelled with /v1/ as the same root for key inheritance', async () => {
+      h = await bootService({ configured: false, watchFiles: false });
+      await postJson(`${h.baseUrl}/api/setup/commit`, {
+        endpoints: [main({ api_key: 'sentinel-chat-key' })],
+        embedding_url: `${h.fake.baseUrl}/v1/`,
+      });
+      const embedding = YAML.parse(readYaml()).endpoints.find(
+        (e: { name: string }) => e.name === 'embedding',
+      );
+      expect(embedding.api_key).toBe('${secret:MODEL_API_KEY_MAIN}');
+    });
+
+    it('writes no stt or tts entries or routes when the fields are absent', async () => {
+      h = await bootService({ configured: false, watchFiles: false });
+      await postJson(`${h.baseUrl}/api/setup/commit`, { endpoints: [main()] });
+      const doc = YAML.parse(readYaml());
+      expect(
+        doc.endpoints.some((e: { kind?: string }) => e.kind === 'stt' || e.kind === 'tts'),
+      ).toBe(false);
+      expect(doc.routes.stt).toBeUndefined();
+      expect(doc.routes.tts).toBeUndefined();
+    });
+
+    it('the owner layout: chat, embeddings and speech at three addresses, no key crossing roots', async () => {
+      h = await bootService({ configured: false, watchFiles: false });
+      const embeddings = new FakeLlama();
+      const embeddingsUrl = await embeddings.start();
+      closers.push(() => embeddings.stop());
+      const speech = await speachesShaped();
+      speech.fake.script('Reminder is ready to help you today.');
+      h.fake.always((req) => {
+        if (req.body.response_format) return { text: '{"ok":true,"note":"hello"}' };
+        if (req.body.tools)
+          return { toolCalls: [{ name: 'probe.echo', args: { word: 'pineapple' } }] };
+        return { text: 'ready' };
+      });
+
+      const chat = await postJson(`${h.baseUrl}/api/setup/probe`, {
+        url: h.fake.baseUrl,
+        api_key: 'sentinel-chat-key',
+      });
+      expect(chat.body.reachable).toBe(true);
+      const emb = await postJson(`${h.baseUrl}/api/setup/probe`, {
+        url: embeddingsUrl,
+        kind: 'embedding',
+      });
+      expect(emb.body.reachable).toBe(true);
+      const stt = await postJson(`${h.baseUrl}/api/setup/probe`, {
+        url: speech.url,
+        kind: 'stt',
+      });
+      const tts = await postJson(`${h.baseUrl}/api/setup/probe`, {
+        url: speech.url,
+        kind: 'tts',
+      });
+      expect(stt.body.matched).toBe(true);
+      expect(tts.body.ok).toBe(true);
+
+      const commit = await postJson(`${h.baseUrl}/api/setup/commit`, {
+        endpoints: [
+          main({ url: chat.body.url, caps: chat.body.caps, api_key: 'sentinel-chat-key' }),
+        ],
+        embedding_url: emb.body.url,
+        stt: { url: stt.body.url, model: stt.body.model_id },
+        tts: { url: tts.body.url, model: tts.body.model_id },
+      });
+      expect(commit.status).toBe(200);
+      const yaml = readYaml();
+      expect(yaml).not.toContain('sentinel-chat-key');
+      const doc = YAML.parse(yaml);
+      expect(doc.endpoints.map((e: { name: string }) => e.name)).toEqual([
+        'main',
+        'embedding',
+        'stt',
+        'tts',
+      ]);
+      expect(doc.endpoints[0].api_key).toBe('${secret:MODEL_API_KEY_MAIN}');
+      for (const e of doc.endpoints.slice(1)) expect(e.api_key).toBeUndefined();
+      expect(doc.routes.embedding).toEqual({ endpoint: 'embedding' });
+      expect(doc.routes.stt).toEqual({ endpoint: 'stt' });
+      expect(doc.routes.tts).toEqual({ endpoint: 'tts' });
+      expect(doc.endpoints[2].model).toBe('whisper-a');
+      expect(doc.endpoints[3].model).toBe('voice-a');
+    });
   });
 
   it('reports a dead endpoint honestly instead of hanging', async () => {

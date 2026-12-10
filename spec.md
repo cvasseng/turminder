@@ -1404,6 +1404,17 @@ swapping a local whisper for a hosted transcriber is a URL and a key.
   rate and more than a few hundred milliseconds of samples. `turminder
   models` lists both kinds; §10.7's drift check runs `GET /v1/models`
   against them exactly as against chat endpoints.
+- **The probe picks a model of its own kind.** One address commonly serves
+  both directions — Speaches lists its synthesisers and its transcribers in
+  one `/v1/models`, synthesisers first — so "the first id it lists" would
+  probe a transcriber with a TTS model and report a working endpoint as
+  broken. When **any** listed entry carries a `task` field, the candidate ids
+  are only the entries whose `task` is `automatic-speech-recognition` (for
+  `stt`) or `text-to-speech` (for `tts`), in listing order; when none carries
+  one, every listed id is a candidate. Absent an explicit `model`, the probe
+  measures the first candidate. The result carries the candidates as
+  `models` (omitted when there are none), so a form can offer the choice the
+  way §28.5 does for chat models.
 - **Every speech call goes through the gateway** (`transcribe`, `speak`),
   so it is queued (§10.3) and traced. Speech rows are `llm_call` trace rows
   (C.1) with `purpose: stt|tts`, zero tokens, and `audio_s` (seconds
@@ -5155,7 +5166,49 @@ offers it, and picking one **re-probes that model** rather than relabelling
 the answers already on screen — a capability tag describes a model, not an
 address (§10.2), and committing tags measured against whichever id happened
 to sort first is how an install ends up believing the wrong thing about
-itself. Absent git is normal
+itself.
+
+**Optional services at their own addresses.** One address serving every
+purpose is the hosted case; a self-hosted install usually splits them: the
+chat model on one server, an embedding model on a second, speech on a third
+(a llama.cpp chat server started without `--embeddings` answers the embedding
+probe with a 501, truthfully). So below the chat endpoint the page offers
+three **optional** sections, each probed at its own address before anything
+is written:
+
+- **Embeddings.** The existing box ("use this endpoint for embeddings too",
+  probed against the chat address as above) plus a **separate address**
+  field with its own optional key and Probe button. A separate address that
+  is filled in wins over the box; the box is the answer only when the field
+  is blank.
+- **Speech to text** and **Text to speech** (§10.9). An address, an
+  optional key, and a Probe button that runs App. E's `stt`/`tts` probe and
+  says what came back — the transcript heard, or the seconds and sample
+  rate of the audio. When the probe lists more than one candidate model the
+  section offers them, and picking one re-probes it, as for chat. Voice and
+  transcription language are not asked here; `setup.voice` (§33.5) changes
+  them afterwards, and an endpoint without either uses the server's voice
+  and the identity locale.
+
+**What gets written.** A section whose address is blank is not asked about
+and writes nothing, so a page where nobody touches the three sections
+commits exactly what it committed before this section existed. A section
+whose address is filled in but whose latest probe did not pass **blocks
+Save**, with a note naming the section: "nothing is written until the
+probes have run" covers every address on the page, and a silently dropped
+address is a setup that looks finished and is not. Editing an address
+clears its probe result. A passed section is sent to App. E's commit, which
+writes it as its own endpoint (`embedding`, `stt`, `tts`) with its route.
+
+**Keys.** A section's own key, when typed, goes to the secret store under
+that endpoint's name (§27) and the config holds the reference. A blank key
+**inherits the chat endpoint's reference only when the section's address has
+the same root** (App. E's `normaliseEndpointUrl(...).root`) — the hosted
+provider that serves chat, embeddings and speech under one key, typed once.
+A different root with a blank key gets no key: a credential is never sent to
+an address it was not typed for.
+
+Absent git is normal
 here (§12.2): versioning is silently off, doctor says so, nothing
 prompts for Xcode. llama.cpp remains the primary *architecture* target
 (§10.1); this section is about the first five minutes of a user who
@@ -8441,8 +8494,8 @@ localStorage and uses it for `/ws`.
 | `GET /` | chat UI; serves the setup page instead when `models.yaml` is absent/invalid (plan-v1 §3b). A `#connect=<token>` URL fragment (the §24.3 QR payload) is consumed client-side — **by the setup page too** (scan the first-run QR before configuring and the token survives setup instead of vanishing): token stored, fragment stripped via `history.replaceState`, connect — the fragment never reaches the server |
 | `GET /healthz` | `{status:"ok", db_version, layout_version, linked}` — no auth. `linked` is whether **any** device token exists (§24): the chat UI's gate must choose what to tell someone before it holds a credential to ask with — scan the QR your assistant shows, or (nothing linked, nobody to ask) the CLI. A boolean and nothing more: never a count, never a device name. `pair_open: true` is added while the first-device door of §24.5 is open, and is absent otherwise — the gate pairs at once when it sees it |
 | `GET /oauth/callback` | **no bearer auth** — the approving browser holds no device token; gated by `state` instead (unguessable, single-use, constant-time matched against the §27 blobs) with PKCE behind it (§19.6). `?code&state` → exchanges the code, reconnects and re-lists the server (§11.6), emits `system.integration_activated` → 200; `?error=…` from the provider → 400; no code or state → 400; an unknown or already-used `state` → 403; the exchange or reconnect failing → 502. Every answer is a small `text/html` page written for a person ("you can close this tab"), `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, a `default-src 'none'` CSP; the query is never echoed or logged. The stable redirect a hand-registered OAuth app lists: `<gateway.public_url or bound origin>/oauth/callback` |
-| `POST /api/setup/probe` | `{url, api_key?, model?, kind?: "chat"="chat"\|"embedding"}` → chat: `{reachable, model_id?, models?: [string], context_size?, caps: {json: bool, tools: bool}, error?}`; `models` is every id the endpoint lists and `model_id` is the one these caps were **measured against** — absent `model`, the first it lists, which is all an endpoint serving one model can mean. The page re-probes with `model` when someone picks another, because a capability tag describes a model rather than an address (§10.2). The chat result also carries `efforts?: ["none"]` — the one reasoning level a probe can *verify* (§10.6): the same question asked twice, once with the endpoint's `no_think` fragment, tagged only when it reasoned the first time and not the second. Reported, never auto-written into G.2: a partial `efforts` list would deny the levels nobody measured. The key is presented as **both** `Authorization: Bearer` and `x-api-key`, since `/v1/models` is commonly served from a provider's native API rather than its OpenAI-compatible layer and the two disagree on how a key travels; embedding: `{reachable, model_id?, dimensions?, error?}` — a real `/v1/embeddings` (then native `/embedding`) round-trip whose vector length is `dimensions`; "answered at all" is never the question (§27.1's lesson). Only enabled while unconfigured |
-| `POST /api/setup/commit` | `{endpoints: [ModelEndpoint], embedding?: bool, embedding_url?}` (App. G.2) — `embedding: false` is a decline and writes no block; otherwise the URL defaults to the first endpoint's root and inherits that endpoint's `${secret:}` key reference when it *is* that root (§28.5) → writes `models.yaml`, git commit, 200. The embedding field is **offered on the setup page, optional, with the honest consequence stated** ("without it, semantic search runs on keyword overlap — everything works, recall is cruder"); it landed here after the block spent a day hand-edited and silently broken (2026-08-23). First run only, the response also carries `ui_token` so the page can open `/ws` without the operator copying it out of the terminal — the value comes from the scaffold's in-memory carrier, never from disk (§24: there is only a hash there), so a service that did not create this data dir omits the field |
+| `POST /api/setup/probe` | `{url, api_key?, model?, kind?: "chat"="chat"\|"embedding"\|"stt"\|"tts"}` → chat: `{reachable, model_id?, models?: [string], context_size?, caps: {json: bool, tools: bool}, error?}`; `models` is every id the endpoint lists and `model_id` is the one these caps were **measured against** — absent `model`, the first it lists, which is all an endpoint serving one model can mean. The page re-probes with `model` when someone picks another, because a capability tag describes a model rather than an address (§10.2). The chat result also carries `efforts?: ["none"]` — the one reasoning level a probe can *verify* (§10.6): the same question asked twice, once with the endpoint's `no_think` fragment, tagged only when it reasoned the first time and not the second. Reported, never auto-written into G.2: a partial `efforts` list would deny the levels nobody measured. The key is presented as **both** `Authorization: Bearer` and `x-api-key`, since `/v1/models` is commonly served from a provider's native API rather than its OpenAI-compatible layer and the two disagree on how a key travels; embedding: `{url, reachable, model_id?, dimensions?, error?}` (`url` is the probed address's `normaliseEndpointUrl(...).root`) — a real `/v1/embeddings` (then native `/embedding`) round-trip whose vector length is `dimensions`; "answered at all" is never the question (§27.1's lesson); stt: `{url, reachable, model_id?, models?: [string], transcript?, matched: bool, error?}`, tts: `{url, reachable, model_id?, models?: [string], sample_rate?, seconds?, ok: bool, voices?: [string], error?}` — `probeSpeech` (§10.9) with a 90 s budget, `models` being §10.9's task-filtered candidates and `model_id` the one measured; passed means `matched` (stt) or `ok` (tts). Only enabled while unconfigured |
+| `POST /api/setup/commit` | `{endpoints: [ModelEndpoint], embedding?: bool, embedding_url?, embedding_api_key?, stt?: {url, api_key?, model?}, tts?: {url, api_key?, model?}}` (App. G.2) — `embedding: false` is a decline and writes no block; otherwise the URL defaults to the first endpoint's root. **Keys, for `embedding`, `stt` and `tts` alike (§28.5):** an explicit key (`embedding_api_key`, `stt.api_key`, `tts.api_key`) is stored in the secret store as `modelApiKeyName(<endpoint name>)` and written as its `${secret:}` reference (one already of the form `${secret:KEY}` is written as given, as for `endpoints[].api_key`); absent one, the entry inherits the first endpoint's reference when its URL's `normaliseEndpointUrl(...).root` equals that endpoint's root, and otherwise has no `api_key`. `stt` / `tts`, when present, are written as endpoints named `stt` / `tts` with `kind` the same, `url` = `normaliseEndpointUrl(url).api`, `model` when given, and `routes.stt` / `routes.tts` = `{endpoint: "stt"\|"tts"}`; absent, nothing is written for them. The page sends only sections whose probe passed; the commit does not re-probe (it does not re-probe the chat endpoint either) → writes `models.yaml`, git commit, 200. The embedding field is **offered on the setup page, optional, with the honest consequence stated** ("without it, semantic search runs on keyword overlap — everything works, recall is cruder"); it landed here after the block spent a day hand-edited and silently broken (2026-08-23). First run only, the response also carries `ui_token` so the page can open `/ws` without the operator copying it out of the terminal — the value comes from the scaffold's in-memory carrier, never from disk (§24: there is only a hash there), so a service that did not create this data dir omits the field |
 | `POST /api/events` | inject an event: `{type, payload, occurred_at?, idempotency_key?, serialization_key?}` → `{event_id}` — generic webhook/testing ingress; `webhook.<name>` types conventionally. **`source` is stamped server-side from the authenticated device** (matching the WS `event` frame, D.1) — a caller-supplied `source` is ignored: provenance comes from the token, identity from the type. Payload caps per App. A where the type declares them (§29.3) → `{error: "too_large"}` |
 | `GET /api/whoami` | bearer auth → `{device, label?, kind?}` (`kind: "voice"` only for a voice-only device, §24.6) — the authenticated identity probe; pairing UIs (§29.5) verify a token and show what it authenticated as |
 | `POST /api/pair/request` | no auth; `{kind?: "phone"\|"browser"\|"desktop"}` → `{code, ticket, expires_in_s}` — page-initiated pairing (§24.4): the code goes on the asking device's screen, the ticket stays in it, and the approval dialog goes to the linked devices. `kind` only picks the name that dialog offers, from that closed set (the chat UI's gate sends `phone` when `matchMedia('(pointer: coarse)')` matches and `browser` otherwise; the desktop shell would send `desktop`) — anything else, or any other key, is 400 `{error: "bad_request"}`, because an unauthenticated caller writes none of the text a person reads. Past `pair_pending_max` → `{error: "too_many_pending"}`; on an install with no device token → `{error: "nothing_linked"}` |

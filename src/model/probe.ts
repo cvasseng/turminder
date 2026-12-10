@@ -664,6 +664,8 @@ export interface SttProbeResult {
   url: string;
   reachable: boolean;
   model_id?: string;
+  /** The candidates of this kind the endpoint lists (§10.9); omitted when none. */
+  models?: string[];
   transcript?: string;
   /** Did enough of the known sentence come back (`STT_MATCH_THRESHOLD`)? */
   matched: boolean;
@@ -674,6 +676,8 @@ export interface TtsProbeResult {
   url: string;
   reachable: boolean;
   model_id?: string;
+  /** The candidates of this kind the endpoint lists (§10.9); omitted when none. */
+  models?: string[];
   sample_rate?: number;
   seconds?: number;
   /** Did the endpoint answer with real audio? */
@@ -695,19 +699,34 @@ function words(text: string): string[] {
     .filter(Boolean);
 }
 
-/** The model id an endpoint serves, and the ids it lists — the same
- *  `/v1/models` read `probeEndpoint` opens with, minus the capability work a
- *  speech endpoint has no answer for. */
+/** The `task` a listed entry carries for each speech kind — Speaches' spelling. */
+const SPEECH_TASK = { stt: 'automatic-speech-recognition', tts: 'text-to-speech' } as const;
+
+/**
+ * The model this kind of probe measures, and the candidates the endpoint
+ * offers for it (§10.9, "The probe picks a model of its own kind"): the same
+ * `/v1/models` read `probeEndpoint` opens with, minus the capability work a
+ * speech endpoint has no answer for. The `task` filter applies only when
+ * **any** entry carries one — a server that never says what its models are for
+ * leaves every id a candidate, which is how single-purpose servers behave.
+ */
 async function speechModels(
+  kind: 'stt' | 'tts',
   api: string,
   opts: ProbeOptions,
-): Promise<{ ok: boolean; modelId?: string; error?: string }> {
+): Promise<{ ok: boolean; modelId?: string; models: string[]; error?: string }> {
   const listed = await getJson(`${api}/models`, opts);
-  if (!listed.ok) return { ok: false, ...(listed.error ? { error: listed.error } : {}) };
+  if (!listed.ok) {
+    return { ok: false, models: [], ...(listed.error ? { error: listed.error } : {}) };
+  }
   const data: any[] = Array.isArray(listed.body?.data) ? listed.body.data : [];
-  const ids = data.map((m) => m?.id).filter((id): id is string => typeof id === 'string');
-  const modelId = opts.model ?? ids[0];
-  return { ok: true, ...(modelId ? { modelId } : {}) };
+  const tasked = data.some((m) => m?.task !== undefined && m?.task !== null);
+  const models = data
+    .filter((m) => !tasked || m?.task === SPEECH_TASK[kind])
+    .map((m) => m?.id)
+    .filter((id): id is string => typeof id === 'string');
+  const modelId = opts.model ?? models[0];
+  return { ok: true, models, ...(modelId ? { modelId } : {}) };
 }
 
 /**
@@ -808,12 +827,13 @@ export async function probeSpeech(
   const { api } = normaliseEndpointUrl(rawUrl);
   const doFetch = opts.fetch ?? globalThis.fetch;
   const timeoutMs = opts.timeoutMs ?? 60_000;
-  const listed = await speechModels(api, opts);
+  const listed = await speechModels(kind, api, opts);
   const modelId = listed.modelId;
 
   if (kind === 'stt') {
     const result: SttProbeResult = { url: api, reachable: false, matched: false };
     if (modelId) result.model_id = modelId;
+    if (listed.models.length) result.models = listed.models;
     let audio: Buffer;
     let expected: string;
     try {
@@ -861,6 +881,7 @@ export async function probeSpeech(
 
   const result: TtsProbeResult = { url: api, reachable: false, ok: false };
   if (modelId) result.model_id = modelId;
+  if (listed.models.length) result.models = listed.models;
   try {
     const res = await doFetch(`${api}/audio/speech`, {
       method: 'POST',
