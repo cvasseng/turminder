@@ -117,8 +117,15 @@ CODE="${RESP##*$'\n'}"; BODY="${RESP%$'\n'*}"
 [ "$(printf '%s' "$BODY" | json action)" = "created" ] || fail "action was not created: $BODY"
 [ "$(printf '%s' "$BODY" | json sha256)" = "$HELLO_SHA" ] || fail "PUT sha256 differs from the host's"
 [ "$(manifest_sha smoke/hello.md)" = "$HELLO_SHA" ] || fail "manifest sha256 differs from the host's"
-docker exec "$C1" git -C /data log --format=%s | grep -Fxq 'Added on smoke: smoke/hello.md' ||
+if ! docker exec "$C1" git -C /data log --format=%s | grep -Fxq 'Added on smoke: smoke/hello.md'; then
+  # What the commit attempt left behind: the PUT's own `committed` flag, the
+  # repo's state, and the service's git warnings (no request bodies or tokens).
+  echo "PUT committed=$(printf '%s' "$BODY" | json committed)" >&2
+  docker exec "$C1" git -C /data log --format=%s -5 >&2 || true
+  docker exec "$C1" git -C /data status --short >&2 || true
+  docker logs "$C1" 2>&1 | grep -i 'git' | tail -20 >&2 || true
   fail "git log has no 'Added on smoke: smoke/hello.md'"
+fi
 ok "200 created; manifest sha256 matches; commit 'Added on smoke: smoke/hello.md'"
 
 # 4 ---------------------------------------------------------------------------
