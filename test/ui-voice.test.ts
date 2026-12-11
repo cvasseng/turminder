@@ -206,7 +206,9 @@ describe('every /api/voice status is a human sentence (App. E, §33.6)', () => {
 
   it('shows the mapped message as a transcript error, not a native alert', () => {
     const send = functionSource('sendRecording');
-    expect(send).toContain("addMessage('error', voiceErrorMessage(res.status, body), 'error')");
+    expect(send).toContain(
+      "addMessage('error', voiceErrorMessage(res.status, body, turn.peak), 'error')",
+    );
     expect(send).not.toContain('alert(');
   });
 
@@ -249,5 +251,271 @@ describe('a reply lands in its conversation, not just in the speaker (§33.1, §
     const preview = functionSource('voicePreviewButton');
     expect(preview).toContain("select.form?.elements?.namedItem('speed')?.value");
     expect(preview).toContain('&speed=${encodeURIComponent(speed)}');
+  });
+});
+
+/**
+ * The quiet-clip sentence and the desktop shell's mic button (§33.6, §28.6).
+ * The functions are lifted out of the page's source and run against fakes.
+ */
+function lift<T>(names: string[], ret: string, env: Record<string, unknown> = {}): T {
+  const keys = Object.keys(env);
+  const body = names.map(functionSource).join('\n');
+  return new Function(...keys, `${body}; return ${ret};`)(...keys.map((k) => env[k])) as T;
+}
+
+const QUIET =
+  'The recording was nearly silent — check which microphone your browser is using for this site.';
+
+describe('a nearly silent recording says so (§33.6, App. A)', () => {
+  const consts = js.slice(
+    js.indexOf('const VOICE_QUIET_PEAK'),
+    js.indexOf('/** The loudest sample'),
+  );
+  const message = (status: number, body: unknown, peak?: number) =>
+    new Function(
+      `${consts}${functionSource('peakOf')}${functionSource('voiceErrorMessage')}; return voiceErrorMessage;`,
+    )()(status, body, peak) as string;
+
+  it('adds the sentence after the server message for nothing_heard under 0.02', () => {
+    const said = message(
+      422,
+      { error: 'nothing_heard', message: 'only 90 ms of sound' },
+      0.0199,
+    );
+    expect(said).toBe(`didn't catch that — only 90 ms of sound. ${QUIET}`);
+  });
+
+  it('adds nothing at the threshold or above, or with no measurement', () => {
+    const plain = "didn't catch that — try again";
+    expect(message(422, { error: 'nothing_heard' }, 0.02)).toBe(plain);
+    expect(message(422, { error: 'nothing_heard' }, 0.5)).toBe(plain);
+    expect(message(422, { error: 'nothing_heard' })).toBe(plain);
+  });
+
+  it('adds nothing to any other error, however quiet', () => {
+    expect(message(502, { error: 'speech_failed' }, 0)).toBe(
+      'the speech service failed — try again in a moment',
+    );
+    expect(message(503, { error: 'no_speech_endpoint' }, 0)).not.toContain('silent');
+    expect(message(500, { message: 'boom' }, 0)).toBe('boom');
+  });
+
+  it('measures the peak as max |sample| on the mono samples already decoded, with no second decode', () => {
+    const peakOf = lift<(s: Float32Array) => number>(['peakOf'], 'peakOf');
+    expect(peakOf(new Float32Array([0.1, -0.5, 0.25]))).toBeCloseTo(0.5);
+    expect(peakOf(new Float32Array([]))).toBe(0);
+    const toWav = functionSource('toVoiceWav');
+    expect(toWav.match(/decodeAudioData/g)).toHaveLength(1);
+    expect(toWav).toContain('peak: peakOf(mono)');
+    // Kept with the turn for the error path; the clip is sent regardless.
+    const send = functionSource('sendRecording');
+    expect(send).toContain('turn.peak = peak');
+    expect(send).toContain('voiceErrorMessage(res.status, body, turn.peak)');
+  });
+});
+
+describe("inside the desktop shell the mic button is the shell's (§33.6, §28.6)", () => {
+  /** The page's shell functions run against a fake page. */
+  function page(over: { busy?: boolean; recorder?: { stop: () => void } | null } = {}) {
+    const loc = { href: '' };
+    const mic: { hidden: boolean; onclick: (() => void) | null } = {
+      hidden: true,
+      onclick: null,
+    };
+    const calls = {
+      getUserMedia: 0,
+      stopReply: 0,
+      modes: [] as string[],
+      lines: [] as unknown[][],
+    };
+    const state = {
+      voice: { recorder: over.recorder ?? null, busy: over.busy ?? false, shell: false },
+    };
+    const win: Record<string, unknown> = { location: loc };
+    const names = ['window', 'state', '$', 'addMessage', 'setMicMode', 'stopReply'];
+    const vals = [
+      win,
+      state,
+      () => mic,
+      (...a: unknown[]) => calls.lines.push(a),
+      (m: string) => calls.modes.push(m),
+      () => (calls.stopReply++, (state.voice.busy = false)),
+    ];
+    new Function(
+      ...names,
+      `let shellToken = null;
+${functionSource('shellMicClick')}
+${js.slice(js.indexOf('window.turminderShellVoice = '), js.indexOf('/** The stop button exists exactly'))}`,
+    )(...vals);
+    return {
+      win,
+      loc,
+      mic,
+      calls,
+      state,
+      here: win.turminderShellVoice as (a?: unknown, t?: unknown) => void,
+    };
+  }
+
+  it('"here" unhides the button and re-wires it to the shell signal', () => {
+    const p = page();
+    p.here('here', 'tok');
+    expect(p.mic.hidden).toBe(false);
+    expect(typeof p.mic.onclick).toBe('function');
+    expect(p.state.voice.shell).toBe(true);
+    p.mic.onclick?.();
+    expect(p.loc.href).toBe('turminder-shell://voice?k=tok');
+    expect(p.calls.getUserMedia).toBe(0);
+  });
+
+  it('carries the issued token, encoded; a later "here" replaces it; it is not on window', () => {
+    const p = page();
+    p.here('here', 'a b&c/=');
+    p.mic.onclick?.();
+    expect(p.loc.href).toBe(`turminder-shell://voice?k=${encodeURIComponent('a b&c/=')}`);
+    p.here('here', 'second');
+    p.mic.onclick?.();
+    expect(p.loc.href).toBe('turminder-shell://voice?k=second');
+    expect(
+      JSON.stringify(
+        Object.entries(p.win).map(([k, v]) => [k, typeof v === 'string' ? v : '']),
+      ),
+    ).not.toContain('second');
+    expect(Object.keys(p.win).sort()).toEqual(['location', 'turminderShellVoice']);
+    expect(JSON.stringify(p.state)).not.toContain('second');
+  });
+
+  it('declares the token as a script-scoped `let`, never a `var` or a window property', () => {
+    // A classic script's top-level `var` is a property of `window`; `let` is not.
+    expect(js).toContain('\nlet shellToken = null;');
+    expect(js).not.toMatch(/var\s+shellToken/);
+    expect(js).not.toMatch(/window\.shellToken/);
+  });
+
+  it('ignores "here" without a non-empty string token', () => {
+    const p = page({ busy: true });
+    for (const bad of [undefined, '', 42, null, {}]) p.here('here', bad);
+    p.here('here');
+    expect(p.mic.hidden).toBe(true);
+    expect(p.mic.onclick).toBeNull();
+    expect(p.state.voice.shell).toBe(false);
+    expect(p.calls.stopReply).toBe(0);
+    expect(p.state.voice.busy).toBe(true);
+  });
+
+  it('says nothing when getUserMedia rejects after shell mode was entered', async () => {
+    const lines: unknown[][] = [];
+    const state = { voice: { shell: false, opening: false, recorder: null } };
+    const start = new Function(
+      'state',
+      'navigator',
+      'setMicMode',
+      'addMessage',
+      `async ${functionSource('startRecording')}; return startRecording;`,
+    )(
+      state,
+      {
+        mediaDevices: {
+          getUserMedia: () => {
+            state.voice.shell = true;
+            return Promise.reject(new Error('denied'));
+          },
+        },
+      },
+      () => {},
+      (...a: unknown[]) => lines.push(a),
+    ) as () => Promise<void>;
+    await start();
+    expect(lines).toEqual([]);
+    // Outside the shell the refusal is still said.
+    state.voice.shell = false;
+    const again = new Function(
+      'state',
+      'navigator',
+      'setMicMode',
+      'addMessage',
+      `async ${functionSource('startRecording')}; return startRecording;`,
+    )(
+      state,
+      { mediaDevices: { getUserMedia: () => Promise.reject(new Error('denied')) } },
+      () => {},
+      (...a: unknown[]) => lines.push(a),
+    ) as () => Promise<void>;
+    await again();
+    expect(lines).toEqual([['error', "couldn't reach the microphone: denied", 'error']]);
+  });
+
+  it('is idempotent: a second "here" changes nothing', () => {
+    const p = page();
+    p.here('here', 'tok');
+    const handler = p.mic.onclick;
+    p.here('here', 'tok');
+    expect(p.mic.onclick).toBe(handler);
+    expect(p.mic.hidden).toBe(false);
+    expect(p.calls.lines).toEqual([]);
+  });
+
+  it('stops a browser recording and a reply in flight, leaving no recorder', () => {
+    let stopped = 0;
+    const p = page({ recorder: { stop: () => stopped++ }, busy: true });
+    p.here('here', 'tok');
+    expect(stopped).toBe(1);
+    expect(p.state.voice.recorder).toBeNull();
+    expect(p.calls.stopReply).toBe(1);
+    expect(p.calls.modes.at(-1)).toBe('idle');
+  });
+
+  it('after "here" nothing reaches getUserMedia, even with every browser capability present', async () => {
+    const asked = { n: 0 };
+    const state = { voice: { shell: true, opening: false, recorder: null } };
+    const start = new Function(
+      'state',
+      'navigator',
+      'setMicMode',
+      'addMessage',
+      'MediaRecorder',
+      `async ${functionSource('startRecording')}; return startRecording;`,
+    )(
+      state,
+      { mediaDevices: { getUserMedia: () => (asked.n++, Promise.reject(new Error('x'))) } },
+      () => {},
+      () => {},
+      class {},
+    ) as () => Promise<void>;
+    await start();
+    expect(asked.n).toBe(0);
+    // The one other caller is the browser click handler, which "here" replaces.
+    expect(js.match(/void startRecording\(\)/g)).toHaveLength(1);
+    expect(js.match(/\$\('mic'\)\.onclick =/g)).toHaveLength(2);
+    expect(functionSource('startRecording')).toContain('if (state.voice.shell) return');
+  });
+
+  it('lets go of a microphone the browser was still opening when "here" arrived', () => {
+    const start = functionSource('startRecording');
+    expect(start).toMatch(
+      /if \(state\.voice\.shell\) \{\s*for \(const track of stream\.getTracks\(\)\) track\.stop\(\)/,
+    );
+  });
+
+  it('keeps the browser path as it was: secure context, microphone, recorder, then ask', () => {
+    const guard = js.slice(js.indexOf('if (isSecureContext && navigator.mediaDevices'));
+    expect(guard.slice(0, guard.indexOf('\n'))).toContain('window.MediaRecorder');
+    expect(guard.slice(0, guard.indexOf('\n}'))).toContain('void startRecording()');
+    expect(functionSource('startRecording')).toContain('navigator.mediaDevices.getUserMedia');
+    expect(js).not.toContain('TurminderShell/');
+  });
+
+  it('"off" says voice is off as an error line; anything else does nothing', () => {
+    const p = page();
+    p.here('x');
+    p.here();
+    p.here('OFF');
+    expect(p.calls.lines).toEqual([]);
+    expect(p.mic.hidden).toBe(true);
+    p.here('off');
+    expect(p.calls.lines).toEqual([
+      ['error', 'voice is off in the app — turn it on from the tray menu', 'error'],
+    ]);
   });
 });

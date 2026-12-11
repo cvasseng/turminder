@@ -6859,6 +6859,29 @@ three rules in both:
 The chat UI shows the reply as text as well, because it is the chat: the
 voice conversation's `chat.delta` frames arrive on its socket like any
 other conversation's.
+
+**A nearly silent recording says so.** The page measures the peak of the
+clip it is about to send. When the server answers `nothing_heard` and that
+peak was under `voice_quiet_peak` (App. A), the sentence gains: *"The
+recording was nearly silent — check which microphone your browser is using
+for this site."* It never withholds a clip on that measurement: speech far
+quieter than that has been transcribed correctly, and a page that refuses
+to send is a second place to be wrong. Seen live: a browser recording from
+an input that picked up nothing, reported only as "didn't catch that".
+
+**Inside the desktop shell the mic button is the shell's** (owner's call,
+2026-12-11). The shell's webview is not given a microphone (§28.6), so
+`getUserMedia` there fails; the button used to offer it anyway. The page
+learns it is in the shell when the shell tells it: after each load of the
+service's page in its main window the shell calls
+`window.turminderShellVoice?.("here", <token>)` (§28.6); a click that lands before
+that call is still the browser's, and fails as it always did. From that call on the
+button is shown (secure context or not), it never calls `getUserMedia`,
+and a click sends the shell one signal carrying that token back (§28.6
+*The page's mic button*; the page keeps the token off `window` and off its
+`state` object): the
+turn that follows is the shell's own in every respect — capture, overlay,
+playback — and the page shows it only as the conversation it is.
 `X-Turminder-Transcript` and `X-Turminder-Conversation` (§33.2) name what was
 heard and where it landed, and the chat UI opens that conversation, labelled
 `voice` like any other (§33.1). Every status `/api/voice` can answer —
@@ -7993,6 +8016,7 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | Voice acknowledgements | "One moment." / "Let me look." / "Working on that." / "Just a second." / "Looking into it." | §33.2 — rotated, so the same words stop being information |
 | `voice_max_utterance_s` | 30s | §33.2 — longer audio is refused `413` |
 | `stt_min_audio_ms` | 300ms | §33.2 — shorter is `nothing_heard` |
+| `voice_quiet_peak` | 0.02 of full scale | §33.6 — a clip whose peak is under this, and that the server heard nothing in, is called nearly silent |
 | `voice_idle_min` | 10 min | §33.1 — a quiet voice conversation rolls over to a new one |
 | `spoken_max_chars` | 300 chars | §33.3 — cap on `deliver.notify` `spoken` |
 | `voice_endpoint_silence_ms` | 700ms | §28.6 — shell end-pointing (shell state, not G.1) |

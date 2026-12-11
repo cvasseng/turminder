@@ -253,7 +253,7 @@ const state = {
    *  recording; `opening` while the microphone is being asked for; `busy` and
    *  `turn` (its AbortController) while a request or reply is in flight; and
    *  `ctx`, the page's one AudioContext, woken by the mic click. */
-  voice: { recorder: null, busy: false, opening: false, turn: null, ctx: null },
+  voice: { recorder: null, busy: false, opening: false, turn: null, ctx: null, shell: false },
   /** Endpoints and this conversation's override (§10.6). */
   models: { endpoints: [], override: null, effort: null, pending: null },
   retryMs: 500,
@@ -3025,17 +3025,40 @@ for (const type of ['dragover', 'drop']) {
  * container.
  */
 
-/** Every status `/api/voice` can answer (App. E), in the reader's terms. */
-function voiceErrorMessage(status, body) {
+/** App. A `voice_quiet_peak`: a clip whose peak is under this (0..1, full
+ *  scale), and that the server heard nothing in, is called nearly silent. */
+const VOICE_QUIET_PEAK = 0.02;
+
+const QUIET_SENTENCE =
+  'The recording was nearly silent — check which microphone your browser is using for this site.';
+
+/** The loudest sample's magnitude, 0..1 (§33.6). Measured on the mono samples
+ *  already decoded for the WAV. */
+function peakOf(samples) {
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.abs(samples[i]);
+    if (v > peak) peak = v;
+  }
+  return peak;
+}
+
+/** Every status `/api/voice` can answer (App. E), in the reader's terms.
+ *  `peak` is the clip's measured peak; it only ever adds a sentence to
+ *  `nothing_heard` — a clip is never withheld on it (§33.6). */
+function voiceErrorMessage(status, body, peak) {
   switch (body?.error) {
     case 'too_long':
       return body.message || 'that recording was too long';
     case 'unsupported_media_type':
       return "the server didn't accept that recording";
-    case 'nothing_heard':
-      return body.message
+    case 'nothing_heard': {
+      const said = body.message
         ? `didn't catch that — ${body.message}`
         : "didn't catch that — try again";
+      if (typeof peak !== 'number' || peak >= VOICE_QUIET_PEAK) return said;
+      return `${said}${/[.!?]$/.test(said) ? '' : '.'} ${QUIET_SENTENCE}`;
+    }
     case 'speech_failed':
       return 'the speech service failed — try again in a moment';
     case 'no_speech_endpoint':
@@ -3116,7 +3139,7 @@ function encodeWav(samples, sampleRate) {
 }
 
 /** Whatever `MediaRecorder` produced, decoded and re-encoded as 16 kHz mono
- *  WAV (§33.6). */
+ *  WAV (§33.6), with the clip's peak measured on the same decoded samples. */
 async function toVoiceWav(blob) {
   // The page's one context (§33.6), which the click that ended the clip
   // woke: a second context per turn is exactly what WebKit counts against.
@@ -3124,7 +3147,10 @@ async function toVoiceWav(blob) {
   if (!ctx) throw new Error("this browser can't decode audio");
   const audioBuffer = await ctx.decodeAudioData(await blob.arrayBuffer());
   const mono = downmixToMono(audioBuffer);
-  return encodeWav(resampleLinear(mono, audioBuffer.sampleRate, 16000), 16000);
+  return {
+    wav: encodeWav(resampleLinear(mono, audioBuffer.sampleRate, 16000), 16000),
+    peak: peakOf(mono),
+  };
 }
 
 /** The first container `MediaRecorder` actually supports here, so the
@@ -3170,6 +3196,8 @@ function wakeAudio() {
 }
 
 async function startRecording() {
+  // In the shell the microphone is the shell's (§33.6): never ask for it here.
+  if (state.voice.shell) return;
   // Claimed before the await: a click while the browser is still opening the
   // microphone is ignored, rather than opening a second recorder (§33.6).
   state.voice.opening = true;
@@ -3178,11 +3206,21 @@ async function startRecording() {
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (e) {
-    addMessage('error', `couldn't reach the microphone: ${e.message}`, 'error');
+    // In the shell mode entered meanwhile the refusal is expected: say nothing.
+    if (!state.voice.shell) {
+      addMessage('error', `couldn't reach the microphone: ${e.message}`, 'error');
+    }
     setMicMode('idle');
     return;
   } finally {
     state.voice.opening = false;
+  }
+  // The shell announced itself while the browser was still opening the
+  // microphone: let it go again.
+  if (state.voice.shell) {
+    for (const track of stream.getTracks()) track.stop();
+    setMicMode('idle');
+    return;
   }
   const type = recorderMimeType();
   const recorder = type
@@ -3241,7 +3279,8 @@ function stopReply() {
 async function sendRecording(rawBlob, turn) {
   const live = () => state.voice.turn === turn;
   try {
-    const wav = await toVoiceWav(rawBlob);
+    const { wav, peak } = await toVoiceWav(rawBlob);
+    turn.peak = peak;
     if (!live()) return;
     const res = await fetch('/api/voice', {
       method: 'POST',
@@ -3253,7 +3292,7 @@ async function sendRecording(rawBlob, turn) {
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       if (!live()) return;
-      addMessage('error', voiceErrorMessage(res.status, body), 'error');
+      addMessage('error', voiceErrorMessage(res.status, body, turn.peak), 'error');
       return;
     }
     const conversationId = res.headers.get('x-turminder-conversation');
@@ -3344,6 +3383,46 @@ if (isSecureContext && navigator.mediaDevices && window.MediaRecorder) {
     }
   };
 }
+
+/** The token the shell issued with its last `"here"` (§28.6). A top-level
+ *  `let` in a classic script is not a property of `window`, and it is not on
+ *  `state`; the signal carries it so the shell can tell the page's own click
+ *  from an embed's or a redirect's navigation. */
+let shellToken = null;
+
+/** The shell's mic click: one signal, a navigation the shell refuses (the
+ *  page stays). No `getUserMedia`, no recorder, no recording or reply state. */
+function shellMicClick() {
+  window.location.href = `turminder-shell://voice?k=${encodeURIComponent(shellToken)}`;
+}
+
+/** The shell speaking to the page (§28.6). `"here", token` — called after every load
+ *  of the page in the shell's main window — switches the mic button to the
+ *  shell's: shown whatever the context, a click only navigates, and nothing
+ *  after it can reach `startRecording`/`getUserMedia`. Idempotent. `"off"` —
+ *  voice is off in the shell. Anything else does nothing. */
+window.turminderShellVoice = function turminderShellVoice(arg, token) {
+  if (arg === 'here') {
+    // An announcement without a token is not the shell's: ignored whole.
+    if (typeof token !== 'string' || !token) return;
+    shellToken = token;
+    state.voice.shell = true;
+    // A browser clip or reply already under way is hung up on the way the
+    // existing paths do it, so no recorder is left holding the microphone.
+    // A clip with no turn is dropped unsent (`onstop`).
+    const recorder = state.voice.recorder;
+    if (recorder) {
+      state.voice.recorder = null;
+      recorder.stop();
+    }
+    if (state.voice.busy) stopReply();
+    setMicMode('idle');
+    $('mic').hidden = false;
+    $('mic').onclick = shellMicClick;
+  } else if (arg === 'off') {
+    addMessage('error', 'voice is off in the app — turn it on from the tray menu', 'error');
+  }
+};
 
 /** The stop button exists exactly while this conversation has a run in flight. */
 function refreshStop() {
