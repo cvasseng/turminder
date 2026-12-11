@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { GrantedDispatcher } from '../src/tools/dispatcher.js';
 import type { ToolHandle } from '../src/tools/types.js';
+import { writeIntegrations } from '../src/core/config.js';
 import { bootService, type ServiceHarness } from './service-harness.js';
 
 /**
@@ -114,5 +115,45 @@ describe('setup.form', () => {
     expect(await effectOf('setup.form', args, { ...submitted, effect })).toMatch(
       /^setup\.form /,
     );
+  });
+});
+
+describe('setup.deactivate {account} (§19.6, F.9)', () => {
+  const call = async (args: Record<string, unknown>) => {
+    const real = h.service.tools.get('setup.deactivate')!;
+    const outcome = await real.call(args, { runId: null, eventId: null });
+    return outcome.output as any;
+  };
+
+  it('removes one Google account through the registered tool and keeps its token', async () => {
+    const config = h.app.config;
+    writeIntegrations(
+      h.app.home,
+      {
+        integrations: {
+          'google-calendar': {
+            active: true,
+            settings: {
+              accounts: [
+                { name: 'private', calendars: ['primary'] },
+                { name: 'work', calendars: ['primary'] },
+              ],
+            },
+          },
+        },
+      },
+      'test: two accounts',
+    );
+    config.secretStore.merge({ GOOGLE_OAUTH_TOKEN_WORK: '{"refresh_token":"r"}' });
+    config.reload();
+    const out = await call({ integration: 'google-calendar', account: 'work' });
+    expect(out).toMatchObject({ account: 'work', removed: true, deactivated: false });
+    expect(config.secretStore.list()).toContain('GOOGLE_OAUTH_TOKEN_WORK');
+  });
+
+  it('says accounts_not_supported for an integration without accounts', async () => {
+    expect(await call({ integration: 'asana', account: 'work' })).toMatchObject({
+      error: 'accounts_not_supported',
+    });
   });
 });

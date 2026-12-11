@@ -1,13 +1,14 @@
 import { log } from '../../../core/logger.js';
+import { errMessage } from '../../../core/errors.js';
 import { isoPlusSeconds, nowIso } from '../../../core/time.js';
 import type { SubmitInput } from '../../../ingress/intake.js';
 import { PollingSource, type PollResult, type SourceDeps } from '../../../ingress/source.js';
+import { DEFAULT_GOOGLE_ACCOUNT, googleAuthCommand } from './auth.js';
 import type { CalendarClient, CalendarEvent } from './calendar.js';
 
 const l = log('gcal');
 
 export interface CalendarSourceConfig {
-  calendars: string[];
   pollSeconds: number;
   /** How far ahead a meeting is announced. */
   leadMinutes: number;
@@ -25,19 +26,24 @@ interface SeenEntry {
  * Turns the calendar into events (§4.3). Two things are worth an event: a
  * meeting about to start, and a change to one we already announced. Everything
  * else is just the calendar being the calendar.
+ *
+ * One poller over every Google account (§19.6), each over its own calendars in
+ * list order. An account whose token is missing or refused is skipped with a
+ * warning; the others keep polling.
  */
 export class CalendarSource extends PollingSource {
   constructor(
     deps: SourceDeps,
-    private readonly client: CalendarClient,
+    private readonly clients: CalendarClient[],
     private readonly config: CalendarSourceConfig,
   ) {
     super('google.calendar', deps, config.pollSeconds * 1000);
   }
 
   protected override async ready(): Promise<{ ok: boolean; reason?: string }> {
-    if (!this.client.authorised) {
-      return { ok: false, reason: 'not authorised — run `turminder auth google`' };
+    if (!this.clients.some((c) => c.authorised)) {
+      const first = this.clients[0]?.account ?? DEFAULT_GOOGLE_ACCOUNT;
+      return { ok: false, reason: `not authorised — run \`${googleAuthCommand(first)}\`` };
     }
     return { ok: true };
   }
@@ -48,16 +54,35 @@ export class CalendarSource extends PollingSource {
     const events: SubmitInput[] = [];
     const horizonS = Math.max(this.config.leadMinutes * 60, 900);
 
-    for (const calendarId of this.config.calendars) {
-      const upcoming = await this.client.listEvents({
-        calendarId,
-        timeMin: nowIso(),
-        timeMax: isoPlusSeconds(horizonS),
-      });
+    const failures: unknown[] = [];
+    let attempted = 0;
+    for (const client of this.clients) {
+      if (!client.authorised) {
+        l.warn({ account: client.account }, 'calendar account has no token; skipping it');
+        continue;
+      }
+      attempted += 1;
+      let upcoming: CalendarEvent[];
+      try {
+        upcoming = await this.listAccount(client, horizonS);
+      } catch (e) {
+        l.warn(
+          { account: client.account, err: errMessage(e) },
+          'calendar account failed; skipping it',
+        );
+        failures.push(e);
+        continue;
+      }
       for (const event of upcoming) {
         if (event.status === 'cancelled') continue;
         if (event.all_day) continue;
-        const key = `${calendarId}:${event.id}:${event.start}`;
+        // The `default` account keeps the key it always had, so an upgraded
+        // install does not announce again what it already announced (App. B).
+        const occurrence = `${event.calendar_id}:${event.id}:${event.start}`;
+        const key =
+          client.account === DEFAULT_GOOGLE_ACCOUNT
+            ? occurrence
+            : `${client.account}:${occurrence}`;
         const previous = seen[key];
         if (!previous) {
           events.push(this.upcomingEvent(event, key));
@@ -72,6 +97,9 @@ export class CalendarSource extends PollingSource {
         }
       }
     }
+    // Every account that was tried failed: that is the poller failing, and
+    // the base class's backoff is the right answer to it.
+    if (attempted && failures.length === attempted) throw failures[0];
 
     // Forget occurrences that are well past: the map is a dedupe set, not history.
     const cutoff = Date.now() - 24 * 3600_000;
@@ -81,6 +109,23 @@ export class CalendarSource extends PollingSource {
     this.deps.meta.setJson(seenKey, seen);
     if (events.length) l.debug({ count: events.length }, 'calendar produced events');
     return { events };
+  }
+
+  private async listAccount(
+    client: CalendarClient,
+    horizonS: number,
+  ): Promise<CalendarEvent[]> {
+    const events: CalendarEvent[] = [];
+    for (const calendarId of client.calendars) {
+      events.push(
+        ...(await client.listEvents({
+          calendarId,
+          timeMin: nowIso(),
+          timeMax: isoPlusSeconds(horizonS),
+        })),
+      );
+    }
+    return events;
   }
 
   private upcomingEvent(event: CalendarEvent, key: string): SubmitInput {

@@ -9,7 +9,8 @@ import type { FileStore } from '../../files/store.js';
 import type { EventIntake } from '../../ingress/intake.js';
 import type { ToolDefinition } from '../types.js';
 import { PollingSource, type SourceDeps } from '../../ingress/source.js';
-import { CalendarClient, calendarTools } from './google/calendar.js';
+import { CalendarClient, calendarTools, type CalendarAccount } from './google/calendar.js';
+import { DEFAULT_GOOGLE_ACCOUNT, googleAuthCommand } from './google/auth.js';
 import { CalendarSource } from './google/calendar-source.js';
 import { AsanaClient } from './asana/client.js';
 import { AsanaInboxSource, DEFAULT_ASANA_CONFIG } from './asana/inbox-source.js';
@@ -42,10 +43,34 @@ export const AsanaSettingsSchema = z.strictObject({
  */
 export { PrintScanSettingsSchema };
 
+/** A Google account's name (§19.6): a slug, the shape a printer's name has. */
+export const CALENDAR_ACCOUNT_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+export const CalendarAccountSchema = z.strictObject({
+  name: z.string().regex(CALENDAR_ACCOUNT_NAME),
+  calendars: z.array(z.string()).default(['primary']),
+});
+
 export const CalendarSettingsSchema = z.strictObject({
   poll_interval_s: z.coerce.number().int().min(30).default(300),
   upcoming_lead_min: z.coerce.number().int().min(1).default(15),
-  calendars: z.array(z.string()).default(['primary']),
+  /**
+   * One entry per Google account, each with its own token (§19.6, G.12).
+   * Absent on a record written before there could be several: that record is
+   * read as one account named `default` (see `calendarAccounts`).
+   */
+  accounts: z
+    .array(CalendarAccountSchema)
+    .min(1)
+    .refine((list) => new Set(list.map((a) => a.name)).size === list.length, {
+      message: 'account names must be unique',
+    })
+    .optional(),
+  /**
+   * The pre-accounts shape: the calendars of the one account there was. Read,
+   * never written — the next activation or deactivation drops it (§19.6).
+   */
+  calendars: z.array(z.string()).optional(),
   watch_changes: z.boolean().default(true),
   /**
    * Recorded by the activation flow so the file says which OAuth client was
@@ -54,6 +79,26 @@ export const CalendarSettingsSchema = z.strictObject({
    */
   client_id: z.string().optional(),
 });
+
+/**
+ * The accounts a calendar record holds (§19.6). A record from before accounts
+ * existed is *read* as one account named `default` — nothing is written to
+ * make it so, and its token stays under the key it always had.
+ */
+export function calendarAccounts(
+  cfg: z.infer<typeof CalendarSettingsSchema>,
+): CalendarAccount[] {
+  return (
+    cfg.accounts ?? [{ name: DEFAULT_GOOGLE_ACCOUNT, calendars: cfg.calendars ?? ['primary'] }]
+  );
+}
+
+/** A calendar record's settings, degraded to defaults the way every record's are. */
+export function calendarSettings(
+  record: IntegrationRecord | undefined,
+): z.infer<typeof CalendarSettingsSchema> {
+  return settings(CalendarSettingsSchema, record, 'google-calendar');
+}
 
 function settings<S extends z.ZodTypeAny>(
   schema: S,
@@ -142,16 +187,22 @@ export function createSourceStack(deps: SourceStackDeps): SourceStack {
   };
   if (calendarActive) {
     try {
-      const cfg = settings(CalendarSettingsSchema, calendarRecord, 'google-calendar');
-      const client = CalendarClient.create(deps.config, deps.fetch);
-      calendarRuntime.tools = calendarTools(client);
-      calendarRuntime.detail = !client.authorised
-        ? 'needs `turminder auth google`'
-        : client.canWrite
-          ? 'authorised (read and write)'
-          : 'authorised read-only — `turminder auth google --force` for writes';
-      calendarRuntime.source = new CalendarSource(sourceDeps, client, {
-        calendars: cfg.calendars,
+      const cfg = calendarSettings(calendarRecord);
+      const clients = calendarAccounts(cfg).map((account) =>
+        CalendarClient.create(deps.config, deps.fetch, account),
+      );
+      calendarRuntime.tools = calendarTools(clients);
+      const state = (client: CalendarClient) =>
+        !client.authorised
+          ? `needs \`${googleAuthCommand(client.account)}\``
+          : client.canWrite
+            ? 'authorised (read and write)'
+            : `authorised read-only — \`${googleAuthCommand(client.account, true)}\` for writes`;
+      calendarRuntime.detail =
+        clients.length === 1
+          ? state(clients[0]!)
+          : clients.map((c) => `${c.account}: ${state(c)}`).join('; ');
+      calendarRuntime.source = new CalendarSource(sourceDeps, clients, {
         pollSeconds: cfg.poll_interval_s,
         leadMinutes: cfg.upcoming_lead_min,
         watchChanges: cfg.watch_changes,

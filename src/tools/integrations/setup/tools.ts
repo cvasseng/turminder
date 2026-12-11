@@ -34,7 +34,7 @@ import {
   offered,
   recordsFor,
 } from './access.js';
-import { runActivation, runDeactivation } from './activate.js';
+import { activationFields, runActivation, runDeactivation } from './activate.js';
 import { configureTool } from './configure.js';
 import { recordFor, type ActivationContext } from './records.js';
 import { runPrinterWizard } from './printers.js';
@@ -870,7 +870,10 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
             message: `${manifest.name} is a core facility — it needs no activation`,
           };
         }
-        if (recordFor(deps.config, manifest.name)?.active) {
+        // Activating google-calendar again is how a second account is added
+        // (§19.6), so an active one is not refused.
+        const accounts = manifest.name === 'google-calendar';
+        if (!accounts && recordFor(deps.config, manifest.name)?.active) {
           return {
             error: 'already_active',
             integration: manifest.name,
@@ -887,7 +890,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
         // The manifest's fields are a fixed set (K5) — a prefill naming one
         // it does not have is refused, not silently appended as a new field.
         const applied = applyTemplateOverrides(
-          manifest.fields ?? [],
+          [...(manifest.fields ?? []), ...(accounts ? activationFields(deps.config) : [])],
           Object.entries(args.prefill ?? {}).map(([name, value]) => ({ name, value })),
         );
         if (!Array.isArray(applied)) return applied;
@@ -1014,8 +1017,11 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
       description:
         'Turn off an integration: its poller stops and its tools disappear. The stored credential is kept, so turning it back on later is one confirmation.',
       tier: 'se',
-      args: z.object({ integration: z.string().min(1) }),
-      async execute(args: { integration: string }) {
+      args: z.object({
+        integration: z.string().min(1),
+        account: z.string().min(1).optional().describe('google-calendar: remove one account'),
+      }),
+      async execute(args: { integration: string; account?: string }) {
         const manifest = manifestFor(args.integration);
         if (!manifest) {
           return toolError(
@@ -1031,7 +1037,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
           };
         }
         try {
-          return await runDeactivation(manifest, deps);
+          return await runDeactivation(manifest, deps, args.account);
         } catch (e) {
           return effectFailure(e);
         }

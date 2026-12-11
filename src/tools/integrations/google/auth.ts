@@ -121,38 +121,74 @@ export function loadGoogleCredentials(home: DataHome, secrets: SecretMap): Googl
   );
 }
 
-/** The store key the refresh token lives under (§27). */
+/** The store key the refresh token lives under (§27): the `default` account's. */
 export const GOOGLE_TOKEN_KEY = 'GOOGLE_OAUTH_TOKEN';
 
+/** The account a legacy single-token install is read as (§19.6). */
+export const DEFAULT_GOOGLE_ACCOUNT = 'default';
+
 /**
- * The user's refresh token, in the secret store like every other credential
+ * Where account `<name>`'s refresh token lives (§19.6). `default` keeps the
+ * original key, so upgrading moves no secret; every other account gets its own
+ * suffix — upper-cased, non-alphanumerics to `_`.
+ */
+export function googleTokenKey(name: string): string {
+  if (name === DEFAULT_GOOGLE_ACCOUNT) return GOOGLE_TOKEN_KEY;
+  return `${GOOGLE_TOKEN_KEY}_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+}
+
+/**
+ * The `turminder auth google` line that fixes one account's token. The
+ * `default` account needs no `--account`, which keeps the message an existing
+ * install has always seen.
+ */
+export function googleAuthCommand(account: string, force = false): string {
+  const parts = ['turminder auth google'];
+  if (account !== DEFAULT_GOOGLE_ACCOUNT) parts.push(`--account ${account}`);
+  if (force) parts.push('--force');
+  return parts.join(' ');
+}
+
+/**
+ * One account's refresh token, in the secret store like every other credential
  * (§27). It used to be `secrets/google-token.json`; a JSON blob is an ordinary
  * opaque value, and keeping it in a file of its own meant one credential the
  * `os` backend would never protect. Installs carrying the old file have it
  * folded in on load.
  */
 export class GoogleTokenStore {
-  constructor(private readonly config: Config) {}
+  constructor(
+    private readonly config: Config,
+    readonly account: string = DEFAULT_GOOGLE_ACCOUNT,
+  ) {}
+
+  /** The secret-store key this account's token lives under. */
+  get key(): string {
+    return googleTokenKey(this.account);
+  }
 
   load(): StoredToken | null {
-    const raw = this.config.secretStore.get(GOOGLE_TOKEN_KEY);
+    const raw = this.config.secretStore.get(this.key);
     if (!raw) return null;
     try {
       return JSON.parse(raw) as StoredToken;
     } catch (e) {
-      l.warn({ err: errMessage(e) }, 'stored google token is unreadable');
+      l.warn(
+        { account: this.account, err: errMessage(e) },
+        'stored google token is unreadable',
+      );
       return null;
     }
   }
 
   save(token: StoredToken): void {
-    const stored = this.config.secretStore.set(GOOGLE_TOKEN_KEY, JSON.stringify(token));
+    const stored = this.config.secretStore.set(this.key, JSON.stringify(token));
     if ('error' in stored) throw new Error(stored.message);
     this.config.reload();
   }
 
   clear(): void {
-    this.config.secretStore.delete(GOOGLE_TOKEN_KEY);
+    this.config.secretStore.delete(this.key);
     this.config.reload();
   }
 
@@ -366,7 +402,7 @@ export async function accessTokenFor(
   if (!token) {
     throw new UserFacingError(
       'google_not_authorised',
-      'Google Calendar is not authorised yet — run `turminder auth google`',
+      `Google Calendar is not authorised yet — run \`${googleAuthCommand(store.account)}\``,
     );
   }
   const expiresAt = token.expires_at ? Date.parse(token.expires_at) : 0;
@@ -386,7 +422,7 @@ export async function accessTokenFor(
     throw new UserFacingError(
       'google_refresh_failed',
       res.status === 400 || res.status === 401
-        ? 'Google rejected the stored refresh token — it was revoked or expired. Run `turminder auth google --force`.'
+        ? `Google rejected the stored refresh token — it was revoked or expired. Run \`${googleAuthCommand(store.account, true)}\`.`
         : `refreshing the Google token failed: HTTP ${res.status}`,
       await res.text().catch(() => ''),
     );

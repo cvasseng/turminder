@@ -30,6 +30,12 @@ export class FakeGoogle {
   tokenScope =
     'https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events';
   nextId = 1;
+  /** The access token the token endpoint hands out — how a test tells accounts apart. */
+  accessToken = 'fake-access-token';
+  /** The refresh token a code exchange hands out — a sentinel, in a leak test. */
+  refreshToken = 'fake-refresh-token';
+  /** Answer a refresh the way Google does for a revoked grant. */
+  refuseRefresh = false;
 
   async start(): Promise<string> {
     this.server = http.createServer((req, res) => {
@@ -58,9 +64,12 @@ export class FakeGoogle {
         };
 
         if (url.pathname === '/token') {
+          if (this.refuseRefresh && body?.grant_type === 'refresh_token') {
+            return json(400, { error: 'invalid_grant' });
+          }
           return json(200, {
-            access_token: 'fake-access-token',
-            refresh_token: 'fake-refresh-token',
+            access_token: this.accessToken,
+            refresh_token: this.refreshToken,
             expires_in: 3600,
             scope: this.tokenScope,
           });
@@ -120,5 +129,29 @@ export function googleFetch(base: string): typeof globalThis.fetch {
     const url = new URL(String(input instanceof URL ? input : (input.url ?? input)));
     const path = url.hostname.startsWith('oauth2') ? '/token' : url.pathname;
     return globalThis.fetch(new URL(path + url.search, base), init);
+  }) as unknown as typeof globalThis.fetch;
+}
+
+/**
+ * Several fake Google accounts behind one fetch, the way one Google answers
+ * every account: a token refresh goes to the fake whose refresh token it
+ * carries, and an API call to the fake whose access token it carries.
+ */
+export function googleFetchAccounts(
+  accounts: { base: string; refreshToken: string; accessToken: string }[],
+): typeof globalThis.fetch {
+  return (async (input: any, init?: any) => {
+    const url = new URL(String(input instanceof URL ? input : (input.url ?? input)));
+    let target: string | undefined;
+    if (url.hostname.startsWith('oauth2')) {
+      const refresh = new URLSearchParams(String(init?.body ?? '')).get('refresh_token');
+      target = accounts.find((a) => a.refreshToken === refresh)?.base;
+    } else {
+      const bearer = String(init?.headers?.authorization ?? '').replace(/^Bearer /, '');
+      target = accounts.find((a) => a.accessToken === bearer)?.base;
+    }
+    if (!target) return new Response('{"error":"unknown account"}', { status: 401 });
+    const path = url.hostname.startsWith('oauth2') ? '/token' : url.pathname;
+    return globalThis.fetch(new URL(path + url.search, target), init);
   }) as unknown as typeof globalThis.fetch;
 }

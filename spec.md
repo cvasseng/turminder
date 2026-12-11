@@ -2667,6 +2667,66 @@ activate through the form flow:
   `web.search`'s `search_failed` message ends with `— if the search address
   is wrong, setup.configure {integration: "web"} changes it` (F.5), and
   `setup.list_integrations` reports each integration's setting keys.
+- **Several Google accounts (`google-calendar`).** A work calendar and a
+  private one usually live in two Google accounts, and one OAuth token
+  reaches one account. So the integration holds a list of **accounts**, each
+  with its own token, and one activation record (G.12):
+  `settings.accounts: [{name, calendars: [id] = ["primary"]}]`.
+  - `name` is a slug (`work`, `private`) matching
+    `^[a-z0-9][a-z0-9-]{0,39}$`, unique within the list. It is how every
+    `calendar.*` tool and event addresses the account. The form slugs what
+    is typed (`Work` → `work`) and refuses text with no letter or digit
+    (`invalid_account`); the CLI's `--account` is validated, not slugged.
+  - **Token keys:** account `<name>`'s refresh token lives in the secret store
+    under `googleTokenKey(name)`, which is `GOOGLE_OAUTH_TOKEN_<NAME>` (name
+    upper-cased, non-alphanumerics to `_`). The account named `default` keeps
+    the original `GOOGLE_OAUTH_TOKEN`, so no existing secret moves.
+  - **An existing install migrates by reading, not writing.** A record with no
+    `accounts` is read as `[{name: "default", calendars: settings.calendars ??
+    ["primary"]}]`. The file is only rewritten with `accounts` the next time
+    an activation or deactivation writes the record. That write drops the
+    legacy top-level `calendars`.
+  - **Adding an account is activation again.** `setup.activate
+    {integration: "google-calendar"}` asks for an `account` name: a slug,
+    prefilled `default` when there are no accounts, and blank otherwise.
+    An active `google-calendar` is therefore **not** refused as
+    `already_active`: activating it again is how an account is added.
+    Submitted blank while accounts exist, the outcome is `{activated: false,
+    error: "account_required", accounts: [names], message}` and no sign-in
+    starts. `account: "default"` submitted together with `rename_default`
+    re-authorises the renamed account. Any other `account` equal to
+    `rename_default` is refused, `{activated: false, error:
+    "invalid_account", message}`, with no sign-in started: it would replace
+    the token being renamed with whichever account the browser signs into,
+    and the original grant would be gone. The record's `activated_at` is the
+    first activation's and does not move when an account is added.
+    - A name that isn't in the list adds an account when the browser sign-in
+      completes.
+    - A name already in the list re-authorises that account: the new token
+      replaces its old one, and its `calendars` are kept.
+    - While the only account is still `default`, the form also offers
+      `rename_default` (optional slug), so "the one I already connected is
+      private" costs nothing extra. Renaming moves that account's token from
+      `GOOGLE_OAUTH_TOKEN` to its new key in the same write. This is the one
+      secret move, done when the user asked for it.
+
+    The account is appended or updated only when its sign-in finishes. A
+    sign-in that never completes leaves the list as it was.
+  - **Removing one account:** `setup.deactivate {integration:
+    "google-calendar", account}` drops that entry and keeps its token
+    (secrets retained, as for any deactivation). Removing the last account
+    deactivates the integration. Without `account`, the whole integration is
+    deactivated, as before.
+  - **Reads span accounts; writes name one.** The tools' rules are in F.21.
+    "What's on today" must cover work and private at once. Writing to the
+    wrong one of them is the mistake that matters, so a write never guesses
+    between two accounts.
+  - **One poller over every account.** It polls each account's `calendars`
+    in list order, and every event it emits carries `account` (App. B). An
+    account whose token is missing or refused is skipped with a warning; the
+    others keep polling.
+  - `turminder auth google [--account <name>]` is the CLI half. It defaults
+    to the only account, and with more than one, `--account` is required.
 
 ---
 
@@ -7951,6 +8011,8 @@ the keys named there; the table above is the shipped default set.
 | `desktop.idle` | daemon device id | `{idle_s}` |
 | `email.received` | `imap.<account>` | `{message_id, thread_id, from, to[], subject, date, body_text, attachments[{filename, mime, size}]}` |
 | `asana.inbox_item` | `asana.<workspace>` | `{section, task: {gid, name, notes, completed, due_on, due_at, created_at, modified_at, created_by, assignee, projects[], tags[], parent, permalink_url}, comments: [{at, by, text}]}` — a task arrived in (or, on other than the first poll, was already sitting in) the configured My Tasks inbox section (the `AsanaInboxSource` poller). `notes` is de-HTML'd and capped at 4000 chars. Idempotency key `asana:<gid>:<section>:<modified_at>`; serialization key `asana:<gid>` |
+| `calendar.event_upcoming` | `gcal.<calendar_id>` | `{event (F.21, carrying `account`), minutes_until: int}`. A meeting on a watched calendar starts within `upcoming_lead_min` (the `CalendarSource` poller, §19.6). Idempotency key `upcoming:<key>`, serialization key `calendar:<calendar_id>:<event id>`, where `<key>` is `<calendar_id>:<event id>:<start>` for the account named `default` and `<account>:<calendar_id>:<event id>:<start>` for any other. The prefix is omitted for `default` so an existing install does not re-announce what it already announced |
+| `calendar.event_changed` | `gcal.<calendar_id>` | `{event (F.21, carrying `account`), previous_start}`. An event already announced as upcoming changed its time or place, or was cancelled. Idempotency key `changed:<key>:<updated>` (`<key>` as above), serialization key `calendar:<calendar_id>:<event id>` |
 | `asana.task_scheduled` | `asana.<workspace>` | same shape as `asana.inbox_item` — a task moved into the configured "do it today" section instead of the inbox, only emitted when `asana.watch_daily` is on. Same keys, section-scoped |
 | `system.handler_failed` | `system` | `{event_id, handler, error, attempts}` — `error` carries the run's §37.3 hotspot after a budget stop (`stopped: max_tokens — 9 of 13 tool calls were web.fetch; 8 missed at example.test`) |
 | `system.loop_suspected` | `system` | `{rejected_type, caused_by, depth}` |
@@ -8893,8 +8955,8 @@ nothing is close enough to be worth suggesting.
 | `setup.form` | se | `{template?: "mcp_stdio"\|"mcp_http" (§19.6: `sign_in` "a browser sign-in (OAuth)", optional `oauth_client_id`/`oauth_client_secret` → G.5 `auth`; a `needs_auth` connect keeps the entry and its effect is `{installed: true, connected: false, needs_auth: true, auth_url, redirect_uri, granted: false, next_step}`)\|"model_endpoint" (§10.2: asks **which model** — a select over the endpoint's own `/models` listing, free text when it has none — and probes that one; never list position)\|"speech_endpoint" (§10.9: kind `stt`\|`tts`, url, key, model, voice — probed before anything is written), title: string, embed_id?: string (render that embed in the form as a preview, App. D.5), fields?: [FieldSpec] (generic form when no template — the fields *are* the form; with a template, entries override prefills by name, and a name the template does not have is refused rather than appended, K5)}` | `{submitted: true, values: {…non-secret…}, secrets: {field: "${secret:KEY}"}, effect?: {…template outcome, e.g. mcp: {connected, tools: […]}}, attempts?: int (only when > 1: a fixable effect failure re-presented the same form, prefilled, up to 3 times total — §19.3 K3)}` — submitted with no `template`, the same shape instead carries `note` (these values were written nowhere, K5) and never `effect` or `attempts`; or `{submitted: false, reason: "cancelled"\|"timeout"\|"no_channel"\|"abandoned"}`, or `{submitted: false, reason: "no_form_surface", message}` (§19.1); `{error: "form_pending", form_id, message}` when this run already has a form on screen — no second frame is sent (§19.3); `{error: "unknown_field", fields: [names]}` when a template override names a field the template does not have (K5); `{error: "unknown_template", available: [names], message}`; `{error: "invalid_arguments", message}` for a form with no template and no fields; `{error: "no_conversation"\|"no_run"}`. A template's `effect` that failed carries `error` and `message` inside it: `{installed: false, connected: false, error: "connection_failed", message}` (the entry was rolled back), `{installed: true, connected: false, error: "tool_layer_not_ready", message}` (the entry was written and kept), `error: "invalid_server"\|"bad_kind"\|"probe_failed"\|"unreachable"\|"effect_failed"` each with `message`; the tool's own `effect` is null for all of them except the kept entry (§35.4.3). Awaits a human (App. A): the transport waits `form_timeout_s` + the tool budget across every attempt, and an abandoned call closes whichever form is open and skips its effect (§19.1) |
 | `setup.request_access` | se | `{tools: [string] (names or globs), reason: string, description?: string}` | `{granted: true, level: "tools"\|"confirm", patterns: [...], tools: [...]}` or `{granted: false, reason}`; `{error: "nothing_to_grant"\|"unknown_tools"\|"grants_unreadable", message}` (§19.4, §35.1.2). Patterns resolve by §35.2.1, so `["<server>.*"]` names a server's tools; one record per concrete tool is written with its `source`; tools already covered at the other level are offered for a level change rather than refused (§35.2.4) |
 | `setup.list_integrations` | ro | `{}` | `{integrations: [{name, description, activation, active: bool, provides, settings?: [dotted keys] (only when the manifest declares any, §19.6)}], mcp_servers: [{name, transport, connected: bool, tools: [...], granted: [...], error?, next_retry_at?, needs_auth?: true, refused_tools?: [{name, reason: "shadows_builtin"\|"reserved_name"\|"duplicate_name"}] (only when non-empty, §35.2.2)}], ungranted_tools: [...], stale_model_tags?: [{endpoint, model, probed_model}]}` (§19.6) — `connected` and `granted` are different questions (§19.4). `stale_model_tags` rides along **only when non-empty** (§10.2): an endpoint whose `caps` were measured against a model it no longer names, which is the state that makes the assistant report a capability the model actually has as missing — `setup.reprobe` is the answer. `connected` means the transport is **alive** (§11.6), never that a config entry exists; a dropped server reports `false` with the error that took it down and `next_retry_at`, the ISO time of its next automatic reconnect (App. A `mcp_reconnect_backoff`) — its tools stay listed (§11.6), so "down" has to say "and it will be tried again" or it reads as "gone". `needs_auth: true` is the other kind of down (§11.6): waiting on a person to sign in, never retried, answered by `setup.activate` |
-| `setup.activate` | se | `{integration: string, prefill?: {name: value}}` | activation-form round-trip (§19.6); returns the activation outcome, or `{pending: true, auth_url}` for `oauth` integrations, or `{submitted: false, …}`; `{error: "unknown_field", fields: [names]}` when `prefill` names a field the manifest does not have (K5). `integration` may instead name an `mcp.yaml` server with `auth: {type: oauth}` (§19.6): no link out → `{pending: true, integration, auth_url, redirect_uri, message}` (not suspended), or — a refresh still working — `{activated: true, integration, tools, granted: false, next_step}`; a link already out → the paste-back form (D.5 `oauth_paste`), returning `{activated: true, …}` as above when the pasted address or the callback completes it, `{activated: false, integration, error, message}` when the exchange fails, or `{submitted: false, reason, integration, auth_url, message}` (the link still works). `{error: "not_oauth"}` for a server that does not sign in with a browser, `{error: "already_active"}` for one that is connected. `{error: "unknown_integration", available: [names], message}` for a name that is neither; `{submitted: true, integration, error: "effect_failed", message}` when the activation effect threw. A sign-in asked for a server whose name is reserved (§35.2.3) is refused `{error: "invalid_server", message}` before any link is minted Also `{error: "always_on", message}` for a core facility that has nothing to activate, and `{error: "no_conversation", message}` when there is no chat to render its form in |
-| `setup.deactivate` | se | `{integration: string}` | `{integration, deactivated: true, secrets_retained: true, message}` — secrets retained (§19.6); `{error: "unknown_integration", available: [names], message}`, `{error: "always_on", message}` for a core facility, `{integration, deactivated: false, error: "not_active", message}`, `{error: "effect_failed", message}` |
+| `setup.activate` | se | `{integration: string, prefill?: {name: value}}` | activation-form round-trip (§19.6; for `google-calendar` the form carries `account`, and `rename_default` while the only account is `default`, so one integration holds several Google accounts; its outcomes include `{activated: false, error: "account_required", accounts: [names], message}` and `{activated: false, error: "invalid_account", message}`, both before any sign-in starts); returns the activation outcome, or `{pending: true, auth_url}` for `oauth` integrations, or `{submitted: false, …}`; `{error: "unknown_field", fields: [names]}` when `prefill` names a field the manifest does not have (K5). `integration` may instead name an `mcp.yaml` server with `auth: {type: oauth}` (§19.6): no link out → `{pending: true, integration, auth_url, redirect_uri, message}` (not suspended), or — a refresh still working — `{activated: true, integration, tools, granted: false, next_step}`; a link already out → the paste-back form (D.5 `oauth_paste`), returning `{activated: true, …}` as above when the pasted address or the callback completes it, `{activated: false, integration, error, message}` when the exchange fails, or `{submitted: false, reason, integration, auth_url, message}` (the link still works). `{error: "not_oauth"}` for a server that does not sign in with a browser, `{error: "already_active"}` for one that is connected. `{error: "unknown_integration", available: [names], message}` for a name that is neither; `{submitted: true, integration, error: "effect_failed", message}` when the activation effect threw. A sign-in asked for a server whose name is reserved (§35.2.3) is refused `{error: "invalid_server", message}` before any link is minted Also `{error: "always_on", message}` for a core facility that has nothing to activate, and `{error: "no_conversation", message}` when there is no chat to render its form in |
+| `setup.deactivate` | se | `{integration: string, account?: string (google-calendar only, §19.6)}` | `{integration, deactivated: true, secrets_retained: true, message}` — secrets retained (§19.6); with `account`: `{integration, account, removed: true, deactivated: bool (true when it was the last), secrets_retained: true, message}`, `{error: "unknown_account", accounts: [names], message}`, `{error: "accounts_not_supported", message}` for any other integration; `{error: "unknown_integration", available: [names], message}`, `{error: "always_on", message}` for a core facility, `{integration, deactivated: false, error: "not_active", message}`, `{error: "effect_failed", message}` |
 | `setup.configure` | se | `{integration: string, prefill?: {key: value}}` | The settings form of §19.6. `{submitted: true, integration, changed: [dotted keys whose value differs from before], committed: bool, attempts?: int (only when > 1)}`. `changed: []` writes and commits nothing, and its `effect` is null (§35.4.3); otherwise the effect is `configured <integration>: <changed keys, comma-separated>`. A blank optional field means the App. A default: its key is removed, unless the file already carries exactly the default value, which then stays as written (§19.6 step 1 compares against the effective value). `search.searxng_url` is a required field. Going back to the default address means typing it. Other outcomes: `{submitted: false, reason}` (including the §19.1 `no_form_surface` shape); `{submitted: true, integration, committed: false, error: "check_failed", message}` after the third failed check, with nothing written; `{error: "unknown_integration", available: [names of integrations that declare settings], message}`; `{error: "nothing_to_configure", message}` for an integration whose manifest declares no `settings`; `{error: "unknown_field", fields: [names], message}` (K5); `{error: "invalid_value", message}` when the merged file fails the schema, which keeps the same form open with the message and costs no attempt; `{error: "settings_unreadable", message}`; `{error: "no_conversation"\|"no_run"}`. Awaits a human (App. A). Shipped settings, v1: **`web`**: `search.searxng_url` (`url`, `check: true`), `search.max_results` (`number`), `search.timeout_s` (`number`). The web check is `GET new URL('/search', searxng_url)?q=turminder&format=json`, i.e. the address's origin, as `web.search` itself requests it (a path in the address is not kept), within `search.timeout_s`, after the §19.6 URL policy; it passes on a 200 whose JSON body has a `results` array. A 403 fails with the same json-format hint `web.search` gives, and anything else fails with the status or the network error |
 | `setup.rebuild_index` | se | `{}` | `{submitted, rebuilt, indexes?: {memory, files, history}}` each `{indexed, vectors}` — wipes and re-derives every search corpus (§8.3), **behind a form confirmation** (a one-choice button row, D.5): the model asks, the human clicks, deterministic code rebuilds. Decline or timeout → `{submitted: false}` / `{rebuilt: false}`, nothing discarded. For after an embedding endpoint or model change |
 | `setup.secrets_backend` | se | `{}` | `{submitted: true, backend, migrated: int, warning?}` (`warning` only when the old copy could not be removed, §27.1); `{submitted: true, backend, migrated: 0, note}` when the install is already pinned to the chosen backend (nothing changed; the tool's `effect` is null for it, §35.4.3); `{submitted: false, reason: "cancelled"\|"timeout"\|"abandoned"\|"no_channel"}` or `{submitted: false, reason: "no_form_surface", message}` (§19.1); `{error: "no_conversation"\|"no_run", message}`; `{error: "settings_unreadable", message}` with nothing moved; `{error: "target_unavailable"\|"verify_failed"\|"pin_failed"\|"unknown_backend"\|"backend_change_failed", message, submitted: true, backend}` (§27.1). A real move's `effect` is `secrets moved to <backend> (<n>)`; an unpinned install that only pinned the backend it was already using (`migrated: 0`, no `note`) records `secrets backend pinned to <backend>` — probes which §27.1 backends this machine offers (`os` positively identified; gpg when its binary is present **and** `secrets.gpg_key` is set, i.e. when the backend reports itself available — with the binary but no key the form says gpg can be offered once the user sets `secrets.gpg_key` in `config/turminder.yaml`, a key only they can write (§35.1); plain always), renders a **choice form** naming each with its honest tradeoff (the §27.1 portability caveat for `os`, the permanent startup warning for `plain`), and on submit runs the same pin-and-migrate path as `turminder secrets migrate` — one shared function, which also on an **unpinned** install treats choosing the backend already in use as "nothing to move, pin it" (`migrated: 0`) rather than an error, so such an install can pin `plain` (an install already pinned to it gets `same_backend` from the function, which the tool reports as the `note` shape above and the CLI as before), and reloads the configuration afterwards so the running service resolves the new backend at once. This is the conversational half §27.1 promised onboarding; the onboarding grant carries it (F.7) |
@@ -9158,7 +9220,7 @@ Present only while `google-calendar` is activated (`setup.activate`, §19.5);
 in the F.7 default chat grant. Times are ISO 8601; the three read
 tools that return events (`list_events`, `get_event`, `next_event`) also carry
 `untrusted: true` (App. H.2); the write tools do not. `event` below
-is `{id, calendar_id? (omitted for the primary calendar), summary,
+is `{id, account, calendar_id? (omitted for the account's primary calendar), summary,
 description?, location?, start, end, all_day: bool, status?, html_link?,
 organizer? (omitted when it is the user), attendees: [{email, name?,
 response?}], my_response? ("needsAction" = an unanswered invitation),
@@ -9168,16 +9230,36 @@ upstream failure), and the write tools `{error: "missing_scope", message}`
 when the stored consent is read-only; an event that does not exist is
 `{error: "event_not_found", message}`.
 
+**Accounts (§19.6).** Every tool takes `account?: string`, naming an entry of
+`settings.accounts`. An unknown name returns `{error: "unknown_account",
+accounts: [names], message}`.
+- `list_events` and `next_event` without `account` span **every** account,
+  each over its configured `calendars`. With `account` and no `calendar_id`
+  they read that account's configured `calendars` (which is `["primary"]`
+  unless the record says otherwise). `list_events` merges by `start` and
+  then applies `max_results` to the merged list. `next_event` takes the
+  earliest across all accounts.
+- `list_calendars` without `account` lists every account's calendars, each
+  carrying `account`.
+- Every other tool, and any call that passes `calendar_id`, resolves its
+  account as follows: the one named; else the only account when there is
+  exactly one; else `{error: "account_required", accounts: [names],
+  message: "name which account: <names>"}`, with nothing read or written.
+- An account whose upstream call fails inside a spanning read is reported as
+  `failed_accounts: [{account, message}]` beside the results from the
+  others. It is never silently dropped, and it is never the whole call's
+  failure while another account answered.
+
 | tool | tier | args | returns |
 |---|---|---|---|
-| `calendar.list_events` | ro | `{time_min?: string (default now), time_max?: string (default 7 days out), query?: string (free text over title, description, location, attendees), calendar_id?: string (default primary), max_results?: int 1..250}` | `{events: [event], untrusted: true}` |
-| `calendar.get_event` | ro | `{event_id: string, calendar_id?: string}` | `{event, untrusted: true}` |
-| `calendar.next_event` | ro | `{within_hours?: int 1..336 =24, calendar_id?: string}` | `{event: event \| null, untrusted: true}` — the first timed event, else the first all-day one, else null |
-| `calendar.list_calendars` | ro | `{}` | `{calendars: [{id, summary, primary: bool}]}` |
-| `calendar.create_event` | se | `{summary: string, start: string, end: string (exclusive for all-day), description?: string, location?: string, all_day?: bool, attendees?: [email] (≤50; emails them), timezone?: string (IANA), calendar_id?: string}` | `{event, created: true}` |
-| `calendar.update_event` | se | `{event_id: string, summary?, start?, end?, description?, location?, all_day?: bool, attendees?: [email] (≤50; replaces the whole guest list and emails it), timezone?, calendar_id?}` — only the fields passed change; an occurrence id changes that occurrence, `recurring_event_id` the series | `{event, updated: true}` |
-| `calendar.delete_event` | se | `{event_id: string, calendar_id?: string}` | `{event_id, deleted: true}` |
-| `calendar.respond` | se | `{event_id: string, response: "accepted"\|"declined"\|"tentative", calendar_id?: string}` | `{event, response}`; `{error: "not_an_invitee", message}` for an event the user is not invited to |
+| `calendar.list_events` | ro | `{time_min?: string (default now), time_max?: string (default 7 days out), query?: string (free text over title, description, location, attendees), calendar_id?: string (default: the configured calendars, see *Accounts*), max_results?: int 1..250, account?: string}` | `{events: [event], untrusted: true, failed_accounts?: [{account, message}]}` |
+| `calendar.get_event` | ro | `{event_id: string, calendar_id?: string, account?: string}` | `{event, untrusted: true}` |
+| `calendar.next_event` | ro | `{within_hours?: int 1..336 =24, calendar_id?: string, account?: string}` | `{event: event \| null, untrusted: true, failed_accounts?: [{account, message}]}` — the first timed event, else the first all-day one, else null |
+| `calendar.list_calendars` | ro | `{account?: string}` | `{calendars: [{id, summary, primary: bool, account}], failed_accounts?: [{account, message}]}` |
+| `calendar.create_event` | se | `{summary: string, start: string, end: string (exclusive for all-day), description?: string, location?: string, all_day?: bool, attendees?: [email] (≤50; emails them), timezone?: string (IANA), calendar_id?: string, account?: string}` | `{event, created: true}` |
+| `calendar.update_event` | se | `{event_id: string, summary?, start?, end?, description?, location?, all_day?: bool, attendees?: [email] (≤50; replaces the whole guest list and emails it), timezone?, calendar_id?, account?}` — only the fields passed change; an occurrence id changes that occurrence, `recurring_event_id` the series | `{event, updated: true}` |
+| `calendar.delete_event` | se | `{event_id: string, calendar_id?: string, account?: string}` | `{event_id, deleted: true}` |
+| `calendar.respond` | se | `{event_id: string, response: "accepted"\|"declined"\|"tentative", calendar_id?: string, account?: string}` | `{event, response}`; `{error: "not_an_invitee", message}` for an event the user is not invited to |
 
 ### F.22 `asana`
 
@@ -9570,6 +9652,11 @@ integrations:
     settings:
       poll_interval_s: 300
       upcoming_lead_min: 15
+      accounts:                 # §19.6 — one entry per Google account; tokens in the secret store
+        - name: private         # slug; the `account` every calendar.* tool and event names
+          calendars: [primary]
+        - name: work
+          calendars: [primary, team@group.calendar.google.com]
   print-scan:               # §34.1 — a list, because two printers is normal
     active: true
     activated_at: 2026-09-06T…Z

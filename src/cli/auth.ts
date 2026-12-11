@@ -7,9 +7,15 @@ import {
   authorizeGoogle,
   CALENDAR_READ_SCOPE,
   CALENDAR_SCOPES,
+  DEFAULT_GOOGLE_ACCOUNT,
   GoogleTokenStore,
   loadGoogleCredentials,
 } from '../tools/integrations/google/auth.js';
+import {
+  CALENDAR_ACCOUNT_NAME,
+  calendarAccounts,
+  calendarSettings,
+} from '../tools/integrations/external.js';
 import {
   BUNDLE_FILENAME,
   bundlePath,
@@ -21,6 +27,31 @@ import { AsanaClient } from '../tools/integrations/asana/client.js';
 import { globalOpts } from './common.js';
 
 const out = (s: string) => process.stdout.write(`${s}\n`);
+
+/**
+ * Which Google account `auth google` is for (§19.6): the one named, else the
+ * only one, else `default` on a fresh install. With several and none named it
+ * refuses and lists them — re-authorising the wrong account is a silent swap.
+ */
+export function pickGoogleAccount(requested: string | undefined, existing: string[]): string {
+  if (requested !== undefined) {
+    if (!CALENDAR_ACCOUNT_NAME.test(requested)) {
+      throw new UserFacingError(
+        'bad_option',
+        `--account must be a short lowercase slug, like work or private (got "${requested}")`,
+      );
+    }
+    return requested;
+  }
+  if (existing.length > 1) {
+    throw new UserFacingError(
+      'account_required',
+      `there are several Google accounts: ${existing.join(', ')}`,
+      'pass --account <name>',
+    );
+  }
+  return existing[0] ?? DEFAULT_GOOGLE_ACCOUNT;
+}
 
 /** Authorising third-party accounts (phase 9). Tokens land in the secret store. */
 export function registerAuthCommand(program: Command): void {
@@ -78,51 +109,72 @@ export function registerAuthCommand(program: Command): void {
     .description('run the loopback OAuth flow for Google Calendar')
     .option('--force', 're-authorise even if a token already exists')
     .option('--read-only', 'ask only for read access, no calendar writes')
-    .action(async (opts: { force?: boolean; readOnly?: boolean }, cmd: Command) => {
-      const app = bootstrap(globalOpts(cmd));
-      try {
-        const store = new GoogleTokenStore(app.config);
-        if (store.load() && !opts.force) {
-          out('already authorised — pass --force to replace the stored token');
-          return;
-        }
-        const credentials = loadGoogleCredentials(app.home, app.config.secrets);
-        out(`using OAuth client from ${credentials.source}`);
-        const scopes = opts.readOnly ? [CALENDAR_READ_SCOPE] : CALENDAR_SCOPES;
-        out(`requesting: ${scopes.join(' ')}`);
-        const token = await authorizeGoogle({ credentials, scopes });
-        store.save(token);
-        out('\nauthorised — refresh token stored in the secret store (GOOGLE_OAUTH_TOKEN)');
+    .option('--account <name>', 'which Google account (§19.6); required when there are several')
+    .action(
+      async (opts: { force?: boolean; readOnly?: boolean; account?: string }, cmd: Command) => {
+        const app = bootstrap(globalOpts(cmd));
+        try {
+          const record = app.config.integrations().integrations['google-calendar'];
+          const accounts = record ? calendarAccounts(calendarSettings(record)) : [];
+          const account = pickGoogleAccount(
+            opts.account,
+            accounts.map((a) => a.name),
+          );
+          const store = new GoogleTokenStore(app.config, account);
+          if (store.load() && !opts.force) {
+            out('already authorised — pass --force to replace the stored token');
+            return;
+          }
+          const credentials = loadGoogleCredentials(app.home, app.config.secrets);
+          out(`using OAuth client from ${credentials.source}`);
+          const scopes = opts.readOnly ? [CALENDAR_READ_SCOPE] : CALENDAR_SCOPES;
+          out(`requesting: ${scopes.join(' ')}`);
+          const token = await authorizeGoogle({ credentials, scopes });
+          store.save(token);
+          out(`\nauthorised — refresh token stored in the secret store (${store.key})`);
 
-        // The documented path is "set up google calendar" in chat (§19.5); this
-        // command is the headless fallback, so it writes the same record.
-        const doc = app.config.integrations();
-        if (!doc.integrations['google-calendar']?.active) {
-          writeIntegrations(
-            app.home,
-            {
-              integrations: {
-                ...doc.integrations,
-                'google-calendar': {
-                  active: true,
-                  activated_at: nowIso(),
-                  settings: doc.integrations['google-calendar']?.settings ?? {},
+          // The documented path is "set up google calendar" in chat (§19.5); this
+          // command is the headless fallback, so it writes the same record — and,
+          // like the form, adds the account only once its sign-in completed.
+          const doc = app.config.integrations();
+          const current = doc.integrations['google-calendar'];
+          const listed = accounts.some((a) => a.name === account);
+          if (!current?.active || !listed) {
+            const { calendars: _legacy, ...kept } = (current?.settings ?? {}) as Record<
+              string,
+              unknown
+            >;
+            writeIntegrations(
+              app.home,
+              {
+                integrations: {
+                  ...doc.integrations,
+                  'google-calendar': {
+                    active: true,
+                    activated_at: current?.activated_at ?? nowIso(),
+                    settings: {
+                      ...kept,
+                      accounts: listed
+                        ? accounts
+                        : [...accounts, { name: account, calendars: ['primary'] }],
+                    },
+                  },
                 },
               },
-            },
-            'auth: activate google calendar',
-          );
-          out('google-calendar marked active in config/integrations.yaml');
+              `auth: activate google calendar (${account})`,
+            );
+            out(`google-calendar account "${account}" active in config/integrations.yaml`);
+          }
+          if (opts.readOnly) {
+            out(
+              'read-only: calendar writes will report missing_scope until you re-run without --read-only',
+            );
+          }
+        } finally {
+          app.close();
         }
-        if (opts.readOnly) {
-          out(
-            'read-only: calendar writes will report missing_scope until you re-run without --read-only',
-          );
-        }
-      } finally {
-        app.close();
-      }
-    });
+      },
+    );
 
   auth
     .command('google-status')

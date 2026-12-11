@@ -672,6 +672,43 @@ describe('google calendar', () => {
     expect(missing.message).toMatch(/calendar\.list_events/);
   });
 
+  it('tags every event with its account, default for a single-account install', async () => {
+    authorise();
+    fake.events = [
+      {
+        id: 'e1',
+        summary: 'Standup',
+        start: { dateTime: '2026-08-21T08:00:00Z' },
+        end: { dateTime: '2026-08-21T08:15:00Z' },
+      },
+    ];
+    const tools = calendarTools(client);
+    const listed = (await tools
+      .find((t) => t.name === 'calendar.list_events')!
+      .execute(
+        { time_min: '2026-08-21T00:00:00Z', time_max: '2026-08-22T00:00:00Z' },
+        ctx,
+      )) as any;
+    expect(listed.events[0].account).toBe('default');
+    // One account: a write needs no name, and a wrong name is still refused.
+    const create = tools.find((t) => t.name === 'calendar.create_event')!;
+    const made = (await create.execute(
+      { summary: 'X', start: '2026-08-25T09:00:00Z', end: '2026-08-25T10:00:00Z' },
+      ctx,
+    )) as any;
+    expect(made.event.account).toBe('default');
+    const wrong = (await create.execute(
+      {
+        summary: 'X',
+        start: '2026-08-25T09:00:00Z',
+        end: '2026-08-25T10:00:00Z',
+        account: 'work',
+      },
+      ctx,
+    )) as any;
+    expect(wrong).toMatchObject({ error: 'unknown_account', accounts: ['default'] });
+  });
+
   it('passes a free-text query through to the search parameter', async () => {
     authorise();
     const list = calendarTools(client).find((t) => t.name === 'calendar.list_events')!;
@@ -743,8 +780,7 @@ describe('calendar source', () => {
   });
 
   const source = (over: Partial<{ leadMinutes: number; watchChanges: boolean }> = {}) =>
-    new CalendarSource({ intake: e.intake, meta: e.repos.meta }, client, {
-      calendars: ['primary'],
+    new CalendarSource({ intake: e.intake, meta: e.repos.meta }, [client], {
       pollSeconds: 300,
       leadMinutes: 15,
       watchChanges: true,
@@ -774,6 +810,17 @@ describe('calendar source', () => {
     expect(payload.event.summary).toBe('Sprint review');
     expect(payload.minutes_until).toBeGreaterThan(5);
     expect(payload.minutes_until).toBeLessThan(15);
+  });
+
+  it('carries the account in the payload, and keeps the pre-accounts key for default', async () => {
+    const start = soon(10);
+    fake.events = [
+      { id: 'm1', summary: 'x', start: { dateTime: start }, end: { dateTime: soon(40) } },
+    ];
+    await source().tick();
+    const event = e.repos.events.recent({ limit: 5 })[0]!;
+    expect((event.payload as any).event.account).toBe('default');
+    expect(event.idempotency_key).toBe(`upcoming:primary:m1:${new Date(start).toISOString()}`);
   });
 
   it('emits a change event when an announced meeting moves', async () => {

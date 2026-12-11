@@ -437,6 +437,7 @@ describe('activating google calendar (activation: oauth, §19.5)', () => {
       'client_id',
       'client_secret',
       'upcoming_lead_min',
+      'account',
     ]);
 
     client.send('form.submit', {
