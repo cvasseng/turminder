@@ -13,6 +13,15 @@
    the new address really answers as a search service, and only then saves.
    A search that fails now says how to change the address.
 
+ * Google Calendar can hold several Google accounts, a private one and a work
+   one for example, each with its own sign-in. Setting up Google Calendar
+   again on an install that already has it asks for the account's name and
+   adds it; the same form can give the account you already had a proper name.
+   "What's on today" reads every account and each event says which one it is
+   from, and if one account's sign-in stops working the others still answer.
+   Creating or changing an event asks which account when there are several.
+   `turminder auth google --account <name>` signs one in from the terminal.
+
  * The chat UI on a phone or tablet stays put. It no longer zooms (on pinch,
    double tap or tapping a field), pans sideways with the drawer open, bounces
    the whole page at the end of the transcript or pulls to refresh, and
