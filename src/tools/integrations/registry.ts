@@ -8,12 +8,27 @@ import type { FieldSpec } from '../../chat/forms.js';
  */
 export type Activation = 'none' | 'form' | 'oauth';
 
+/**
+ * One setting an integration owns in `config/turminder.yaml` (§19.6).
+ * `field.name` is the dotted key itself, so a form answer maps to its place in
+ * the file without a second table. `check` marks the settings whose wrongness
+ * only a live call can show; the integration's check runs when any submitted
+ * spec carries it.
+ */
+export interface SettingSpec {
+  key: string;
+  field: FieldSpec;
+  check?: boolean;
+}
+
 export interface IntegrationManifest {
   name: string;
   description: string;
   activation: Activation;
   /** The activation form (App. D.5); `form` and `oauth` only. */
   fields?: FieldSpec[];
+  /** Settings changed by `setup.configure`, not activation (§19.6). */
+  settings?: SettingSpec[];
   provides: {
     tools: string[];
     events?: string[];
@@ -27,10 +42,12 @@ const core = (
   description: string,
   tools: string[],
   events?: string[],
+  settings?: SettingSpec[],
 ): IntegrationManifest => ({
   name,
   description,
   activation: 'none',
+  ...(settings ? { settings } : {}),
   provides: { tools, ...(events ? { events } : {}) },
 });
 
@@ -71,6 +88,36 @@ export const MANIFESTS: IntegrationManifest[] = [
     'web',
     'Web search, reading a page, pulling named pieces out of one, and saving a document from a URL.',
     ['web.search', 'web.fetch', 'web.query', 'web.download'],
+    undefined,
+    [
+      {
+        key: 'search.searxng_url',
+        field: {
+          name: 'search.searxng_url',
+          label: 'Address of the SearXNG instance that answers web searches',
+          type: 'url',
+        },
+        check: true,
+      },
+      {
+        key: 'search.max_results',
+        field: {
+          name: 'search.max_results',
+          label: 'How many results a search returns by default',
+          type: 'number',
+          required: false,
+        },
+      },
+      {
+        key: 'search.timeout_s',
+        field: {
+          name: 'search.timeout_s',
+          label: 'How long to wait for a search, in seconds',
+          type: 'number',
+          required: false,
+        },
+      },
+    ],
   ),
   core('weather', 'Forecasts from MET Norway, and place-name geocoding.', ['weather.forecast']),
   core('time', 'The current date and time, in any timezone.', ['time.now']),
@@ -132,6 +179,7 @@ export const MANIFESTS: IntegrationManifest[] = [
       'setup.list_integrations',
       'setup.activate',
       'setup.deactivate',
+      'setup.configure',
       'setup.token_create',
       'setup.pair_approve',
       'setup.rename',

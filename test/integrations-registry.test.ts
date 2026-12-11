@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import YAML from 'yaml';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LAYOUT_VERSION, openDataHome } from '../src/core/datadir.js';
+import { SETTINGS_PINNED_KEYS } from '../src/tools/paths.js';
 import { MANIFESTS, manifestFor, namespaceOf } from '../src/tools/integrations/registry.js';
 import { WIRE_SEPARATOR, internalToolName, wireToolName } from '../src/model/tool-names.js';
 import {
@@ -684,3 +685,49 @@ function sweep(root: string, needle: string): string[] {
   walk(root);
   return hits.sort();
 }
+
+describe('integration settings (§19.6)', () => {
+  const declared = MANIFESTS.flatMap((m) => (m.settings ?? []).map((s) => ({ m, s })));
+
+  it('web declares exactly the three F.9 settings, and only searxng_url is checked', () => {
+    const web = manifestFor('web')!;
+    expect(web.settings!.map((s) => [s.key, s.field.type, s.check === true])).toEqual([
+      ['search.searxng_url', 'url', true],
+      ['search.max_results', 'number', false],
+      ['search.timeout_s', 'number', false],
+    ]);
+  });
+
+  it('a setting field is named by its own dotted key', () => {
+    for (const { s } of declared) expect(s.field.name).toBe(s.key);
+  });
+
+  it('no declared key is pinned, under a pinned block, or contains one', () => {
+    for (const { s } of declared) {
+      for (const pinned of SETTINGS_PINNED_KEYS) {
+        expect(s.key === pinned, `${s.key} is ${pinned}`).toBe(false);
+        expect(s.key.startsWith(`${pinned}.`), `${s.key} under ${pinned}`).toBe(false);
+        // Declaring `web` would hand over `web.fetch_allow_private_hosts`.
+        expect(pinned.startsWith(`${s.key}.`), `${pinned} under ${s.key}`).toBe(false);
+      }
+    }
+  });
+
+  it('setup.list_integrations carries settings only for integrations that declare any', async () => {
+    h = await bootService({ onboarded: true, watchFiles: false, runSources: false });
+    const call = await h.service.tools
+      .get('setup.list_integrations')!
+      .call({}, { runId: 'r', eventId: 'e' });
+    const rows = (call.output as { integrations: { name: string; settings?: string[] }[] })
+      .integrations;
+    expect(rows.find((r) => r.name === 'web')!.settings).toEqual([
+      'search.searxng_url',
+      'search.max_results',
+      'search.timeout_s',
+    ]);
+    expect(rows.find((r) => r.name === 'memory')).not.toHaveProperty('settings');
+    for (const r of rows) {
+      expect('settings' in r).toBe(Boolean(manifestFor(r.name)?.settings?.length));
+    }
+  });
+});

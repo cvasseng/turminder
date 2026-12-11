@@ -35,6 +35,7 @@ import {
   recordsFor,
 } from './access.js';
 import { runActivation, runDeactivation } from './activate.js';
+import { configureTool } from './configure.js';
 import { recordFor, type ActivationContext } from './records.js';
 import { runPrinterWizard } from './printers.js';
 import { runSecretsBackend, secretsBackendEffect } from './secrets-backend.js';
@@ -790,6 +791,11 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
               ? { activated_at: records[manifest.name]!.activated_at }
               : {}),
             provides: manifest.provides,
+            // Only for integrations that declare any (§19.6): the keys
+            // `setup.configure` takes, so the model need not guess them.
+            ...(manifest.settings?.length
+              ? { settings: manifest.settings.map((s) => s.key) }
+              : {}),
           })),
           mcp_servers:
             hub?.serverStatus().map((s) => ({
@@ -1241,6 +1247,7 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
         };
       },
     },
+    configureTool(deps),
     {
       name: 'setup.reprobe',
       description:

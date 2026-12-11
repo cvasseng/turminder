@@ -66,6 +66,9 @@ because they need a credential. Do not reach for a template for these:
 4. `setup.deactivate {integration}` switches one off. The credential is kept, so
    turning it back on later is one confirmation — say so, since "deactivate"
    otherwise sounds like it threw the token away.
+5. An integration that is already on but needs an answer only this install
+   knows — web search's address, say — is changed with
+   `setup.configure {integration}`. `setup.list_integrations` lists the keys.
 
 ## What something costs
 
