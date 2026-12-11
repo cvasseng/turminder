@@ -8,6 +8,11 @@
    offers both directions (Speaches, for example) now picks a model of the
    right kind, instead of trying to transcribe with a voice.
 
+ * Web search's address and limits can be changed from the conversation: the
+   assistant opens a form already filled in with the current values, checks
+   the new address really answers as a search service, and only then saves.
+   A search that fails now says how to change the address.
+
  * The chat UI on a phone or tablet stays put. It no longer zooms (on pinch,
    double tap or tapping a field), pans sideways with the drawer open, bounces
    the whole page at the end of the transcript or pulls to refresh, and
