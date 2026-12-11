@@ -5368,6 +5368,60 @@ config, the `mode.json` precedent of §28.1. (Christer, 2026-08-30.)
   out), never the webview: `getUserMedia` inside WKWebView and WebKitGTK is
   inconsistent about permission and device choice, and control over both
   is the point.
+- **The page's mic button** (§33.6). The service's page has no channel to
+  native code and gets none: the `shell-chrome` capability stays local-only
+  and no command is exposed to remote content. The one thing the page can
+  do is **navigate the main window to `turminder-shell://voice?k=<token>`**,
+  where the token is one the shell handed it (below). The shell
+  refuses that navigation (the page stays where it is) and treats it as one
+  press of *Talk to <name>*, the same trigger the tray item delivers, decided
+  from the shell's own state by the same table — so a click while a reply is
+  speaking stops it, and one inside a voice session ends the session,
+  exactly as the tray's does. It is honoured only when **both** hold: the
+  page in the main window is on the origin of the service the shell is
+  connected to, and `k` equals the shell's current token. Every other
+  `turminder-shell:` URL is refused and ignored.
+  - **Why a token.** The navigation hook is told a URL, not which frame
+    asked: on WebKitGTK and WKWebView a navigation inside a subframe, and a
+    redirect from somewhere else, arrive looking exactly like the page's
+    own while the main window still shows the service (review found this in
+    the webview's source). A model-authored embed (§22.3) can navigate its
+    own frame, so the origin test alone would let an embed, or a link that
+    redirects, open the microphone. The token closes that: the shell makes
+    a fresh random one (128 bits, written as 32 lowercase hex characters;
+    the shell accepts no other form) each time the service's page
+    finishes loading and hands it over in the same call that says where the
+    page is, `window.turminderShellVoice?.("here", <token>)`. An embed has
+    an opaque origin and cannot read the page's variables; another origin
+    never receives the call. The token is the shell's value, not the
+    page's: there is still nothing for a page to choose.
+  - **Only the chat page.** "The service's page" means the chat page
+    itself: a top-level document on the service's origin whose path is `/`
+    or `/index.html`. The service also serves model-authored documents
+    from that origin (a freestanding embed at `/embed/…`, a print page);
+    they are sandboxed by a response header, which the shell's call into
+    the page does not respect. Neither is announced to, and a signal is
+    honoured only while the main window shows the chat page. Nothing
+    navigates the main window to one of them today; the rule is there so
+    that stays true if something later does.
+  - A signal that arrives while an earlier one is still being decided is
+    dropped — one press is one press — so nothing that can send the signal
+    can queue work in the shell. With voice off in the shell, the shell
+  answers by calling `window.turminderShellVoice?.("off")` in the page,
+  which then says *"voice is off in the app — turn it on from the tray
+  menu"*; it opens nothing. The same function is how the page learns where
+  it is: when a page on the connected service's origin finishes loading in
+  the main window, the shell calls `window.turminderShellVoice?.("here",
+  <token>)`, replacing the token of the previous load.
+  The token's bytes come from the operating system through the `getrandom`
+  crate, the shell's one dependency added for this (owner's call,
+  2026-12-12; App. J). Both calls are the shell speaking to the page, the
+  direction it already uses to open the service; neither needs a capability, and no user-agent
+  string is touched (the webview's can only be replaced, not added to,
+  without a platform crate the shell does not otherwise need). The overlay is on screen whenever the
+  microphone is, as for every trigger. What this adds to §14.3: a page
+  from the connected service can start a listening turn; it cannot do
+  anything else, the audio goes only to that service, and the user sees it.
 - **One microphone, many readers.** The wake-word detector, the turn itself
   and the follow-up window all want the input stream at overlapping times, and
   each opening its own capture is a device conflict on any host that does not
