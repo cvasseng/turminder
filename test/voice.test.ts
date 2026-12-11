@@ -16,12 +16,18 @@ import { FakeSpeech, silenceWav } from './fake-speech.js';
  * runs; this only listens.
  */
 const warned = vi.hoisted(() => [] as { c: string; msg: unknown }[]);
+const informed = vi.hoisted(() => [] as { msg: unknown; obj: unknown }[]);
 vi.mock('../src/core/logger.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../src/core/logger.js')>();
   return {
     ...real,
     log: (component: string) => {
       const child = real.log(component);
+      const info = child.info.bind(child);
+      child.info = ((...args: unknown[]) => {
+        informed.push({ obj: args[0], msg: args.find((a) => typeof a === 'string') });
+        return (info as (...a: unknown[]) => void)(...args);
+      }) as typeof child.info;
       const warn = child.warn.bind(child);
       child.warn = ((...args: unknown[]) => {
         warned.push({ c: component, msg: args.find((a) => typeof a === 'string') });
@@ -246,6 +252,46 @@ describe('POST /api/voice (§33.2, App. E)', () => {
     // The transcription itself is real work and is traced; what must not exist
     // is a conversation, a turn, or a chat run (§33.2).
     expect(runKinds()).toEqual(['maintenance']);
+  });
+
+  it('says which of the three it was, in words a person can act on (§33.2)', async () => {
+    await bootVoice();
+    const short = await speak(100);
+    expect(short.json.message).toBe('that was only 100 ms of sound');
+
+    speech.script('');
+    const empty = await speak(1500);
+    expect(empty.status).toBe(422);
+    expect(empty.json.message).toBe(
+      'the transcriber found no words in 1.5 s of audio — is the right microphone selected, and not muted?',
+    );
+
+    speech.script('Thank you for watching.');
+    const phrase = await speak(1500);
+    expect(phrase.json.message).toBe(empty.json.message);
+    expect(phrase.json.message).not.toMatch(/thank you/i);
+  });
+
+  it('logs the reason and the length at info, never the audio (§33.2)', async () => {
+    await bootVoice();
+    informed.length = 0;
+    await speak(100);
+    speech.script('Thank you for watching.');
+    await speak(1500);
+    const heard = informed.filter((i) => i.msg === 'nothing heard');
+    expect(heard.map((i) => (i.obj as any).reason)).toEqual(['too short', 'silence phrase']);
+    expect((heard[0]!.obj as any).audio_s).toBe(0.1);
+    for (const i of heard) {
+      expect(JSON.stringify(i.obj).length).toBeLessThan(80);
+      expect(Object.values(i.obj as object).some((v) => Buffer.isBuffer(v))).toBe(false);
+    }
+  });
+
+  it('says `spoken` is for a voice device (F.3)', async () => {
+    h = await bootService({ onboarded: true, watchFiles: false });
+    const t = h.service.tools.get('deliver.notify')!;
+    const spoken = (t.inputSchema as any).properties.spoken.description as string;
+    expect(spoken).toBe('one sentence a voice device says instead of title and body');
   });
 
   it('refuses audio too short to be a sentence before it transcribes anything', async () => {

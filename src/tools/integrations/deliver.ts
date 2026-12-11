@@ -25,7 +25,7 @@ export function deliverTools(
           .string()
           .min(1)
           .optional()
-          .describe('one sentence a speaker says instead of title and body'),
+          .describe('one sentence a voice device says instead of title and body'),
         actions: z
           .array(z.object({ id: z.string().min(1), label: z.string().min(1) }))
           .max(4)

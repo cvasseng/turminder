@@ -182,7 +182,11 @@ export class VoiceAdapter {
     if (seconds * 1000 < settings.sttMinAudioMs) {
       // Short enough to be a stray key press. Refused before transcription
       // rather than after, because a transcriber handed 80ms invents a sentence.
-      return this.nothingHeard(`${Math.round(seconds * 1000)}ms of audio`);
+      return this.nothingHeard(
+        `that was only ${Math.round(seconds * 1000)} ms of sound`,
+        'too short',
+        seconds,
+      );
     }
 
     // The transcription's own run: this is the one piece of work that happens
@@ -207,9 +211,14 @@ export class VoiceAdapter {
     repos.runs.finish(sttRun, { status: 'done', turns: 1 });
 
     const transcript = heardText.text.trim();
-    if (!transcript) return this.nothingHeard('the transcriber returned nothing');
+    // A silence phrase gets the empty-text sentence verbatim: the phrase is
+    // the transcriber's invention, not something the user said.
+    const noWords =
+      `the transcriber found no words in ${seconds.toFixed(1)} s of audio — ` +
+      'is the right microphone selected, and not muted?';
+    if (!transcript) return this.nothingHeard(noWords, 'empty text', seconds);
     if (isSilenceHallucination(transcript)) {
-      return this.nothingHeard(`"${transcript}" is what silence sounds like`);
+      return this.nothingHeard(noWords, 'silence phrase', seconds);
     }
 
     const conversation = this.conversationFor(req.device);
@@ -230,9 +239,9 @@ export class VoiceAdapter {
     return { ok: true, conversationId: conversation.id, transcript, audio: reply };
   }
 
-  private nothingHeard(why: string): UtteranceResult {
-    l.debug({ why }, 'nothing heard');
-    return { ok: false, status: 422, error: 'nothing_heard', message: why };
+  private nothingHeard(message: string, reason: string, seconds: number): UtteranceResult {
+    l.info({ reason, audio_s: Number(seconds.toFixed(2)) }, 'nothing heard');
+    return { ok: false, status: 422, error: 'nothing_heard', message };
   }
 
   /**

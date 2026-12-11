@@ -3033,7 +3033,9 @@ function voiceErrorMessage(status, body) {
     case 'unsupported_media_type':
       return "the server didn't accept that recording";
     case 'nothing_heard':
-      return "didn't catch that — try again";
+      return body.message
+        ? `didn't catch that — ${body.message}`
+        : "didn't catch that — try again";
     case 'speech_failed':
       return 'the speech service failed — try again in a moment';
     case 'no_speech_endpoint':

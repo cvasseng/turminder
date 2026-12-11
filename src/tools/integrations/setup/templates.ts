@@ -735,6 +735,11 @@ const modelEndpoint: ConnectorTemplate = {
   },
 };
 
+const TTS_NOTE =
+  "Typed replies are never spoken. This voice is heard in a voice turn (the mic button in chat, or a voice device) and in setup.voice's preview, which is the way to test it. A notification is not a sound test.";
+const STT_NOTE =
+  'Used when the user speaks: the mic button in chat, or a voice device. Typed chat does not use it.';
+
 /**
  * A transcriber or a synthesiser (§10.9, F.9). Deliberately the *same* shape as
  * `model_endpoint`: probe first, refuse on failure, write one entry, reload.
@@ -804,8 +809,18 @@ const speechEndpoint: ConnectorTemplate = {
     const language = String(values.language ?? '').trim();
 
     const file = ctx.home.path('config', 'models.yaml');
-    const doc = readRaw(file);
-    const existing = Array.isArray(doc.endpoints) ? (doc.endpoints as { name: string }[]) : [];
+    // Read before the probe, so an unparseable file must not throw here: the
+    // prior entry is simply absent, and the write after a passing probe
+    // re-reads the file and fails as it always has.
+    let read: Record<string, unknown> | undefined;
+    try {
+      read = readRaw(file);
+    } catch {
+      read = undefined;
+    }
+    const existing = Array.isArray(read?.endpoints)
+      ? (read?.endpoints as { name: string }[])
+      : [];
     const prior = existing.find((e) => e?.name === name) as { voice?: unknown } | undefined;
     // A typed voice wins, and so does one already stored on this endpoint: the
     // probe picks only when there is neither (§10.9).
@@ -851,6 +866,7 @@ const speechEndpoint: ConnectorTemplate = {
       ...(kind === 'stt' && language ? { language } : {}),
     });
 
+    const doc = read ?? readRaw(file);
     const routes = (doc.routes ?? {}) as Record<string, unknown>;
     // Route the purpose here only when nothing does yet: the first transcriber
     // an install gets should just work, and a second one must not silently
@@ -889,6 +905,7 @@ const speechEndpoint: ConnectorTemplate = {
       ...('sample_rate' in probe ? { sample_rate: probe.sample_rate ?? null } : {}),
       ...('voices' in probe && probe.voices ? { voices: probe.voices } : {}),
       models_loaded: loaded,
+      note: kind === 'tts' ? TTS_NOTE : STT_NOTE,
     };
   },
   retryable(effect, { values }) {

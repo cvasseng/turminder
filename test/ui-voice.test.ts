@@ -189,6 +189,17 @@ describe('every /api/voice status is a human sentence (App. E, §33.6)', () => {
     }
   });
 
+  it("renders the server's reason after the stem, and the old text when it sent none (§33.2)", () => {
+    const run = new Function(`${mapper}; return voiceErrorMessage;`)() as (
+      s: number,
+      b: unknown,
+    ) => string;
+    expect(run(422, { error: 'nothing_heard', message: 'that was only 90 ms of sound' })).toBe(
+      "didn't catch that — that was only 90 ms of sound",
+    );
+    expect(run(422, { error: 'nothing_heard' })).toBe("didn't catch that — try again");
+  });
+
   it('falls back to the server message, then the status, rather than going silent', () => {
     expect(mapper).toContain('body?.message || `voice request failed: HTTP ${status}`');
   });

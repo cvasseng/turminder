@@ -6650,7 +6650,16 @@ conversation id in response headers so a client can show what was heard.
    `stt_min_audio_ms`, or a known silence hallucination (the "Thank you."
    family — a short list in code) → `422 {error: "nothing_heard"}`: nothing
    is written, no run starts. A transcriber hallucinating on silence is not
-   a message from the user.
+   a message from the user. The `422` says **which** of the three it was,
+   in `message`, in words a person can act on, and a client shows it —
+   "didn't catch that" alone leaves a muted microphone, a too-short tap and
+   a broken transcriber looking identical:
+   - too short: `"that was only <n> ms of sound"`;
+   - empty text: `"the transcriber found no words in <s> s of audio — is
+     the right microphone selected, and not muted?"` (`<s>` to one decimal);
+   - a silence hallucination: the same sentence as empty text.
+   The chat UI renders `didn't catch that — <message>`. Each is logged at
+   `info` with the audio's length and the reason (never the audio).
 2. **One `chat.message`** on the device's voice conversation (§33.1), with
    `spoken_by` = the authenticated device (App. B), `chat.accepted` semantics as D.1, interactive
    priority.
@@ -6784,7 +6793,18 @@ writes `routes.voice: {endpoint: <name>[, effort]}`. Submit writes all of
 it in `models.yaml` through the templates' one writer and reloads; cancel
 writes nothing.
 Adding or replacing a speech endpoint is the `speech_endpoint` template
-(§10.9). **Shell-side settings are not reachable from chat** — wake word,
+(§10.9). **The assistant is told how speech reaches the user**, because it
+otherwise guesses (seen live: it announced "you're listening through it
+now" to a user typing in a browser, then "tested" the voice with two silent
+notifications). A successful `speech_endpoint` effect carries `note`:
+for `tts`, *"Typed replies are never spoken. This voice is heard in a voice
+turn (the mic button in chat, or a voice device) and in setup.voice's
+preview, which is the way to test it. A notification is not a sound test."*;
+for `stt`, *"Used when the user speaks: the mic button in chat, or a voice
+device. Typed chat does not use it."* `deliver.notify`'s `spoken` argument
+is described as what *a voice device* says (F.3) — a few characters, because
+the tool's schema is under a §21 byte ceiling; the note above carries the
+rest. **Shell-side settings are not reachable from chat** — wake word,
 quiet mode, audio devices and the hotkey are shell state (§28.6, §28.1):
 the daemon is display-and-ack (§14.3) and the server does not flip
 switches on a client machine; the assistant can say where the tray menu is.
@@ -8728,7 +8748,7 @@ Every `se` call performs a git commit; commit message =
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `deliver.notify` | se | `{title: string, body: string, spoken?: string (≤ `spoken_max_chars`; the one sentence a speaker says instead of title and body, §33.3), actions?: [{id, label}], ttl_s?: int}` | `{delivery_id}` — omitted `ttl_s` defaults per App. A, and for a scheduler-origin run to the schedule's next occurrence (§7.1); an explicit one wins |
+| `deliver.notify` | se | `{title: string, body: string, spoken?: string (≤ `spoken_max_chars`; the one sentence a voice device says instead of title and body, §33.3), actions?: [{id, label}], ttl_s?: int}` | `{delivery_id}` — omitted `ttl_s` defaults per App. A, and for a scheduler-origin run to the schedule's next occurrence (§7.1); an explicit one wins |
 
 `confirm` deliveries are NOT a tool — they are created by the dispatcher
 itself during the §11.3 confirmation round-trip. No model ever requests one.

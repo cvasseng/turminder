@@ -1920,6 +1920,75 @@ describe('the speech_endpoint template (§10.9, F.9)', () => {
     expect(call.result_excerpt).toContain('"attempts":3');
   });
 
+  /** The settled tool result of the one `setup.form` call for this event. */
+  function formResult(eventId: string): any {
+    const call = h.service.repos.trace.forEvent(eventId).find((t) => t.kind === 'tool_call')!
+      .data as any;
+    return JSON.parse(call.result_excerpt).effect;
+  }
+
+  it('tells the assistant how speech reaches the user, per kind (§33.5)', async () => {
+    h = await bootService({ onboarded: true });
+    speech = new FakeSpeech();
+    const url = await speech.start();
+    const tts = await addSpeechEndpoint({ kind: 'tts', name: 'piper', url });
+    const said = formResult(tts.eventId);
+    expect(said.note).toBe(
+      "Typed replies are never spoken. This voice is heard in a voice turn (the mic button in chat, or a voice device) and in setup.voice's preview, which is the way to test it. A notification is not a sound test.",
+    );
+    const stt = await addSpeechEndpoint({ kind: 'stt', name: 'whisper', url });
+    expect(formResult(stt.eventId).note).toBe(
+      'Used when the user speaks: the mic button in chat, or a voice device. Typed chat does not use it.',
+    );
+  });
+
+  it('answers a failed probe normally when models.yaml cannot be parsed (§10.9)', async () => {
+    h = await bootService({ onboarded: true });
+    speech = new FakeSpeech();
+    const url = await speech.start();
+    speech.script(
+      'Thank you for watching.',
+      'Thank you for watching.',
+      'Thank you for watching.',
+    );
+    fs.writeFileSync(
+      path.join(h.dataDir, 'config', 'models.yaml'),
+      'endpoints: [unclosed\n  : :',
+    );
+
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    await client.hello(['chat', 'forms']);
+    let asked = false;
+    h.fake.always((req: any) => {
+      if (req.body.tools && !asked) {
+        asked = true;
+        return {
+          toolCalls: [
+            {
+              name: 'setup.form',
+              args: { title: 'Connect speech', template: 'speech_endpoint' },
+            },
+          ],
+        };
+      }
+      return { text: 'unused' };
+    });
+    const sent = h.service.chat.send({ text: 'connect my transcriber' });
+    let form = (await client.next('form.request', 15000)).payload;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      client.send('form.submit', {
+        form_id: form.form_id,
+        values: { kind: 'stt', name: 'deaf', url },
+      });
+      await client.next('form.accepted');
+      if (attempt < 3) form = (await client.next('form.request', 15000)).payload;
+    }
+    await drain(h);
+    const result = formResult(sent.eventId);
+    expect(result.error).toBe('probe_failed');
+    expect(result.added).toBe(false);
+  });
+
   it('offers the kind as a two-button choice and asks for nothing it cannot use', async () => {
     h = await bootService({ onboarded: true });
     speech = new FakeSpeech();
