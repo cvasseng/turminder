@@ -5240,6 +5240,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "futures-util",
+ "getrandom 0.4.3",
  "keyring",
  "libc",
  "rodio",

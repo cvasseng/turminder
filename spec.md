@@ -10066,7 +10066,7 @@ shell (§28.6) adds exactly four crates there — `cpal`, `rodio`,
 tooling a platform's build needs lives in `app/package.json`. None of it
 appears in the root `package.json`, so the spec-contract whitelist test
 is untouched by the app's existence. Growing `app/` dependencies is still
-a spec change; it is just recorded in `app/`, not here.
+a spec change; it is just recorded in `app/`, not here. The page's mic signal (§28.6) adds one more, `getrandom`, for the per-load token: std has no secure random source and nothing already depended on directly exposes one.
 
 Adding a dependency outside this table is a spec change, not an
 implementation decision — and it is **enforced**:

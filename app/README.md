@@ -168,6 +168,13 @@ Turn it on with **Voice** in the tray. Then:
   machine where something else already owns the hotkey. It stops listening
   when you stop talking; the same item says **Stop listening** while it is,
   and clicking that sends nothing.
+- **The chat page's mic button** is a press of *Talk to it*. The shell tells
+  the connected service's page it is in the app each time it loads, and from
+  then on the button asks the window to go to `turminder-shell://voice`,
+  carrying a token the app issued to that page load; the shell refuses (the
+  page stays put) and starts the turn — only from the connected service's own
+  origin with the current token, nothing else carried from the page, and no
+  command exposed to it.
 - **Wake word** (opt-in, on-device): **Wake word ▸ Enrol…** asks you to say
   the assistant's own name five times, then once more to check. That trains a
   small template with `rustpotter` — pure Rust, no model download, no

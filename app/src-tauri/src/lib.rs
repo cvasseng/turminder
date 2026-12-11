@@ -25,6 +25,7 @@ pub mod device;
 pub mod filesync;
 pub mod http;
 pub mod mode;
+pub mod page_signal;
 pub mod platform;
 pub mod quicknote;
 pub mod sidecar;
@@ -1780,6 +1781,182 @@ fn open_service_window(app: &tauri::AppHandle, connection: &Connection) -> Resul
         .map_err(|e| e.to_string())
 }
 
+/// The page's mic button (§28.6): the token handed to the current load of the
+/// chat page, and whether a signal is being decided right now.
+///
+/// The token never leaves the process except in the one call into that page,
+/// and is never logged.
+#[derive(Default)]
+struct PageSignal {
+    token: Mutex<TokenSlot>,
+    in_flight: std::sync::atomic::AtomicBool,
+}
+
+/// The current token, and which load it belongs to. Every load event bumps
+/// `generation` and kills the token; a worker announcing to a load stores its
+/// token only if no later load has happened since, and sends it after the lock
+/// is released — so a call that lands late carries a token already dead.
+#[derive(Default)]
+struct TokenSlot {
+    token: Option<String>,
+    generation: u64,
+}
+
+/// Clears `in_flight` when the worker is done with it, however it ends — an
+/// early return or a panic included — so one bad signal cannot jam the button.
+struct InFlight(tauri::AppHandle);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0
+            .state::<PageSignal>()
+            .in_flight
+            .store(false, Ordering::SeqCst);
+    }
+}
+
+/// The main window asked to go somewhere (§28.6 *The page's mic button*).
+///
+/// Answered on the thread the navigation arrives on, from the target alone:
+/// anything not the shell's own scheme goes ahead untouched, and everything
+/// that is, is refused before the page could unload. Only a signal of exactly
+/// the right shape carrying the current token gets further, and only when no
+/// earlier one is still being decided — one press is one press, so nothing
+/// that can navigate a frame can queue work here. Whether it is honoured also
+/// needs the page's URL and the connection — and connect mode's connection is
+/// in the OS vault, a DBus round trip — so that goes to a worker, like
+/// everything a trigger does that is not a pure transition. Other windows are
+/// the shell's own pages and are left alone.
+fn on_main_navigation(webview: &tauri::Webview, target: &url::Url) -> bool {
+    if webview.label() != "main" {
+        return true;
+    }
+    if page_signal::decide(target, None, None, None) == page_signal::Decision::Allow {
+        return true;
+    }
+    let state = webview.state::<PageSignal>();
+    let current = state
+        .token
+        .lock()
+        .expect("page token poisoned")
+        .token
+        .clone();
+    if !page_signal::token_matches(target, current.as_deref()) {
+        return false;
+    }
+    if state
+        .in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    let app = webview.app_handle().clone();
+    let guard = InFlight(app.clone());
+    let target = target.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        page_mic_button(&app, &target);
+    });
+    false
+}
+
+/// The page's mic button, decided from the shell's own state.
+///
+/// Honoured only while the window shows the connected service's chat page, and
+/// only with the current token;
+/// then it is one press of *Talk to <name>* — the tray item's own path, so a
+/// click while a reply is speaking stops it exactly as the tray's does — or,
+/// with voice off, a call into the page so it can say so. Nothing from the
+/// page reaches the trigger.
+fn page_mic_button(app: &tauri::AppHandle, target: &url::Url) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let current = window.url().ok();
+    let service = current_connection(app).and_then(|c| url::Url::parse(&c.base_url).ok());
+    let token = app
+        .state::<PageSignal>()
+        .token
+        .lock()
+        .expect("page token poisoned")
+        .token
+        .clone();
+    if page_signal::decide(target, current.as_ref(), service.as_ref(), token.as_deref())
+        != page_signal::Decision::Honour
+    {
+        return;
+    }
+    if !voice_settings::load(app).enabled {
+        let _ = window.eval("window.turminderShellVoice?.(\"off\")");
+        return;
+    }
+    on_tray_click(app, tray::ID_TALK);
+}
+
+/// A load event in the main window (§28.6, §33.6).
+///
+/// Tauri's `Started` is WebKit's *committed*, not the provisional start: by
+/// then the new document has replaced the old one, so the token the old page
+/// held ends there, as it does again at `Finished`. A finished load of the
+/// connected service's chat page then gets a fresh token, with the call that
+/// tells it it is in the shell — every finished load, because a reload or a
+/// navigation within the service is a new page that knows nothing. The
+/// connection may be in the OS vault, so that check runs on a worker, never on
+/// the thread the load event arrives on.
+fn on_main_page_load(webview: &tauri::Webview, payload: &tauri::webview::PageLoadPayload<'_>) {
+    if webview.label() != "main" {
+        return;
+    }
+    let generation = {
+        let state = webview.state::<PageSignal>();
+        let mut slot = state.token.lock().expect("page token poisoned");
+        slot.token = None;
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.generation
+    };
+    if payload.event() != tauri::webview::PageLoadEvent::Finished {
+        return;
+    }
+    let app = webview.app_handle().clone();
+    let loaded = payload.url().clone();
+    tauri::async_runtime::spawn_blocking(move || tell_page_it_is_here(&app, &loaded, generation));
+}
+
+/// `turminderShellVoice("here", token)`, only into the chat page. The document
+/// that finished loading must be the chat page, and so must the one the window
+/// shows now — the call lands on whatever is there when it runs.
+///
+/// The token is stored under the lock only if `generation` is still the
+/// current load, and the call is made after the lock is released: `eval` must
+/// never run while holding it, because with Tauri's `tracing` feature it waits
+/// for the main thread, and the main thread takes this lock on every load.
+fn tell_page_it_is_here(app: &tauri::AppHandle, loaded: &url::Url, generation: u64) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let service = current_connection(app).and_then(|c| url::Url::parse(&c.base_url).ok());
+    let current = window.url().ok();
+    if !page_signal::is_chat_page(loaded, service.as_ref())
+        || !current.is_some_and(|c| page_signal::is_chat_page(&c, service.as_ref()))
+    {
+        return;
+    }
+    // The OS's CSPRNG; a failure is no token, so a button that does nothing.
+    let Some(token) = page_signal::mint(|bytes| getrandom::fill(bytes).is_ok()) else {
+        return;
+    };
+    {
+        let state = app.state::<PageSignal>();
+        let mut slot = state.token.lock().expect("page token poisoned");
+        if slot.generation != generation {
+            return;
+        }
+        slot.token = Some(token.clone());
+    }
+    let _ = window.eval(page_signal::here_script(&token));
+}
+
 /// One tray click. Every voice switch lives here (§33.5: shell settings are
 /// not reachable from chat), so the list is the whole control surface.
 fn on_tray_click(app: &tauri::AppHandle, id: &str) {
@@ -2241,6 +2418,7 @@ pub fn run() {
         .manage(HomeUrl::default())
         .manage(Overlay::default())
         .manage(LastTrayRect::default())
+        .manage(PageSignal::default())
         .manage(tray::Live::default())
         .manage(quicknote::Pending::default())
         .plugin(tauri_plugin_notification::init())
@@ -2260,6 +2438,15 @@ pub fn run() {
                     };
                     on_voice_event(app, voice_event);
                 })
+                .build(),
+        )
+        // The page's mic button (§28.6): a navigation hook and a call into the
+        // page after it loads, not a command — the service's page gains no
+        // channel to native code.
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("page-signal")
+                .on_navigation(on_main_navigation)
+                .on_page_load(on_main_page_load)
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![

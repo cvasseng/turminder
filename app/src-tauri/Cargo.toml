@@ -27,6 +27,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 url = "2"
+# The page's mic button token (§28.6): the OS's own CSPRNG, nothing seeded
+# here. 0.4 because the tree already locks and builds it (through `uuid`), so
+# promoting it moves nothing in the lock but the app's own dependency list.
+getrandom = "0.4"
 
 # Voice (§28.6, App. J) — the four crates that section names, and no others.
 # `cpal` is pinned to 0.17 rather than the newer 0.18 because `rodio` depends
