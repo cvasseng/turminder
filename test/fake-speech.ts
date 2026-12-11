@@ -79,6 +79,10 @@ export class FakeSpeech {
    * address. Empty means the flat routes are all this server has.
    */
   modelVoices: Record<string, string[]> = {};
+  /** Model id → status: that model's calls answer with it, the others work. */
+  failModels: Record<string, number> = {};
+  /** Refuse `/audio/speech` without a `voice` (422), as Speaches does. */
+  requireVoice = false;
 
   /** Queue transcripts, consumed in order; then `fallbackTranscript` answers. */
   script(...texts: string[]): this {
@@ -175,6 +179,12 @@ export class FakeSpeech {
     }
     if (this.delayMs) await sleep(this.delayMs);
     if (this.errorStatus) return json(this.errorStatus, { error: { message: 'fake failure' } });
+    const asked = recorded.fields.model ?? recorded.json.model;
+    const failing = asked !== undefined ? this.failModels[asked] : undefined;
+    if (failing) return json(failing, { error: { message: 'model failure' } });
+    if (this.requireVoice && url.pathname.endsWith('/audio/speech') && !recorded.json.voice) {
+      return json(422, { detail: [{ loc: ['body', 'voice'], msg: 'Field required' }] });
+    }
 
     if (url.pathname.endsWith('/audio/transcriptions')) {
       return json(200, { text: this.transcripts.shift() ?? this.fallbackTranscript });

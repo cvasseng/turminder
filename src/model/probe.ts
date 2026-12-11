@@ -660,6 +660,9 @@ const STT_MATCH_THRESHOLD = 0.8;
  *  with a click, which is what a silently-broken synthesiser sounds like. */
 const TTS_MIN_SECONDS = 0.3;
 
+/** Models a speech probe tries, in listing order, when none is named (App. A). */
+const SPEECH_PROBE_MAX_CANDIDATES = 3;
+
 export interface SttProbeResult {
   url: string;
   reachable: boolean;
@@ -669,6 +672,10 @@ export interface SttProbeResult {
   transcript?: string;
   /** Did enough of the known sentence come back (`STT_MATCH_THRESHOLD`)? */
   matched: boolean;
+  /** Candidates measured before the one reported that did not pass (§10.9). */
+  tried?: { model: string; error: string }[];
+  /** The status of the failing call, when it got an HTTP response (§10.9). */
+  http_status?: number;
   error?: string;
 }
 
@@ -684,6 +691,10 @@ export interface TtsProbeResult {
   ok: boolean;
   /** The voices it lists, when it lists any (§33.5, V5.1). */
   voices?: string[];
+  /** The voice the probe picked from the model's listing entry because none was passed (§10.9). */
+  voice?: string;
+  tried?: { model: string; error: string }[];
+  http_status?: number;
   error?: string;
 }
 
@@ -714,10 +725,22 @@ async function speechModels(
   kind: 'stt' | 'tts',
   api: string,
   opts: ProbeOptions,
-): Promise<{ ok: boolean; modelId?: string; models: string[]; error?: string }> {
+): Promise<{
+  ok: boolean;
+  modelId?: string;
+  models: string[];
+  /** First listed voice per candidate id, for entries that list any (§10.9). */
+  firstVoice: Map<string, string>;
+  error?: string;
+}> {
   const listed = await getJson(`${api}/models`, opts);
   if (!listed.ok) {
-    return { ok: false, models: [], ...(listed.error ? { error: listed.error } : {}) };
+    return {
+      ok: false,
+      models: [],
+      firstVoice: new Map(),
+      ...(listed.error ? { error: listed.error } : {}),
+    };
   }
   const data: any[] = Array.isArray(listed.body?.data) ? listed.body.data : [];
   const tasked = data.some((m) => m?.task !== undefined && m?.task !== null);
@@ -725,8 +748,13 @@ async function speechModels(
     .filter((m) => !tasked || m?.task === SPEECH_TASK[kind])
     .map((m) => m?.id)
     .filter((id): id is string => typeof id === 'string');
+  const firstVoice = new Map<string, string>();
+  for (const m of data) {
+    const first = typeof m?.id === 'string' ? voiceNames(m?.voices)[0] : undefined;
+    if (first) firstVoice.set(m.id, first);
+  }
   const modelId = opts.model ?? models[0];
-  return { ok: true, models, ...(modelId ? { modelId } : {}) };
+  return { ok: true, models, firstVoice, ...(modelId ? { modelId } : {}) };
 }
 
 /**
@@ -825,63 +853,112 @@ export async function probeSpeech(
   opts: ProbeOptions & { voice?: string } = {},
 ): Promise<SpeechProbeResult> {
   const { api } = normaliseEndpointUrl(rawUrl);
+  const listed = await speechModels(kind, api, opts);
+
+  // One broken model must not fail the endpoint (§10.9): an explicit model is
+  // measured alone; otherwise the candidates in listing order, capped, until
+  // one passes. No candidates at all is today's single attempt with `default`.
+  const candidates: (string | undefined)[] = opts.model
+    ? [opts.model]
+    : listed.models.length
+      ? listed.models.slice(0, SPEECH_PROBE_MAX_CANDIDATES)
+      : [undefined];
+  const attempts: SpeechProbeResult[] = [];
+  const tried: { model: string; error: string }[] = [];
+  for (const candidate of candidates) {
+    const r =
+      kind === 'stt'
+        ? await measureStt(api, candidate, opts)
+        : await measureTts(api, candidate, listed.firstVoice, opts);
+    attempts.push(r);
+    if ('matched' in r ? r.matched : r.ok) {
+      if (tried.length) r.tried = tried;
+      return withModels(r, listed.models);
+    }
+    if (candidate && !opts.model)
+      tried.push({ model: candidate, error: r.error ?? 'no response' });
+  }
+  // Nothing passed: the first candidate's failure, with every attempt behind it.
+  const first = attempts[0]!;
+  if (tried.length) first.tried = tried;
+  return withModels(first, listed.models);
+}
+
+function withModels<T extends SpeechProbeResult>(r: T, models: string[]): T {
+  if (models.length) r.models = models;
+  return r;
+}
+
+/** One transcription call against one model; the whole §10.9 stt verdict. */
+async function measureStt(
+  api: string,
+  modelId: string | undefined,
+  opts: ProbeOptions,
+): Promise<SttProbeResult> {
   const doFetch = opts.fetch ?? globalThis.fetch;
   const timeoutMs = opts.timeoutMs ?? 60_000;
-  const listed = await speechModels(kind, api, opts);
-  const modelId = listed.modelId;
-
-  if (kind === 'stt') {
-    const result: SttProbeResult = { url: api, reachable: false, matched: false };
-    if (modelId) result.model_id = modelId;
-    if (listed.models.length) result.models = listed.models;
-    let audio: Buffer;
-    let expected: string;
-    try {
-      audio = fs.readFileSync(STT_FIXTURE_WAV);
-      expected = fs.readFileSync(STT_FIXTURE_TXT, 'utf8').trim();
-    } catch (e) {
-      // The stimulus, not the endpoint. Say so — a missing fixture reported as
-      // a failing transcriber is exactly the §10.2 lesson happening again.
-      result.error = `the probe's own audio fixture is missing: ${errMessage(e)}`;
-      return result;
-    }
-    try {
-      const form = new FormData();
-      form.set('file', new Blob([new Uint8Array(audio)], { type: 'audio/wav' }), 'probe.wav');
-      form.set('model', modelId ?? 'default');
-      form.set('language', STT_FIXTURE_LANGUAGE);
-      form.set('response_format', 'json');
-      const res = await doFetch(`${api}/audio/transcriptions`, {
-        method: 'POST',
-        headers: authHeaders(opts.apiKey),
-        body: form,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!res.ok) {
-        result.error = `POST ${api}/audio/transcriptions: ${await describeFailure(res, opts.apiKey)}`;
-        return result;
-      }
-      const body: any = await res.json();
-      const transcript = typeof body?.text === 'string' ? body.text.trim() : '';
-      result.reachable = true;
-      result.transcript = transcript;
-      const want = words(expected);
-      const heard = new Set(words(transcript));
-      const hits = want.filter((w) => heard.has(w)).length;
-      result.matched = want.length > 0 && hits / want.length >= STT_MATCH_THRESHOLD;
-      if (!result.matched) {
-        result.error = `transcribed "${transcript}" — expected "${expected}"`;
-      }
-    } catch (e) {
-      result.error = `POST ${api}/audio/transcriptions: ${errMessage(e)}`;
-    }
-    l.info({ url: api, matched: result.matched }, 'stt probe complete');
+  const result: SttProbeResult = { url: api, reachable: false, matched: false };
+  if (modelId) result.model_id = modelId;
+  let audio: Buffer;
+  let expected: string;
+  try {
+    audio = fs.readFileSync(STT_FIXTURE_WAV);
+    expected = fs.readFileSync(STT_FIXTURE_TXT, 'utf8').trim();
+  } catch (e) {
+    // The stimulus, not the endpoint. Say so — a missing fixture reported as
+    // a failing transcriber is exactly the §10.2 lesson happening again.
+    result.error = `the probe's own audio fixture is missing: ${errMessage(e)}`;
     return result;
   }
+  try {
+    const form = new FormData();
+    form.set('file', new Blob([new Uint8Array(audio)], { type: 'audio/wav' }), 'probe.wav');
+    form.set('model', modelId ?? 'default');
+    form.set('language', STT_FIXTURE_LANGUAGE);
+    form.set('response_format', 'json');
+    const res = await doFetch(`${api}/audio/transcriptions`, {
+      method: 'POST',
+      headers: authHeaders(opts.apiKey),
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      result.http_status = res.status;
+      result.error = `POST ${api}/audio/transcriptions: ${await describeFailure(res, opts.apiKey)}`;
+      return result;
+    }
+    const body: any = await res.json();
+    const transcript = typeof body?.text === 'string' ? body.text.trim() : '';
+    result.reachable = true;
+    result.transcript = transcript;
+    const want = words(expected);
+    const heard = new Set(words(transcript));
+    const hits = want.filter((w) => heard.has(w)).length;
+    result.matched = want.length > 0 && hits / want.length >= STT_MATCH_THRESHOLD;
+    if (!result.matched) {
+      result.error = `transcribed "${transcript}" — expected "${expected}"`;
+    }
+  } catch (e) {
+    result.error = `POST ${api}/audio/transcriptions: ${errMessage(e)}`;
+  }
+  l.info({ url: api, matched: result.matched }, 'stt probe complete');
+  return result;
+}
 
+/** One speech call against one model; the whole §10.9 tts verdict. */
+async function measureTts(
+  api: string,
+  modelId: string | undefined,
+  firstVoice: Map<string, string>,
+  opts: ProbeOptions & { voice?: string },
+): Promise<TtsProbeResult> {
+  const doFetch = opts.fetch ?? globalThis.fetch;
+  const timeoutMs = opts.timeoutMs ?? 60_000;
   const result: TtsProbeResult = { url: api, reachable: false, ok: false };
   if (modelId) result.model_id = modelId;
-  if (listed.models.length) result.models = listed.models;
+  // A typed voice always wins; only a pick the probe made is reported.
+  const picked = opts.voice ? undefined : modelId ? firstVoice.get(modelId) : undefined;
+  const voice = opts.voice || picked;
   try {
     const res = await doFetch(`${api}/audio/speech`, {
       method: 'POST',
@@ -889,12 +966,13 @@ export async function probeSpeech(
       body: JSON.stringify({
         model: modelId ?? 'default',
         input: 'Turminder is ready.',
-        ...(opts.voice ? { voice: opts.voice } : {}),
+        ...(voice ? { voice } : {}),
         response_format: 'wav',
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
+      result.http_status = res.status;
       result.error = `POST ${api}/audio/speech: ${await describeFailure(res, opts.apiKey)}`;
       return result;
     }
@@ -920,6 +998,7 @@ export async function probeSpeech(
     result.error = `POST ${api}/audio/speech: ${errMessage(e)}`;
     return result;
   }
+  if (picked) result.voice = picked;
   const voices = await fetchVoices(api, opts);
   if (voices) result.voices = voices;
   l.info({ url: api, ok: result.ok, voices: result.voices?.length ?? 0 }, 'tts probe complete');

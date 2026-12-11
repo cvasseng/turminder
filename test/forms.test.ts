@@ -1766,6 +1766,107 @@ describe('the speech_endpoint template (§10.9, F.9)', () => {
     expect(models.routes.tts).toEqual({ endpoint: 'piper' });
   });
 
+  /** Submit once and return the re-presented form's description. */
+  async function retryDescription(values: Record<string, string>): Promise<string> {
+    const client = await TestClient.connect(h.baseUrl, h.token);
+    await client.hello(['chat', 'forms']);
+    let asked = false;
+    h.fake.always((req: any) => {
+      if (req.body.tools && !asked) {
+        asked = true;
+        return {
+          toolCalls: [
+            {
+              name: 'setup.form',
+              args: { title: 'Connect speech', template: 'speech_endpoint' },
+            },
+          ],
+        };
+      }
+      return { text: 'unused' };
+    });
+    h.service.chat.send({ text: 'connect my transcriber' });
+    const form = await client.next('form.request', 15000);
+    client.send('form.submit', { form_id: form.payload.form_id, values });
+    await client.next('form.accepted');
+    const again = await client.next('form.request', 15000);
+    return String(again.payload.description);
+  }
+
+  it('says a server error is not a wrong address and names the other models (§10.9)', async () => {
+    h = await bootService({ onboarded: true });
+    speech = new FakeSpeech();
+    const url = await speech.start();
+    speech.otherModels = ['other-model'];
+    speech.failModels = { 'fake-whisper': 500, 'other-model': 500 };
+    const text = await retryDescription({ kind: 'stt', name: 'whisper', url });
+    expect(text).toContain('answered with a server error for model fake-whisper');
+    expect(text).toContain('may be broken on the server');
+    // Both listed candidates were tried, so none is left to name.
+    expect(text).toMatch(/name another in the Model field$/);
+    expect(text).not.toContain('check the URL');
+  });
+
+  it('names only the candidates the probe did not try (§10.9)', async () => {
+    h = await bootService({ onboarded: true });
+    speech = new FakeSpeech();
+    const url = await speech.start();
+    speech.otherModels = ['m2', 'm3', 'm4', 'm5'];
+    speech.failModels = { 'fake-whisper': 500, m2: 500, m3: 500 };
+    const text = await retryDescription({ kind: 'stt', name: 'whisper', url });
+    expect(text).toMatch(/Model field: m4, m5$/);
+    expect(text).not.toContain('m2');
+    expect(text).not.toContain('m3');
+  });
+
+  it('keeps the check-the-URL text for a wrong route (§10.9)', async () => {
+    h = await bootService({ onboarded: true });
+    speech = new FakeSpeech();
+    const url = await speech.start();
+    speech.errorStatus = 404;
+    const text = await retryDescription({ kind: 'stt', name: 'whisper', url });
+    expect(text).toContain('check the URL');
+    expect(text).not.toContain('server error');
+  });
+
+  it('stores the voice the probe picked, and a typed voice instead when given (§10.9)', async () => {
+    h = await bootService({ onboarded: true });
+    speech = new FakeSpeech();
+    const url = await speech.start();
+    speech.requireVoice = true;
+    speech.modelVoices = { 'fake-whisper': ['af_heart', 'am_adam'] };
+
+    await addSpeechEndpoint({ kind: 'tts', name: 'picked', url });
+    await addSpeechEndpoint({ kind: 'tts', name: 'typed', url, voice: 'am_adam' });
+    const models = modelsYaml();
+    expect(models.endpoints.find((e: any) => e.name === 'picked').voice).toBe('af_heart');
+    expect(models.endpoints.find((e: any) => e.name === 'typed').voice).toBe('am_adam');
+  });
+
+  it('a stored voice survives a blank re-add and is what the probe sends (§10.9)', async () => {
+    h = await bootService({ onboarded: true });
+    speech = new FakeSpeech();
+    const url = await speech.start();
+    speech.requireVoice = true;
+    speech.modelVoices = { 'fake-whisper': ['af_heart', 'am_adam'] };
+
+    await addSpeechEndpoint({ kind: 'tts', name: 'piper', url, voice: 'am_adam' });
+    speech.requests.length = 0;
+    await addSpeechEndpoint({ kind: 'tts', name: 'piper', url });
+    const sent = speech.requests.filter((r) => r.path.endsWith('/audio/speech'));
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.every((r) => r.json.voice === 'am_adam')).toBe(true);
+    expect(modelsYaml().endpoints.find((e: any) => e.name === 'piper').voice).toBe('am_adam');
+  });
+
+  it('adds no voice when the server lists none and needs none (§10.9)', async () => {
+    h = await bootService({ onboarded: true });
+    speech = new FakeSpeech();
+    const url = await speech.start();
+    await addSpeechEndpoint({ kind: 'tts', name: 'piper', url });
+    expect(modelsYaml().endpoints.find((e: any) => e.name === 'piper').voice).toBeUndefined();
+  });
+
   it('writes nothing when the probe fails, even after the retries run out (§19.3 K3)', async () => {
     h = await bootService({ onboarded: true });
     speech = new FakeSpeech();
@@ -1964,7 +2065,7 @@ describe('form retries a fixable effect failure, inside one tool call (§19.3 K3
     expect((await client.next('form.accepted')).payload.form_id).toBe(form1.payload.form_id);
     const form2 = await client.next('form.request', 15000);
     expect(form2.payload.form_id).not.toBe(form1.payload.form_id);
-    expect(form2.payload.description).toMatch(/could not reach/);
+    expect(form2.payload.description).toMatch(/answered with a server error/);
     expect(form2.payload.fields.find((f: any) => f.name === 'name').value).toBe('whisper');
     expect(form2.payload.fields.find((f: any) => f.name === 'url').value).toContain(
       '/audio/transcriptions',
@@ -1978,7 +2079,7 @@ describe('form retries a fixable effect failure, inside one tool call (§19.3 K3
     expect((await client.next('form.accepted')).payload.form_id).toBe(form2.payload.form_id);
     const form3 = await client.next('form.request', 15000);
     expect(form3.payload.form_id).not.toBe(form2.payload.form_id);
-    expect(form3.payload.description).toMatch(/could not reach/);
+    expect(form3.payload.description).toMatch(/answered with a server error/);
 
     // The human's fourth try is the endpoint's, not the form's: it comes back.
     speech.errorStatus = null;

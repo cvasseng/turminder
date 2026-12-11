@@ -357,6 +357,86 @@ describe('probeSpeech picks a model of its own kind (§10.9)', () => {
   });
 });
 
+describe('probeSpeech survives a broken model and a voice requirement (§10.9)', () => {
+  let fake: FakeSpeech;
+  let url: string;
+
+  beforeEach(async () => {
+    fake = new FakeSpeech();
+    url = await fake.start();
+  });
+  afterEach(async () => {
+    await fake.stop();
+  });
+
+  const posts = (suffix: string) => fake.requests.filter((q) => q.path.endsWith(suffix));
+
+  it('stt: a first candidate that answers 500 does not fail the endpoint', async () => {
+    fake.otherModels = ['m2'];
+    fake.failModels = { 'fake-whisper': 500 };
+    const r = (await probeSpeech('stt', url)) as SttProbeResult;
+    expect(r.matched).toBe(true);
+    expect(r.model_id).toBe('m2');
+    expect(r.tried).toHaveLength(1);
+    expect(r.tried![0]).toMatchObject({ model: 'fake-whisper' });
+    expect(r.tried![0]!.error).toContain('500');
+  });
+
+  it('stt: when every candidate fails, reports the first one and tries at most three', async () => {
+    fake.otherModels = ['m2', 'm3', 'm4', 'm5'];
+    fake.failModels = { 'fake-whisper': 500, m2: 503, m3: 500, m4: 500, m5: 500 };
+    const r = (await probeSpeech('stt', url)) as SttProbeResult;
+    expect(r.matched).toBe(false);
+    expect(r.model_id).toBe('fake-whisper');
+    expect(r.http_status).toBe(500);
+    expect(r.error).toContain('500');
+    expect(r.tried!.map((t) => t.model)).toEqual(['fake-whisper', 'm2', 'm3']);
+    expect(posts('/audio/transcriptions')).toHaveLength(3);
+    expect(r.models).toHaveLength(5);
+  });
+
+  it('stt: an explicit model that fails is the only one tried', async () => {
+    fake.otherModels = ['m2'];
+    fake.failModels = { m2: 500 };
+    const r = (await probeSpeech('stt', url, { model: 'm2' })) as SttProbeResult;
+    expect(r.matched).toBe(false);
+    expect(r.http_status).toBe(500);
+    expect(r.tried).toBeUndefined();
+    expect(posts('/audio/transcriptions')).toHaveLength(1);
+  });
+
+  it('a wrong route keeps http_status 404 and reachable false', async () => {
+    fake.errorStatus = 404;
+    const r = (await probeSpeech('stt', url)) as SttProbeResult;
+    expect(r).toMatchObject({ reachable: false, http_status: 404 });
+  });
+
+  it('tts: sends the first listed voice to a server that needs one, and reports it', async () => {
+    fake.requireVoice = true;
+    fake.modelVoices = { 'fake-whisper': ['af_heart', 'am_adam'] };
+    const r = (await probeSpeech('tts', url)) as TtsProbeResult;
+    expect(r.ok).toBe(true);
+    expect(r.voice).toBe('af_heart');
+    expect(posts('/audio/speech')[0]!.json.voice).toBe('af_heart');
+  });
+
+  it('tts: a passed voice is the one sent and is not reported as picked', async () => {
+    fake.requireVoice = true;
+    fake.modelVoices = { 'fake-whisper': ['af_heart'] };
+    const r = (await probeSpeech('tts', url, { voice: 'typed' })) as TtsProbeResult;
+    expect(r.ok).toBe(true);
+    expect(r.voice).toBeUndefined();
+    expect(posts('/audio/speech')[0]!.json.voice).toBe('typed');
+  });
+
+  it('tts: without voices to pick from, a voice-requiring server still fails with its status', async () => {
+    fake.requireVoice = true;
+    const r = (await probeSpeech('tts', url)) as TtsProbeResult;
+    expect(r.ok).toBe(false);
+    expect(r.http_status).toBe(422);
+  });
+});
+
 describe('the `none` effort probe (§10.6, V2.3)', () => {
   let fake: FakeLlama;
   let url: string;

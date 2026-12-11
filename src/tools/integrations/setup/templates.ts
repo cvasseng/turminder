@@ -803,10 +803,18 @@ const speechEndpoint: ConnectorTemplate = {
     const voice = String(values.voice ?? '').trim();
     const language = String(values.language ?? '').trim();
 
+    const file = ctx.home.path('config', 'models.yaml');
+    const doc = readRaw(file);
+    const existing = Array.isArray(doc.endpoints) ? (doc.endpoints as { name: string }[]) : [];
+    const prior = existing.find((e) => e?.name === name) as { voice?: unknown } | undefined;
+    // A typed voice wins, and so does one already stored on this endpoint: the
+    // probe picks only when there is neither (§10.9).
+    const keptVoice = voice || (typeof prior?.voice === 'string' ? prior.voice : '');
+
     const probe = await probeSpeech(kind, url, {
       ...(apiKey ? { apiKey } : {}),
       ...(model ? { model } : {}),
-      ...(kind === 'tts' && voice ? { voice } : {}),
+      ...(kind === 'tts' && keptVoice ? { voice: keptVoice } : {}),
       ...(ctx.fetch ? { fetch: ctx.fetch } : {}),
       timeoutMs: 90_000,
     });
@@ -821,22 +829,28 @@ const speechEndpoint: ConnectorTemplate = {
           probe.error ?? 'no response',
         ),
         ...('transcript' in probe && probe.transcript ? { transcript: probe.transcript } : {}),
+        ...(probe.http_status !== undefined ? { http_status: probe.http_status } : {}),
+        ...(probe.model_id ? { model_id: probe.model_id } : {}),
+        ...(probe.tried ? { tried: probe.tried } : {}),
+        ...(probe.models ? { models: probe.models } : {}),
       };
     }
 
+    // The voice the probe had to send for a server that refuses speech without
+    // one is stored as if typed (§10.9); a typed voice never reaches here as a pick.
+    const pickedVoice = 'voice' in probe ? probe.voice : undefined;
     const endpoint = ModelEndpointSchema.parse({
       name,
       kind,
       url,
       ...(model || probe.model_id ? { model: model || probe.model_id } : {}),
       ...(ref ? { api_key: ref } : {}),
-      ...(kind === 'tts' && voice ? { voice } : {}),
+      ...(kind === 'tts' && (keptVoice || pickedVoice)
+        ? { voice: keptVoice || pickedVoice }
+        : {}),
       ...(kind === 'stt' && language ? { language } : {}),
     });
 
-    const file = ctx.home.path('config', 'models.yaml');
-    const doc = readRaw(file);
-    const existing = Array.isArray(doc.endpoints) ? (doc.endpoints as { name: string }[]) : [];
     const routes = (doc.routes ?? {}) as Record<string, unknown>;
     // Route the purpose here only when nothing does yet: the first transcriber
     // an install gets should just work, and a second one must not silently
@@ -846,7 +860,6 @@ const speechEndpoint: ConnectorTemplate = {
     // fixed, and a blind replace was how it also silently erased fields like `cost`
     // this template does not own. `endpoint` is this effect's own fields, fresh from
     // the probe — they win; anything else on the prior entry survives untouched.
-    const prior = existing.find((e) => e?.name === name);
     const merged = { ...prior, ...(endpoint as Record<string, unknown>) };
     const next: Record<string, unknown> = {
       ...doc,
@@ -886,9 +899,28 @@ const speechEndpoint: ConnectorTemplate = {
     ) {
       return undefined;
     }
-    const e = effect as { error?: string; message?: string };
+    const e = effect as {
+      error?: string;
+      message?: string;
+      http_status?: number;
+      model_id?: string;
+      models?: string[];
+      tried?: { model: string }[];
+    };
     const kind = String(values.kind ?? '').trim();
     const verb = kind === 'stt' ? 'transcribe the test audio' : 'speak the test sentence';
+    // The server answered, so "check the URL" would be false (§10.9).
+    if (typeof e.http_status === 'number' && e.http_status >= 500) {
+      // The candidates the probe never got to, not the ones it saw fail.
+      const failed = new Set((e.tried ?? []).map((t) => t.model));
+      if (e.model_id) failed.add(e.model_id);
+      const others = (e.models ?? []).filter((m) => !failed.has(m));
+      return (
+        `the endpoint answered with a server error for model ${e.model_id ?? 'default'} ` +
+        `(${e.message ?? 'no detail'}) — that model may be broken on the server; name another ` +
+        `in the Model field${others.length ? `: ${others.join(', ')}` : ''}`
+      );
+    }
     if (e.error === 'unreachable') {
       return (
         `could not reach that endpoint (${e.message ?? 'no response'}) — check the URL. It ` +
