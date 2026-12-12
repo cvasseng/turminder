@@ -56,6 +56,7 @@ import { EmbedReaper } from './embeds/reaper.js';
 import { embedsTools } from './tools/integrations/embeds.js';
 import { docsTools } from './tools/integrations/docs.js';
 import { codeServiceFor, type CodeService } from './tools/integrations/code.js';
+import { connectEgress, listenEgress, resolveEgress } from './net/egress-listener.js';
 import { ChromiumPrinter, TransientDocs } from './docs/print.js';
 import { ChatExecutor } from './chat/executor.js';
 import { FormBroker } from './chat/forms.js';
@@ -690,6 +691,9 @@ export class Service {
       config: this.app.config,
       files: this.files,
       systools: this.app.systools,
+      forms: this.forms,
+      // The sockets a granted workspace's proxy runs on (§38.4); `net` owns them.
+      egress: { listen: listenEgress, connect: connectEgress, resolve: resolveEgress },
     });
 
     this.toolHub = await ToolHub.create({

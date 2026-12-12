@@ -15,6 +15,8 @@ export const CONFIG_WRITE_ROOTS = ['config', 'handlers', 'skills'] as const;
  * - `channels.yaml` — device tokens are CLI-managed (App. E).
  * - `grants.yaml` — a capability an agent can write itself is not one the user
  *   granted, so it goes through `setup.request_access` and a form.
+ * - `workspaces.yaml` — the same, for a code workspace's network: a host is
+ *   granted only through `code.request_network`'s form (§38.4).
  */
 export const CONFIG_WRITE_DENIED: Record<string, string> = {
   'config/mcp.yaml':
@@ -24,6 +26,8 @@ export const CONFIG_WRITE_DENIED: Record<string, string> = {
   'config/channels.yaml': 'device tokens are managed with `turminder token`, not from here',
   'config/grants.yaml':
     'tool access is granted only through setup.request_access, where the user approves it',
+  'config/workspaces.yaml':
+    "a workspace's network is granted only through code.request_network, where the user approves it",
 };
 
 /** The settings file whose pinned half `config.write` keeps (§35.1.1). */

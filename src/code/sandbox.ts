@@ -6,6 +6,12 @@ import { StringDecoder } from 'node:string_decoder';
 import { errMessage } from '../core/errors.js';
 import { log } from '../core/logger.js';
 import { lookupOnPath, type SystoolRegistry } from '../core/systools.js';
+import {
+  CODE_EGRESS_PORT,
+  FORWARDER_SCRIPT,
+  SANDBOX_EGRESS_SOCKET,
+  SANDBOX_NODE,
+} from './egress.js';
 
 const l = log('code');
 
@@ -24,6 +30,8 @@ export const CODE_FILE_MAX_MB = 256;
 export const CODE_NPROC = 256;
 /** The `/tmp` tmpfs. */
 export const CODE_TMP_MB = 256;
+/** The `/dev/shm` tmpfs: ordinary programs (Python's multiprocessing) expect one. */
+export const CODE_SHM_MB = 64;
 /**
  * Per stream in a result: the first third and the last two thirds (§38.3).
  * Small, so a whole result fits `tool_result_max_chars` (§20.3) — the complete
@@ -116,13 +124,35 @@ export interface SandboxInput {
   /** Whether the probe found a fresh `/proc` mount allowed here. */
   proc: boolean;
   tmpBytes: number;
+  /** The `/dev/shm` tmpfs (`code_shm_mb`). */
+  shmBytes: number;
   /** The file store root mounted read-only at `/files`, or null (§38.4 decides). */
   filesRoot: string | null;
   limits: SandboxLimits;
   command: string;
+  /**
+   * A workspace with granted hosts (§38.4): the proxy's socket and the
+   * service's own `node`, bound in read-only, and the forwarder as the
+   * sandbox's command. Absent, the invocation is §38.2's, byte for byte.
+   */
+  egress?: SandboxEgress;
 }
 
-/** §38.2, exactly. Everything after `bwrap` in the spec's listing, in order. */
+export interface SandboxEgress {
+  /** The per-run unix socket, in a private (0700) temp directory. */
+  socketPath: string;
+  /** The service's `node` binary, resolved to a real file. */
+  nodePath: string;
+}
+
+/** What every client in the sandbox is told the proxy is (§38.4). */
+export const SANDBOX_PROXY_URL = `http://127.0.0.1:${CODE_EGRESS_PORT}`;
+const PROXY_VARIABLES = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'] as const;
+
+/**
+ * §38.2, exactly. Everything after `bwrap` in the spec's listing, in order —
+ * with §38.4's additions only when `egress` is given.
+ */
 export function buildBwrapArgs(input: SandboxInput): string[] {
   const args = [
     '--unshare-all',
@@ -144,26 +174,40 @@ export function buildBwrapArgs(input: SandboxInput): string[] {
     '--setenv',
     'TURMINDER_WORKSPACE',
     input.workspace,
-    '--ro-bind',
-    '/usr',
-    '/usr',
   ];
+  if (input.egress) {
+    for (const name of PROXY_VARIABLES) args.push('--setenv', name, SANDBOX_PROXY_URL);
+  }
+  args.push('--ro-bind', '/usr', '/usr');
   for (const root of input.layout.roots) {
     if (root.symlinkTarget !== null) args.push('--symlink', root.symlinkTarget, root.path);
     else args.push('--ro-bind', root.path, root.path);
   }
   for (const p of input.layout.etc) args.push('--ro-bind', p, p);
+  // bwrap's /dev is a tmpfs of its own with no size limit: a capped /dev/shm
+  // goes in, then /dev is made read-only (not recursively, so /dev/shm stays
+  // writable). Device nodes keep working on a read-only mount.
   args.push('--dev', '/dev');
+  args.push('--size', String(input.shmBytes), '--tmpfs', '/dev/shm');
+  args.push('--remount-ro', '/dev');
   // A fresh mount of the sandbox's own pid namespace, never the host's: that
   // one holds the environment of every process of the same uid (§38.2).
   if (input.proc) args.push('--proc', '/proc');
   args.push('--size', String(input.tmpBytes), '--tmpfs', '/tmp');
   args.push('--bind', input.workspaceAbs, '/work');
   if (input.filesRoot !== null) args.push('--ro-bind', input.filesRoot, '/files');
+  if (input.egress) {
+    args.push('--ro-bind', input.egress.nodePath, SANDBOX_NODE);
+    args.push('--ro-bind', input.egress.socketPath, SANDBOX_EGRESS_SOCKET);
+  }
+  // The root is bwrap's own tmpfs, with no size limit: left writable, a run
+  // could fill memory beside /work and /tmp. Read-only once the binds are in.
+  args.push('--remount-ro', '/');
+  args.push('--chdir', '/work', '--');
+  // The forwarder runs the wrapper as its child; its argv after `--` is the
+  // §38.2 command line unchanged.
+  if (input.egress) args.push(SANDBOX_NODE, '-e', FORWARDER_SCRIPT, '--');
   args.push(
-    '--chdir',
-    '/work',
-    '--',
     '/bin/bash',
     '-c',
     SANDBOX_WRAPPER,
@@ -273,6 +317,7 @@ export class Sandbox {
         layout: this.layout(),
         proc,
         tmpBytes: CODE_TMP_MB * 1024 * 1024,
+        shmBytes: CODE_SHM_MB * 1024 * 1024,
         filesRoot: null,
         limits: { cpuS: 10, fileBlocks: 0, nproc: CODE_NPROC, memoryKb: 512 * 1024 },
         command: '/bin/true',
@@ -473,7 +518,7 @@ export class StreamCapture {
     const tail = this.tail.slice(-this.tailMax);
     const omitted = this.total - this.head.length - tail.length;
     return {
-      text: `${this.head}\n… [${omitted} chars omitted — the whole output is in .run/${name}] …\n${tail}`,
+      text: `${this.head}\n… [${omitted} chars omitted — the whole output is in .run/${name}: head, tail or rg it] …\n${tail}`,
       omitted,
     };
   }

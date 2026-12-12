@@ -69,10 +69,15 @@ describe('Linux only (§38)', () => {
     }
   });
 
-  it('is registered on Linux, with its three tools', () => {
+  it('is registered on Linux, with its four tools', () => {
     const code = manifestsFor('linux').find((m) => m.name === 'code');
     expect(code).toMatchObject({ activation: 'none' });
-    expect(code!.provides.tools).toEqual(['code.run', 'code.list', 'code.export']);
+    expect(code!.provides.tools).toEqual([
+      'code.run',
+      'code.list',
+      'code.export',
+      'code.request_network',
+    ]);
   });
 });
 
@@ -220,7 +225,9 @@ live(`code.run, live${SKIP_NOTE}`, () => {
     expect(r.truncated).toEqual({ stdout: whole.length - 1500 });
     expect(r.stdout.startsWith(whole.slice(0, 500))).toBe(true);
     expect(r.stdout.endsWith(whole.slice(-1000))).toBe(true);
-    expect(r.stdout).toContain('chars omitted — the whole output is in .run/stdout');
+    expect(r.stdout).toContain(
+      'chars omitted — the whole output is in .run/stdout: head, tail or rg it] …',
+    );
     const dir = f.code.workspaces.dir('loud');
     expect(fs.readFileSync(path.join(dir, '.run', 'stdout'), 'utf8')).toBe(whole);
     expect(fs.readFileSync(path.join(dir, '.run', 'stderr'), 'utf8')).toBe('1\n2\n3\n4\n5\n');

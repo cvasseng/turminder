@@ -171,7 +171,7 @@ const ALL_MANIFESTS: IntegrationManifest[] = [
   core(
     'code',
     'Run shell commands and scripts in a sandbox, in workspaces that keep their files between runs.',
-    ['code.run', 'code.list', 'code.export'],
+    ['code.run', 'code.list', 'code.export', 'code.request_network'],
   ),
   core(
     'setup',

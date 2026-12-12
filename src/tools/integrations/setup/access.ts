@@ -1,6 +1,6 @@
 import { log } from '../../../core/logger.js';
 import type { GrantLevel } from '../../../core/config-schemas.js';
-import type { FieldSpec, FormOutcome } from '../../../chat/forms.js';
+import { agentWords, type FieldSpec, type FormOutcome } from '../../../chat/forms.js';
 import type { Grants } from '../../dispatcher.js';
 import { grantMatches, grantsCover, type GrantInput, type GrantStore } from '../../grants.js';
 import type { ToolHandle } from '../../types.js';
@@ -135,9 +135,11 @@ export function accessForm(
 
   return {
     title: `Let the assistant use ${subject}?`,
+    // The agent's words as one line each, which they cannot break out of
+    // (§14.2 item 6).
     description:
-      `${request.description ? `${request.description.trim()}\n\n` : ''}` +
-      `It wants these for: ${request.reason.trim()}\n\n${listing}\n\n` +
+      `${request.description ? `It describes them as: ${agentWords(request.description)}\n\n` : ''}` +
+      `It wants these for: ${agentWords(request.reason)}\n\n${listing}\n\n` +
       'Approving records this in config/grants.yaml, which you can edit or revert like any other config.',
     fields: [
       {

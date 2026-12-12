@@ -14,8 +14,8 @@ three things:
   much as you like; you cannot change it from a run.
 - **`/tmp`** — scratch, empty at the start of every run and gone afterwards.
 
-Nothing else: not the assistant's own config, not its secrets, not the
-network. `python3`, `rg` (ripgrep), `jq`, `file` and the usual shell tools are
+Nothing else: not the assistant's own config, not its secrets, and no
+network unless the user granted this workspace some hosts (below). `python3`, `curl`, `rg` (ripgrep), `jq`, `file` and the usual shell tools are
 there where the host or the image has them.
 
 ## Pick a workspace and keep using it
@@ -64,6 +64,33 @@ landed. Small answers can simply be said: there is no need to export a number.
 A workspace has a size limit. Over it, runs still start but **cannot write**:
 the result says `over_quota`. Delete what is no longer needed (`rm` in a run)
 and writing comes back.
+
+## The network
+
+A workspace has **no network** until the user grants it hosts. There, a
+fetch fails to look the name up — `Could not resolve host`, `Name or service
+not known`, `URLError`. That is not an outage: ask for the host with
+`code.request_network`, naming each one exactly (`api.example.com`, or
+`host:port` for an unusual port — no wildcards, no URLs) and saying in
+`reason` what the code needs it for. The user sees your reason as your words,
+may edit the list, and decides. The result says what they approved. It is
+not a tool grant: `setup.request_access` cannot give it.
+
+Once a workspace has hosts:
+
+- Code reaches them through a proxy the sandbox already points at: the
+  proxy variables are set, so `curl` and Python's `urllib` (and `requests`)
+  use it without being told. A raw socket does not get out.
+- A host outside the grant answers **403** with a body starting
+  `turminder:` that names `code.request_network` — that came from the
+  proxy, not the site: the host (or its port) is not granted to this
+  workspace, and the result lists it in `denied_hosts`. Ask for it with
+  `code.request_network` if the task really needs it; do not try other names
+  for the same thing.
+- `/files` is **not mounted** in a workspace with network unless the user
+  also said Yes to *read my files*: keep network work and file work in separate
+  workspaces, and pass data in with `files` when you have to.
+- `egress` in the result counts the requests and bytes per host.
 
 ## When the sandbox is not there
 

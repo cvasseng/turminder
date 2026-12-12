@@ -165,6 +165,40 @@ export function secretKeySlug(text: string): string {
   );
 }
 
+/** How long the authorised party's own words may run on a form (§14.2 item 6). */
+export const AGENT_WORDS_MAX_CHARS = 200;
+
+/**
+ * The authorised party's own words (an agent's `reason`), as a form may show
+ * them (§14.2 item 6): one line — whitespace collapsed, quotation marks and
+ * control characters gone, cut at 200 characters — so they cannot close their
+ * own quotation and carry on in the server's voice. The caller labels them.
+ */
+export function agentWords(text: string): string {
+  const line = text
+    // Control, format and default-ignorable characters, and the fillers that
+    // render as blanks without being spaces, become spaces.
+    .replace(
+      /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u115f\u1160\u2800\u3164\uffa0]/gu,
+      ' ',
+    )
+    // Every quotation mark Unicode knows, and the primes and ditto marks that
+    // pass for one, are removed.
+    .replace(
+      /[\p{Quotation_Mark}\u2032-\u2037\u2057\u02ba\u02ee\u05f4\u3003\u275b-\u2760\u2e5d\u{1f676}-\u{1f678}]/gu,
+      '',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = [...line];
+  return chars.length <= AGENT_WORDS_MAX_CHARS
+    ? line
+    : `${chars
+        .slice(0, AGENT_WORDS_MAX_CHARS - 1)
+        .join('')
+        .trimEnd()}…`;
+}
+
 export class FormRejected extends Error {
   constructor(readonly detail: string) {
     super(detail);

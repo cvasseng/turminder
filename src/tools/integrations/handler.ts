@@ -6,7 +6,7 @@ import { parseFrontmatter, type Config } from '../../core/config.js';
 import type { DataHome } from '../../core/datadir.js';
 import { grantsCover } from '../grants.js';
 import { log } from '../../core/logger.js';
-import type { FieldSpec, FormBroker } from '../../chat/forms.js';
+import { agentWords, type FieldSpec, type FormBroker } from '../../chat/forms.js';
 import type { ModelRouter } from '../../model/router.js';
 import type { GrantStore } from '../grants.js';
 import { resolveWritablePath } from '../paths.js';
@@ -189,7 +189,7 @@ async function askApproval(
     conversationId: ctx.conversationId!,
     title: `Let the handler "${name}" use ${count} tool${count === 1 ? '' : 's'}?`,
     description:
-      `It wants these for: ${reason.trim()}\n\n${triggerLine(approved)}\n\n` +
+      `It wants these for: ${agentWords(reason)}\n\n${triggerLine(approved)}\n\n` +
       '"On its own" lets it call a tool without asking; "Ask me each time" sends you an approve/deny first. ' +
       `Approving writes handlers/${name}.md, which you can edit or revert like any other config.`,
     template: 'handler_grants',

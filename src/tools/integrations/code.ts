@@ -1,9 +1,17 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
+import {
+  FormRejected,
+  agentWords,
+  type FormBroker,
+  type FormOutcome,
+} from '../../chat/forms.js';
 import type { Config } from '../../core/config.js';
 import type { DataHome } from '../../core/datadir.js';
 import { log } from '../../core/logger.js';
+import { nowIso } from '../../core/time.js';
 import type { SystoolRegistry } from '../../core/systools.js';
 import { FileStoreError, looksBinary, type FileStore } from '../../files/store.js';
 import {
@@ -17,12 +25,42 @@ import {
   CODE_NPROC,
   CODE_TIMEOUT_MAX_S,
   CODE_TMP_MB,
+  CODE_SHM_MB,
   CODE_WORKSPACE_MAX_ENTRIES,
   Sandbox,
   buildBwrapArgs,
   type RunOutcome,
   type SandboxDeps,
 } from '../../code/sandbox.js';
+import {
+  CODE_EGRESS_CONNECT_TIMEOUT_S,
+  CODE_EGRESS_HEADER_TIMEOUT_S,
+  CODE_EGRESS_MAX_CONNECTIONS,
+  EgressProxy,
+  classifyAddress,
+  classifyOnItsFace,
+  formatHostSpec,
+  neverPasses,
+  neverPassesWords,
+  parseHostSpec,
+  type HostSpec,
+  type AddressClass,
+  type Connector,
+  type EgressReport,
+  type Resolver,
+} from '../../code/egress.js';
+import {
+  WorkspaceGrants,
+  filesMounted as filesMountedFor,
+  grantPolicy,
+  type NetworkEntry,
+  type WorkspaceRecord,
+} from '../../code/grants.js';
+import type {
+  EgressConnection,
+  EgressListenAt,
+  EgressListener,
+} from '../../net/egress-listener.js';
 import {
   Workspaces,
   measureWorkspace,
@@ -47,6 +85,31 @@ export interface CodeLimits {
   workspaceMaxEntries: number;
   /** Workspaces that may exist (`code_max_workspaces`). */
   maxWorkspaces: number;
+  /** One upstream connect (`code_egress_connect_timeout_s`). */
+  egressConnectTimeoutMs: number;
+  /** `code_egress_max_connections`, per run. */
+  egressMaxConnections: number;
+  /** `code_egress_header_timeout_s`, in ms. */
+  egressHeaderTimeoutMs: number;
+}
+
+/**
+ * The sockets behind a granted workspace's proxy (§38.4). Integrations never
+ * import `net` (App. I), so the service hands these in from
+ * `src/net/egress-listener.ts`.
+ */
+export interface CodeEgressDeps {
+  listen(
+    at: EgressListenAt,
+    onConnection: (conn: EgressConnection) => void,
+  ): Promise<EgressListener | { error: string; message: string }>;
+  connect: Connector;
+  resolve: Resolver;
+  /**
+   * The address check. Production passes none and gets `classifyAddress`; a
+   * test lets the one loopback address its fake upstream listens on through.
+   */
+  classify?: (address: string) => AddressClass;
 }
 
 export interface CodeDeps {
@@ -58,6 +121,10 @@ export interface CodeDeps {
   /** Probe seams for tests (§38.2); production reads the host. */
   sandbox?: Pick<SandboxDeps, 'layout' | 'tryRun'>;
   limits?: Partial<CodeLimits>;
+  /** For `code.request_network`'s form (§19). */
+  forms?: FormBroker;
+  /** For a granted workspace's network (§38.4). Absent: no run gets any. */
+  egress?: CodeEgressDeps;
 }
 
 interface WorkspaceInfo {
@@ -72,12 +139,15 @@ const MB = 1024 * 1024;
 
 /**
  * Code workspaces (§38, App. F.24): a run in a bubblewrap sandbox that sees its
- * own workspace, `/tmp`, and the file store read-only — and nothing else. There
- * is no other way in: where the sandbox cannot be built, every tool says why.
+ * own workspace, `/tmp`, and the file store read-only — and nothing else but,
+ * where the user granted the workspace hosts, a proxy to those hosts (§38.4).
+ * There is no other way in: where the sandbox cannot be built, every tool says
+ * why.
  */
 export class CodeService {
   readonly sandbox: Sandbox;
   readonly workspaces: Workspaces;
+  readonly grants: WorkspaceGrants;
   /** Each workspace as last measured, for `code.list` while one is busy. */
   private readonly measured = new Map<string, WorkspaceInfo>();
 
@@ -89,10 +159,18 @@ export class CodeService {
       streamSaveMaxBytes: CODE_FILE_MAX_MB * MB,
       workspaceMaxEntries: CODE_WORKSPACE_MAX_ENTRIES,
       maxWorkspaces: CODE_MAX_WORKSPACES,
+      egressConnectTimeoutMs: CODE_EGRESS_CONNECT_TIMEOUT_S * 1000,
+      egressMaxConnections: CODE_EGRESS_MAX_CONNECTIONS,
+      egressHeaderTimeoutMs: CODE_EGRESS_HEADER_TIMEOUT_S * 1000,
       ...deps.limits,
     };
     this.sandbox = new Sandbox({ systools: deps.systools, ...(deps.sandbox ?? {}) });
     this.workspaces = new Workspaces(deps.home, CODE_MAX_CONCURRENT);
+    this.grants = new WorkspaceGrants(deps.home);
+  }
+
+  private classify(address: string): AddressClass {
+    return (this.deps.egress?.classify ?? classifyAddress)(address);
   }
 
   /** Service shutdown kills every run in flight (§38.2). */
@@ -105,14 +183,14 @@ export class CodeService {
   }
 
   tools(): ToolDefinition[] {
-    return [this.runTool(), this.listTool(), this.exportTool()];
+    return [this.runTool(), this.listTool(), this.exportTool(), this.requestNetworkTool()];
   }
 
   private runTool(): ToolDefinition {
     return {
       name: 'code.run',
       description:
-        'Run a bash command in a sandboxed code workspace: /work is kept between runs, /files is the file store read-only, /tmp is scratch, no network. Fetch the running-code skill first.',
+        'Run a bash command in a sandboxed code workspace: /work is kept between runs, /files is the file store read-only, /tmp is scratch, no network unless granted. Fetch the running-code skill first.',
       tier: 'se',
       args: z.object({
         workspace: nameArg,
@@ -151,6 +229,7 @@ export class CodeService {
       );
     }
     let releaseSlot: (() => void) | null = null;
+    let egress: Awaited<ReturnType<CodeService['openEgress']>> = null;
     try {
       releaseSlot = await this.workspaces.acquireSlot(ctx.signal);
       if (!releaseSlot) return toolError('stopped', 'the run was stopped before it started');
@@ -200,6 +279,18 @@ export class CodeService {
         }
       }
 
+      // The grant as it is now: a run uses it as it was when it started
+      // (§38.4). Its proxy is opened before anything in the workspace is
+      // touched, so a proxy that cannot open changes nothing there.
+      const record = this.grants.recordFor(name);
+      const entries = record?.network ?? [];
+      const filesMounted = filesMountedFor(record);
+      if (entries.length) {
+        const opened = await this.openEgress(name, entries);
+        if (opened && 'error' in opened) return opened;
+        egress = opened;
+      }
+
       const created = this.workspaces.create(name);
       if (created === null) return notAWorkspace(name);
       for (const w of writes) {
@@ -218,8 +309,8 @@ export class CodeService {
         args.timeout_s ?? settings.codeTimeoutS,
         this.limits.timeoutMaxS,
       );
-      const filesMounted = true;
       let outcome: RunOutcome;
+      let traffic: EgressReport | null = null;
       try {
         outcome = await this.sandbox.run({
           command: status.command,
@@ -229,9 +320,13 @@ export class CodeService {
             layout: this.sandbox.layout(),
             proc: status.proc,
             tmpBytes: CODE_TMP_MB * MB,
+            shmBytes: CODE_SHM_MB * MB,
             filesRoot: filesMounted ? this.deps.files.root : null,
             limits: this.sandboxLimits(timeoutS, overQuota),
             command: args.command,
+            ...(egress
+              ? { egress: { socketPath: egress.socketPath, nodePath: egress.nodePath } }
+              : {}),
           }),
           ...(args.stdin !== undefined ? { stdin: args.stdin } : {}),
           timeoutMs: timeoutS * 1000,
@@ -243,6 +338,7 @@ export class CodeService {
       } finally {
         fs.closeSync(streams.stdout);
         fs.closeSync(streams.stderr);
+        if (egress) traffic = await egress.close();
       }
 
       if (outcome.outcome === 'failed') {
@@ -284,7 +380,15 @@ export class CodeService {
         ...(Object.keys(truncated).length ? { truncated } : {}),
         duration_ms: outcome.durationMs,
         files_mounted: filesMounted,
-        network: [],
+        network: egress ? entries.map(formatHostSpec) : [],
+        ...(traffic?.denied_hosts.length ? { denied_hosts: traffic.denied_hosts } : {}),
+        ...(traffic?.denied_more ? { denied_more: traffic.denied_more } : {}),
+        ...(traffic?.egress.length ? { egress: traffic.egress } : {}),
+        ...(entries.length && !egress
+          ? {
+              note: 'this workspace has granted hosts, but the network proxy is not running in this process, so this run had no network',
+            }
+          : {}),
         ...(overQuota
           ? {
               over_quota: true,
@@ -293,9 +397,272 @@ export class CodeService {
           : {}),
       };
     } finally {
+      // Every return path, early ones included: nothing the run's proxy
+      // started outlives it (§38.4). Closing twice returns the same report.
+      if (egress && !('error' in egress)) await egress.close();
       releaseSlot?.();
       release();
     }
+  }
+
+  /**
+   * A granted workspace's way out (§38.4): a per-run proxy that knows only
+   * this workspace's hosts, on a unix socket in a fresh private directory,
+   * which the sandbox gets bound in. Everything it opened goes when the run
+   * ends. Null when this process was given no sockets to do it with;
+   * `proxy_unavailable` when the socket cannot be opened — then nothing runs.
+   */
+  private async openEgress(
+    name: string,
+    entries: readonly NetworkEntry[],
+  ): Promise<
+    | {
+        socketPath: string;
+        nodePath: string;
+        close(): Promise<EgressReport>;
+      }
+    | { error: string; message: string }
+    | null
+  > {
+    const net = this.deps.egress;
+    if (!net) return null;
+    const proxy = new EgressProxy({
+      policy: grantPolicy(entries),
+      classify: (a) => this.classify(a),
+      resolve: net.resolve,
+      connect: net.connect,
+      refusal: (host) =>
+        `turminder: ${host} is not granted to workspace ${name} — code.request_network asks for it`,
+      connectTimeoutMs: this.limits.egressConnectTimeoutMs,
+      maxConnections: this.limits.egressMaxConnections,
+      headerTimeoutMs: this.limits.egressHeaderTimeoutMs,
+    });
+    const unavailable = (why: string) =>
+      toolError(
+        'proxy_unavailable',
+        `the network proxy for workspace ${name} could not be opened (${why}), so nothing ran — try again; if it keeps happening, the service's temp directory needs looking at`,
+      );
+    let dir: string;
+    try {
+      dir = fs.mkdtempSync(path.join(egressTempRoot(), 'turminder-egress-'));
+      fs.chmodSync(dir, 0o700);
+    } catch (e) {
+      return unavailable(fsCode(e));
+    }
+    const socketPath = path.join(dir, 'egress.sock');
+    // Resolved before the listener exists, so a throw here leaks nothing.
+    // The real file: a bind mount of a link would bind the link's target
+    // anyway, and saying so keeps the argv honest.
+    let nodePath: string;
+    try {
+      nodePath = fs.realpathSync(process.execPath);
+    } catch (e) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return unavailable(fsCode(e));
+    }
+    const listener = await net.listen({ kind: 'unix', path: socketPath }, (c) =>
+      proxy.handle(c),
+    );
+    if ('error' in listener) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return unavailable(listener.message);
+    }
+    let closing: Promise<EgressReport> | null = null;
+    return {
+      socketPath,
+      nodePath,
+      close: () =>
+        (closing ??= (async () => {
+          const report = proxy.report();
+          proxy.close();
+          await listener.close();
+          fs.rmSync(dir, { recursive: true, force: true });
+          return report;
+        })()),
+    };
+  }
+
+  private requestNetworkTool(): ToolDefinition {
+    return {
+      name: 'code.request_network',
+      description:
+        'Ask the user to let a code workspace reach named hosts. Name each host exactly; the user approves or edits the list.',
+      tier: 'se',
+      awaitsHuman: () => this.deps.config.settings.formTimeoutS,
+      effect: (args: { workspace: string }, result: { granted?: boolean; hosts?: string[] }) =>
+        result.granted
+          ? `network of workspace ${args.workspace}: ${result.hosts?.length ? result.hosts.join(', ') : 'closed'}`
+          : null,
+      args: z.object({
+        workspace: nameArg,
+        hosts: z.array(z.string().min(1)).min(1).describe('host or host:port, exact'),
+        files: z.boolean().optional().describe('keep /files mounted beside the network'),
+        reason: z.string().min(1).describe('shown to the user as your words'),
+      }),
+      execute: (args, ctx) => this.requestNetwork(args, ctx),
+    };
+  }
+
+  /** Resolve once and judge every address (§38.4); unresolvable says nothing. */
+  private async lookHost(host: string): Promise<HostLook> {
+    const resolve = this.deps.egress?.resolve;
+    if (!resolve) return { never: null, private: false };
+    const r = await resolve(host);
+    if ('error' in r) return { never: null, private: false };
+    const classes = r.map((a) => this.classify(a.address));
+    return {
+      never: classes.find(neverPasses) ?? null,
+      private: classes.includes('private'),
+    };
+  }
+
+  async requestNetwork(
+    args: { workspace: string; hosts: string[]; files?: boolean; reason: string },
+    ctx: ToolContext,
+  ): Promise<unknown> {
+    const unavailable = this.sandbox.unavailable();
+    if (unavailable) return unavailable;
+    const name = args.workspace;
+    if (!validWorkspaceName(name)) return invalidWorkspace(name);
+
+    const asked: HostSpec[] = [];
+    for (const raw of args.hosts) {
+      const spec = checkHostOnItsFace(raw);
+      if ('error' in spec) return spec;
+      asked.push(spec);
+    }
+    const doc = this.grants.read();
+    if ('error' in doc) return doc;
+    const current = doc.workspaces.find((w) => w.name === name) ?? null;
+
+    // Before the form: the requested hosts, resolved once (§38.4).
+    const onNetwork: string[] = [];
+    for (const h of uniqueSpecs(asked)) {
+      const look = await this.lookHost(h.host);
+      if (look.never) {
+        return toolError(
+          'invalid_host',
+          `${formatHostSpec(h)} resolves to ${neverPassesWords(look.never)}, which code in a workspace may never reach`,
+        );
+      }
+      if (look.private) onNetwork.push(formatHostSpec(h));
+    }
+
+    if (!this.deps.forms || !ctx.runId || !ctx.conversationId) {
+      return toolError(
+        'no_conversation',
+        'granting network needs a form, and forms are shown in a chat conversation',
+      );
+    }
+
+    const currentSpecs: HostSpec[] = (current?.network ?? []).map((e) =>
+      e.port !== undefined ? { host: e.host, port: e.port } : { host: e.host },
+    );
+    const resulting = uniqueSpecs([...currentSpecs, ...asked]).map(formatHostSpec);
+    const filesNow = args.files ?? current?.files ?? false;
+    // The agent's words as one line it cannot break out of (§14.2 item 6).
+    const reason = agentWords(args.reason);
+    const description = [
+      `Workspace: ${name}`,
+      `The assistant says, in its own words: "${reason}"`,
+      ...(onNetwork.length ? [`On your network: ${onNetwork.join(', ')}`] : []),
+      NETWORK_FORM_WARNING,
+      NAME_IS_ADDRESSES,
+      "Hosts are exact names, separated by spaces or commas. Empty the list to close this workspace's network. The answer is kept in config/workspaces.yaml.",
+    ].join('\n\n');
+
+    const outcome: FormOutcome = await this.deps.forms.request({
+      runId: ctx.runId,
+      conversationId: ctx.conversationId,
+      title: `Let code in workspace ${name} reach these hosts?`,
+      description,
+      fields: [
+        {
+          name: 'hosts',
+          label: 'Hosts this workspace may reach',
+          type: 'text',
+          required: false,
+          value: resulting.join(', '),
+        },
+        {
+          name: 'files',
+          label: 'Also let this workspace read my files',
+          type: 'select',
+          options: [...FILES_CHOICES],
+          value: filesNow ? 'Yes' : 'No',
+        },
+      ],
+      // Field rejections (§38.4): what a host is on its face. Resolving is
+      // asynchronous and the form's check is not, so names are judged after.
+      validate: (values) => {
+        for (const raw of splitHosts(String(values.hosts ?? ''))) {
+          const spec = checkHostOnItsFace(raw);
+          if ('error' in spec) throw new FormRejected(spec.message);
+        }
+      },
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
+    if (!outcome.submitted) {
+      return {
+        granted: false,
+        reason: outcome.reason,
+        ...(outcome.reason === 'no_form_surface' ? { message: outcome.message } : {}),
+      };
+    }
+    // Answered in the instant the call was given up on: nobody is left to
+    // hear it, so nothing is written (§19.1).
+    if (ctx.signal?.aborted) return { granted: false, reason: 'abandoned' };
+
+    const submitted: HostSpec[] = [];
+    for (const raw of splitHosts(String(outcome.values.hosts ?? ''))) {
+      const spec = checkHostOnItsFace(raw);
+      if (!('error' in spec)) submitted.push(spec);
+    }
+    // After submit: every host resolved once more (§38.4).
+    const entries: NetworkEntry[] = [];
+    const leftOut: string[] = [];
+    for (const h of uniqueSpecs(submitted)) {
+      const look = await this.lookHost(h.host);
+      if (look.never) {
+        leftOut.push(formatHostSpec(h));
+        continue;
+      }
+      const kept = current?.network.find((e) => e.host === h.host && e.port === h.port);
+      entries.push({
+        host: h.host,
+        ...(h.port !== undefined ? { port: h.port } : {}),
+        ...(look.private ? { private: true } : {}),
+        ...(kept?.auth ? { auth: kept.auth } : {}),
+      });
+    }
+    const files = outcome.values.files === 'Yes';
+    const record: WorkspaceRecord | null = entries.length
+      ? { name, files, granted_at: nowIso(), reason, network: entries }
+      : null;
+    const hosts = entries.map(formatHostSpec);
+    const written = this.grants.replace(
+      name,
+      record,
+      hosts.length
+        ? `code: workspace ${name} may reach ${hosts.join(', ')}`
+        : `code: close the network of workspace ${name}`,
+    );
+    if (written) return written;
+    l.info({ workspace: name, hosts: hosts.length, files }, 'workspace network granted');
+    return {
+      granted: true,
+      workspace: name,
+      hosts,
+      files_mounted: filesMountedFor(record),
+      keys: entries.filter((e) => e.auth).map(formatHostSpec),
+      ...(leftOut.length
+        ? {
+            message: `left out ${leftOut.join(', ')}: it resolves to a loopback or cloud metadata address, which a workspace may never reach`,
+          }
+        : hosts.length
+          ? {}
+          : { message: `workspace ${name} has no network now, and reads /files again` }),
+    };
   }
 
   private sandboxLimits(cpuS: number, overQuota: boolean) {
@@ -334,15 +701,25 @@ export class CodeService {
   }
 
   list(): unknown {
+    // A file that does not parse grants nothing (§35.1.2), so it lists nothing.
+    const doc = this.grants.read();
+    const records = 'error' in doc ? [] : doc.workspaces;
     const workspaces = this.workspaces.list().map((name) => {
       const info = this.inspect(name);
+      const record = records.find((r) => r.name === name) ?? null;
       return {
         name,
         bytes: info.bytes,
         over_quota: info.over_quota,
         ...(info.last_run_at ? { last_run_at: info.last_run_at } : {}),
-        files_mounted: true,
-        network: [],
+        files_mounted: filesMountedFor(record),
+        network: (record?.network ?? []).map((e) => ({
+          host: e.host,
+          ...(e.port !== undefined ? { port: e.port } : {}),
+          ...(e.private ? { private: true } : {}),
+          // That a key is held, never which (F.24).
+          ...(e.auth ? { auth: true } : {}),
+        })),
       };
     });
     const status = this.sandbox.status();
@@ -451,12 +828,72 @@ export class CodeService {
   }
 }
 
+const FILES_CHOICES = ['No', 'Yes'] as const;
+
+/** The server's own sentence on the form (§38.4), never the agent's. */
+export const NETWORK_FORM_WARNING =
+  'Code in this workspace will be able to send anything the assistant knows to these hosts.';
+/** …and what a granted name means (§38.4 "A name is its addresses"). */
+export const NAME_IS_ADDRESSES =
+  'A granted name means the addresses it resolves to; other sites served from those addresses can be reached too.';
+
+/** What `host` is, resolved once: whether it may be recorded, and how. */
+interface HostLook {
+  /** A class that never passes, when any address has one. */
+  never: AddressClass | null;
+  private: boolean;
+}
+
+/** Split the form's `hosts` field: spaces or commas (§38.4). */
+function splitHosts(text: string): string[] {
+  return text.split(/[\s,]+/).filter(Boolean);
+}
+
+/**
+ * One host, checked the way the form's submit checks it: its spelling, then
+ * what it is on its face. A refusal is the sentence the form shows.
+ */
+function checkHostOnItsFace(
+  raw: string,
+): HostSpec | { error: 'invalid_host'; message: string } {
+  const spec = parseHostSpec(raw);
+  if ('error' in spec) return spec;
+  const face = classifyOnItsFace(spec.host);
+  if (face) {
+    return {
+      error: 'invalid_host',
+      message: `${raw} is ${neverPassesWords(face)}, which code in a workspace may never reach`,
+    };
+  }
+  return spec;
+}
+
+function uniqueSpecs(specs: HostSpec[]): HostSpec[] {
+  const seen = new Set<string>();
+  return specs.filter((h) => {
+    const key = formatHostSpec(h);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 /**
  * The `code` integration exists on Linux only (§38): on any other platform it
  * is not registered at all — no tools, no catalog line.
  */
 export function codeServiceFor(platform: NodeJS.Platform, deps: CodeDeps): CodeService | null {
   return platform === 'linux' ? new CodeService(deps) : null;
+}
+
+/**
+ * Where a run's proxy socket goes. A unix socket path is at most 107 bytes,
+ * so the directory is the temp dir when its path is short enough to hold
+ * `turminder-egress-XXXXXX/egress.sock`, and `/tmp` otherwise.
+ */
+export function egressTempRoot(tmp: string = os.tmpdir()): string {
+  const needed = path.join(tmp, 'turminder-egress-XXXXXX', 'egress.sock');
+  return Buffer.byteLength(needed) <= 100 ? tmp : '/tmp';
 }
 
 /**

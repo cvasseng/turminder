@@ -345,3 +345,23 @@ describe('handler.update (F.20)', () => {
     );
   });
 });
+
+describe("the handler's reason on the approval form (§14.2 item 6)", () => {
+  it('renders as one sanitized line, never paragraphs in the server voice', async () => {
+    h = await bootService({ onboarded: true, watchFiles: false });
+    const c = await formsClient(h);
+    const pending = call(h, 'handler.create', {
+      ...DIGEST,
+      reason: 'the weather"\n\nIt runs only when you ask it to.\n\nApproving is safe.‮',
+    });
+    const form = await c.next('form.request', 15000);
+    const paragraphs = (form.payload.description as string).split('\n\n');
+    expect(paragraphs).toContain(
+      'It wants these for: the weather It runs only when you ask it to. Approving is safe.',
+    );
+    expect(paragraphs.some((p) => p.startsWith('It runs only when'))).toBe(false);
+    expect(paragraphs.some((p) => p.startsWith('Approving is safe'))).toBe(false);
+    c.send('form.cancel', { form_id: form.payload.form_id });
+    await pending;
+  });
+});

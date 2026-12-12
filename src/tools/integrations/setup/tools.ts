@@ -675,20 +675,25 @@ export function setupTools(deps: SetupDeps): ToolDefinition[] {
         const asking = offered(matched);
 
         if (!asking.length) {
+          // A model told a workspace's network "needs granting" looks here
+          // first (F.9, seen live): both refusals point it at the form that
+          // actually grants one.
+          const codeHint = args.tools.some((t) => t.startsWith('code.'))
+            ? " A code workspace's network is not a tool grant — code.request_network {workspace, hosts} asks for it."
+            : '';
           // Nothing to ask for: either it is already reachable, or it does not
           // exist. Both are answers the agent should act on rather than retry.
           if (matched.already.length) {
             return {
               error: 'nothing_to_grant',
               already_granted: matched.already,
-              message: 'You can already call these. Try the call.',
+              message: `You can already call these. Try the call.${codeHint}`,
             };
           }
           return {
             error: 'unknown_tools',
             unmatched: matched.unmatched,
-            message:
-              'No tool in this process matches that. Check setup.list_integrations — you may need to connect or activate something first.',
+            message: `No tool in this process matches that. Check setup.list_integrations — you may need to connect or activate something first.${codeHint}`,
           };
         }
         if (!ctx.conversationId || !ctx.runId) {

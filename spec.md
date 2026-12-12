@@ -1831,6 +1831,18 @@ malware (§17.9).
    than supplying a name of its own (§24.4). A decision is only as good as
    the description it is made from, so the description belongs to the one
    party with nothing to gain from it.
+   Where a decision does show the authorised party's own words (an agent's
+   `reason`), they are shown as **one line**: whitespace collapsed,
+   quotation marks and control characters removed, cut at 200 characters,
+   and labelled as theirs — "quotation marks" meaning every character
+   Unicode classes as one, plus the primes and ditto marks that pass for
+   one (U+2032–2037, U+2057, U+02BA, U+02EE, U+05F4, U+3003, U+275B–2760,
+   U+2E5D, U+1F676–1F678), and "control
+   characters" including format characters and invisible fillers that are
+   not spaces (default-ignorable code points, U+115F, U+1160, U+2800,
+   U+3164, U+FFA0), which become spaces — so they cannot close their own quotation and
+   continue in the server's voice (review rendered a fake "On your
+   network: none" paragraph that way).
 
 ### 14.3 Daemon containment
 
@@ -1884,8 +1896,10 @@ sends.
    only inside the sandbox of §38.2 — one workspace, the file store
    read-only, no other part of the data dir, no network interface — and
    never outside it: where the sandbox cannot be built the tools refuse.
-   It has no network; per-workspace network grants are designed and not
-   yet built (plan, Phase 23).
+   Network is per workspace and per host, granted only by a form the human
+   submits (`config/workspaces.yaml`, carved out of `config.write`), and a
+   key for a granted host is added by the proxy, never handed to the code
+   (§38.5).
 
 ### 14.5 Embed containment (summary; §22.3–22.4 are normative)
 
@@ -7721,7 +7735,8 @@ audit of what the image carries (2026-12-10).
   (`pdftoppm`), `chromium` (Debian's build — §23.4: Google's prebuilt
   hangs on headless print), `fonts-dejavu-core`, `ca-certificates`,
   `tini`, and for the code sandbox (§38) `bubblewrap`, `python3`,
-  `ripgrep`, `jq` and `file`, with `--no-install-recommends` and the apt lists removed.
+  `ripgrep`, `jq`, `file` and `curl` (the first thing code with a network
+  grant reaches for; owner, 2026-12-12), with `--no-install-recommends` and the apt lists removed.
   `notify-send` is not installed: the bundled daemon is off on a server
   (`daemon.bundled` defaults false) and §23.1's honest degradation covers
   the rest.
@@ -8040,7 +8055,7 @@ The assistant can run shell commands and scripts — `grep` over the file
 store, a Python script over a CSV, a small program it wrote last week and
 keeps. It does so inside a sandbox that sees one folder of its own, the file
 store read-only, and nothing else of the data dir; the network is closed
-(opening named hosts for one workspace is designed and not yet built). Owner's request,
+until the user opens named hosts for one workspace. Owner's request,
 2026-12-11. The tools are App. F.24 (`code.*`).
 
 Everything here is Linux-only. On any other platform the `code` integration
@@ -8113,16 +8128,28 @@ bwrap --unshare-all --die-with-parent --new-session --clearenv
       <for each of /etc/ssl /etc/ca-certificates /etc/alternatives
        /etc/ld.so.cache that exists: --ro-bind <path> <path>>
       --dev /dev
+      --size <code_shm_mb in bytes> --tmpfs /dev/shm
+      --remount-ro /dev                    # bwrap's /dev is an uncapped tmpfs too; device nodes still work
       [--proc /proc]                      # only where the probe found it works
       --size <code_tmp_mb in bytes> --tmpfs /tmp
       --bind <data>/workspaces/<name> /work
       [--ro-bind <file store root> /files] # 38.4 decides
+      --remount-ro /                       # the root is bwrap's own tmpfs: uncapped RAM if left writable
       --chdir /work
       -- /bin/bash -c 'ulimit -c 0 -t "$1" -f "$2" -u "$3" -v "$4"; exec /bin/bash -c "$5"'
          _ <cpu s> <file blocks> <nproc> <memory kb> <command>
 ```
 
 - The command is an **argument**, never interpolated into the wrapper.
+- **Only `/work`, `/tmp` and `/dev/shm` hold files a run writes**, and the
+  last two are capped (`/dev/pts` is a devpts mount: ptys can be
+  allocated there, files cannot). The sandbox's root and its `/dev` are tmpfs mounts
+  bubblewrap makes, with no size limit of their own (measured: `/dev`
+  offered half the host's RAM); both are remounted read-only once the
+  binds are in place, so a run cannot fill memory by writing beside them.
+  Device nodes keep working on a read-only `/dev`. `/dev/shm` is a small
+  tmpfs of its own (`code_shm_mb`) because ordinary programs expect it —
+  Python's multiprocessing among them.
 - `bwrap` itself is started by absolute path with an **empty environment**:
   `--clearenv` empties the command's environment, but `bwrap`'s own process
   is the sandbox's pid 1, and where `/proc` is mounted its environment is
@@ -8172,7 +8199,9 @@ bwrap --unshare-all --die-with-parent --new-session --clearenv
    `code_file_max_mb` like any file a run writes). The **result** carries
    each stream capped at `code_output_max_chars`: the first third and the
    last two thirds, joined by a line `… [<n> chars omitted — the whole
-   output is in .run/stdout] …`, with `truncated: {stdout?: n, stderr?: n}`.
+   output is in .run/stdout: head, tail or rg it] …` (`.run/stderr` for
+   that stream; the hint sits where it is needed — seen live, a model
+   re-ran a command three times to read three short files), with `truncated: {stdout?: n, stderr?: n}`.
 5. Measure the workspace, release the lock.
 
 A non-zero exit code is a **result**, not an error: `exit_code` says it and
@@ -8187,6 +8216,168 @@ with the command's code; the container smoke check uses it (§36.5).
 copies one regular file (through `resolveWorkspacePath`, ≤
 `code_export_max_mb`) to a store path by the F.8 write rules, commit
 included. A run cannot write the store.
+
+### 38.4 Network: closed until granted, per workspace
+
+- **The sandbox never has a network interface** (`--unshare-all`). A
+  workspace with granted hosts gets a way to a proxy instead: the service
+  listens on a unix socket in a private temp directory (mode 0700), the
+  socket is bound into the sandbox at `/run/turminder/egress.sock`, the
+  service's own `node` binary at `/run/turminder/node`, and the sandbox's
+  command becomes that node running a forwarder (a constant script passed
+  with `-e`) that listens on `127.0.0.1:<code_egress_port>`, pipes each
+  connection to the socket, runs the wrapper of 38.2 as its child and exits
+  with its status. The environment gains `HTTP_PROXY`, `HTTPS_PROXY`,
+  `http_proxy`, `https_proxy` = `http://127.0.0.1:<code_egress_port>`.
+- **The proxy** (`src/code/egress.ts`, service-side — `net` owns sockets, so
+  the listener is created there and handed in) accepts `CONNECT host:port`
+  and absolute-form plain-HTTP requests, and for each:
+  1. the host (lower-cased) must equal a `host` of the workspace's grant,
+     and the port its `port` (default: 443 for `CONNECT`, 80 for plain);
+  2. the host is resolved once; **every** address must pass web-fetch's
+     private/metadata rule (`checkFetchUrl`'s address check) unless the
+     grant entry says `private: true`; metadata and loopback addresses
+     never pass, whatever the entry says (the service's own port is on
+     loopback);
+  3. the connection is made to the address that was checked.
+  A refusal by any of the three is answered `403` with the body
+  `turminder: <host> is not granted to workspace <name> —
+  code.request_network asks for it`, and the host is listed in the run's
+  `denied_hosts`. A granted host that does not resolve, or does not accept
+  the connection, is answered `502` (`turminder: <host> could not be
+  resolved` / `turminder: could not connect to <host>`) and is not a
+  denial: sending the model to ask for a grant it already holds would be
+  wrong advice.
+- **Grants** live in `config/workspaces.yaml` (G.15), carved out of
+  `config.write` with `mcp.yaml` and `grants.yaml` (§14.4, F.6). They are
+  written only by `code.request_network`: a §19 form whose text the server
+  writes (§14.2.6), with the D.5 field types that exist — a `text` field
+  `hosts` holding the **resulting** list (current hosts plus the requested
+  ones, separated by spaces or commas, editable; emptied, it closes the
+  network), and a `select` field `files` (*"Also let this workspace read my
+  files"*: `No` / `Yes`). The description carries the workspace, the
+  agent's `reason` labelled as its own words, any requested host that is
+  on a private address under *"on your network"*, and, in the server's
+  words: *"Code in this workspace will be able to send anything the
+  assistant knows to these hosts."* No wildcards.
+  - **Before the form:** the requested hosts are resolved once. One that
+    is or resolves to a metadata or loopback address is `{error:
+    "invalid_host"}` and no form opens.
+  - **At submit** (field rejections, the form stays open): a wildcard, a
+    URL, a bad port, an IP literal or name that is metadata or loopback on
+    its face.
+  - **After submit:** every submitted host is resolved once more; one with
+    any private address is recorded `private: true`; one that now resolves
+    to a metadata or loopback address is left out of the record and named
+    in the result's `message`. The proxy refuses such an address at
+    connect time whatever the record says, so the record is never the
+    only guard.
+  Revoking is the same form or editing the file; the file is re-read at
+  the start of every run (a run uses the grant as it was when it started),
+  and one that does not parse grants nothing and is never overwritten
+  (§35.1.2).
+- **What counts as which address** (the proxy's own check, on addresses).
+  An IPv6 address that carries an IPv4 one is judged as **both** and the
+  stricter answer wins: IPv4-mapped `::ffff:0:0/96`, IPv4-translated
+  `::ffff:0:0:0/96`, IPv4-compatible `::/96`, NAT64 `64:ff9b::/96`, and
+  6to4 `2002::/16`. The local-use NAT64 block `64:ff9b:1::/48` never
+  passes at all: where its IPv4 sits depends on a prefix length only the
+  gateway's operator knows, so no reading of it can be trusted (review: behind a NAT64 gateway
+  `64:ff9b::10.0.0.5` reaches a private host and read as public). **Never passes, whatever a grant
+  says:** loopback (`127.0.0.0/8`, `::1`, `0.0.0.0/8`, `::`); link-local
+  IPv4, all of `169.254.0.0/16` (the cloud metadata and container-credential
+  endpoints live there); whatever else `web.fetch`'s policy always refuses,
+  plus `fd00:ec2::254` and `100.100.100.200`; multicast (`224.0.0.0/4`,
+  `ff00::/8`) and broadcast. **Private** (needs `private: true`, shown
+  under *"on your network"*): `web.fetch`'s private set, plus IPv6
+  link-local `fe80::/10`, site-local `fec0::/10`, the shared range
+  `100.64.0.0/10` (a tailnet is here) and the benchmarking range
+  `198.18.0.0/15`. Everything else is public.
+- **A name is its addresses.** A tunnel to a granted `host:443` carries
+  whatever name the code puts inside it, so on shared hosting the boundary
+  is the address and port, not the name. The form says so: *"A granted name
+  means the addresses it resolves to; other sites served from those
+  addresses can be reached too."*
+- **One request, one connection.** On the plain-HTTP path the proxy
+  serves exactly one request per client connection and answers with
+  `Connection: close`. A client that sends anything after its one message
+  **loses the connection at once, its first answer included**: the HTTP
+  parser has by then looked at no more than one read past that message
+  (a few tens of kilobytes), nothing of it starts work, and nothing of it
+  is kept — holding the surplus until the first answer finished cost about
+  5 MB a connection, and two flooding runs took the service to its heap
+  limit (review, reproduced twice). A well-behaved client never sends a
+  second message on a connection that answered `Connection: close`. A client
+  that sends a complete request and then closes only its sending side (as
+  `nc -N` does) is still answered. A request whose body is cut short, or a
+  `CONNECT` whose client closes before the tunnel is up, is a client that
+  left: its work is aborted. The two cannot always be told apart — a
+  complete request followed by a full close looks like the first, and a
+  half-closed tunnel to an idle server looks open — so such a connection
+  keeps its slot until its connect times out, the server answers or
+  closes, or the run ends; the cap bounds how many. A
+  client can pipeline thousands of requests down one connection, and each
+  used to start its own lookup and upstream connection under a single
+  slot (review: 25,000 open handles in the service from one script). With
+  this rule a request is a connection is a slot, and the cap below is the
+  whole bound. Tunnels (`CONNECT`) are one connection each already.
+- **The proxy does not trust either side.** It lives in the service
+  process and talks to model-written code on one side and arbitrary
+  servers on the other, so nothing either sends may take the service down
+  or reach the model unbounded: an upstream answer the proxy cannot relay
+  (a final status outside 200–599, malformed framing) becomes `502
+  turminder: <host> failed`, never an exception; a request body is
+  re-framed toward the upstream, never piped unframed, so a body cannot
+  carry a second request — the proxy writes the framing headers itself
+  (`Content-Length` or `Transfer-Encoding: chunked`) and nothing the client
+  sends, a `Connection` header naming them included, can remove or alter
+  them or `Host`; at most
+  `code_egress_max_connections` connections are open per run (more are
+  closed at once), and **a slot is held for as long as anything is being
+  done on that connection's behalf** — a lookup or an upstream connect
+  still in flight after the client went away is aborted, or keeps its
+  slot until it ends, so closing and reconnecting cannot start unbounded
+  work (review: 8,000 pending connects outlived a 15-second run). Each
+  host is resolved once per run and the answer reused; at most
+  `code_egress_max_lookups` lookups are in flight per run. Everything a
+  run started is destroyed when the run ends and a connection that has not sent its request head
+  within `code_egress_header_timeout_s` is closed; `denied_hosts` holds
+  only strings that are well-formed hosts, at most
+  `code_denied_hosts_max` of them with the rest counted in
+  `denied_more`, and `egress` at most `code_egress_hosts_max` rows.
+- **No grant, no proxy.** A workspace without a granted host gets no
+  forwarder and no proxy variables: code there sees a failed name lookup,
+  not a 403, and the `running-code` skill says that this is what "no
+  network" looks like and that `code.request_network` is the way to ask.
+  The 403 is what a workspace *with* a grant gets for a host outside it.
+- **Files or network.** `/files` is mounted when the workspace has no
+  granted host, or when its grant says `files: true` (the checkbox). This
+  stops a run from shipping the store out wholesale. It does **not** stop
+  the assistant from pasting something it read into a network workspace's
+  code — the host list the user approved is the boundary, which is why the
+  form says what it says.
+- Each run's egress is reported in its result as `egress: [{host,
+  requests, bytes_out, bytes_in}]` (F.24), which the call's `tool_call`
+  trace keeps like any result. No trace kind of its own: a tool call is a
+  tool call. Never a header value, never a body.
+
+### 38.5 A key for a granted host
+
+An authenticated API needs a key the code must not see (§27).
+`code.request_network`'s `auth` names hosts that need one; the form gains a
+secret field per such host (blank keeps the key already stored), stored as
+`CODE_<WORKSPACE>_<HOST>` (upper-cased, every non-alphanumeric → `_`), and
+the grant entry records `auth: {header, value}` with `value` a
+`${secret:…}` reference behind an optional literal prefix.
+
+The proxy injects it without decrypting anything: a **plain-HTTP**
+absolute-form request to a host that has `auth` is sent upstream over
+**TLS** (port 443 unless the entry names one) with the header set,
+replacing any the code sent; redirects are returned, not followed. A
+`CONNECT` to the same host is still allowed and carries no key. So code
+calls `http://<host>/…` and the key is added on the way out; the result's
+`note` says exactly that for each such host. The key is never in the
+sandbox's environment, files or output.
 
 ### 38.6 In a container
 
@@ -8329,13 +8520,16 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `code.timeout_s` / `code_timeout_max_s` | 60s / 100s | §38.2 — a run's wall clock and CPU seconds; `timeout_s` on the call may raise it to the max, which sits under the 120 s every bundled tool call is given (a longer run would be cut off as `stopped`, not `timeout`); a configured value above the max is used as the max |
 | `code.memory_mb` | 2048 | §38.2 — address space (`ulimit -v`) |
 | `code.workspace_max_mb` | 512 | §38.1 — above it runs cannot write |
-| `code_file_max_mb` / `code_nproc` / `code_tmp_mb` | 256 / 256 / 256 | §38.2 — one file, processes, the `/tmp` tmpfs |
+| `code_file_max_mb` / `code_nproc` / `code_tmp_mb` / `code_shm_mb` | 256 / 256 / 256 / 64 | §38.2 — one file, processes, the `/tmp` tmpfs, the `/dev/shm` tmpfs |
 | `code_output_max_chars` | 1,500 per stream | §38.3 — first third + last two thirds; small so a whole result fits `tool_result_max_chars` (§20.3) — the complete output is in `.run/`, which is what `head`, `tail` and `rg` are for |
 | `code_files_arg_max_kb` / `code_files_max_keys` / `code_files_key_max_chars` | 256 KB of content in total / 100 keys / 1024 chars a key | §38.3 — the `files` a call writes before running; the key limits keep a call from stalling the service on thousands of paths |
 | `code_max_concurrent` | 2 | §38.3 — runs at once, across workspaces |
 | `code_max_workspaces` | 50 | §38.1 — workspaces that may exist; the bound on what the sandbox can hold on disk is this times `code.workspace_max_mb`, plus what one run can write before its quota is next measured |
 | `code_workspace_max_entries` | 100,000 | §38.1 — files and directories counted before a workspace is called over quota |
 | `code_export_max_mb` | 20 | §38.3 — one `code.export` |
+| `code_egress_port` / `code_egress_connect_timeout_s` | 3128 / 10s | §38.4 — the forwarder's loopback port; one upstream connect |
+| `code_egress_max_connections` / `code_egress_header_timeout_s` / `code_egress_max_lookups` | 64 / 10s / 2 | §38.4 — connections open at once per run; time to send a request head; name lookups in flight per run (below the four threads the system resolver shares with file and crypto work) |
+| `code_denied_hosts_max` / `code_egress_hosts_max` | 10 / 20 | §38.4 — hosts listed in a result's `denied_hosts` and `egress` |
 | Secret value cap (`secret_value_max_kb`) | 64 KB per value (JSON blobs welcome) | §27.1 |
 | Capture content cap (`capture_max_chars`) | 100,000 chars | §29.3 |
 | Capture field cap (`capture_field_max_chars`) | 4000 chars per matcher field | §29.3 |
@@ -9155,8 +9349,9 @@ itself during the §11.3 confirmation round-trip. No model ever requests one.
 denied) under `config/`, `handlers/`, or `skills/`. Anything else —
 including `memory/` (that's the memory agent's), `files/` (that's the files
 integration's), `secrets/`, `events.db` — is rejected by the integration
-regardless of grants. Within `config/`, four files are additionally carved
-out and rejected: **`config/mcp.yaml`** (MCP installs go only through the
+regardless of grants. Within `config/`, five files are additionally carved
+out and rejected: **`config/workspaces.yaml`** (a workspace's network is
+granted only by `code.request_network`'s form, §38.4), **`config/mcp.yaml`** (MCP installs go only through the
 form flow, §14.4.1), **`config/integrations.yaml`** (written only by the
 activation flows, §19.6), **`config/grants.yaml`** (written only by
 `setup.request_access`, §19.4), and **`config/channels.yaml`** (device tokens
@@ -9322,7 +9517,7 @@ nothing is close enough to be worth suggesting.
 | tool | tier | args | returns |
 |---|---|---|---|
 | `setup.form` | se | `{template?: "mcp_stdio"\|"mcp_http" (§19.6: `sign_in` "a browser sign-in (OAuth)", optional `oauth_client_id`/`oauth_client_secret` → G.5 `auth`; a `needs_auth` connect keeps the entry and its effect is `{installed: true, connected: false, needs_auth: true, auth_url, redirect_uri, granted: false, next_step}`)\|"model_endpoint" (§10.2: asks **which model** — a select over the endpoint's own `/models` listing, free text when it has none — and probes that one; never list position)\|"speech_endpoint" (§10.9: kind `stt`\|`tts`, url, key, model, voice — probed before anything is written), title: string, embed_id?: string (render that embed in the form as a preview, App. D.5), fields?: [FieldSpec] (generic form when no template — the fields *are* the form; with a template, entries override prefills by name, and a name the template does not have is refused rather than appended, K5)}` | `{submitted: true, values: {…non-secret…}, secrets: {field: "${secret:KEY}"}, effect?: {…template outcome, e.g. mcp: {connected, tools: […]}}, attempts?: int (only when > 1: a fixable effect failure re-presented the same form, prefilled, up to 3 times total — §19.3 K3)}` — submitted with no `template`, the same shape instead carries `note` (these values were written nowhere, K5) and never `effect` or `attempts`; or `{submitted: false, reason: "cancelled"\|"timeout"\|"no_channel"\|"abandoned"}`, or `{submitted: false, reason: "no_form_surface", message}` (§19.1); `{error: "form_pending", form_id, message}` when this run already has a form on screen — no second frame is sent (§19.3); `{error: "unknown_field", fields: [names]}` when a template override names a field the template does not have (K5); `{error: "unknown_template", available: [names], message}`; `{error: "invalid_arguments", message}` for a form with no template and no fields; `{error: "no_conversation"\|"no_run"}`. A template's `effect` that failed carries `error` and `message` inside it: `{installed: false, connected: false, error: "connection_failed", message}` (the entry was rolled back), `{installed: true, connected: false, error: "tool_layer_not_ready", message}` (the entry was written and kept), `error: "invalid_server"\|"bad_kind"\|"probe_failed"\|"unreachable"\|"effect_failed"` each with `message`; the tool's own `effect` is null for all of them except the kept entry (§35.4.3). Awaits a human (App. A): the transport waits `form_timeout_s` + the tool budget across every attempt, and an abandoned call closes whichever form is open and skips its effect (§19.1) |
-| `setup.request_access` | se | `{tools: [string] (names or globs), reason: string, description?: string}` | `{granted: true, level: "tools"\|"confirm", patterns: [...], tools: [...]}` or `{granted: false, reason}`; `{error: "nothing_to_grant"\|"unknown_tools"\|"grants_unreadable", message}` (§19.4, §35.1.2). Patterns resolve by §35.2.1, so `["<server>.*"]` names a server's tools; one record per concrete tool is written with its `source`; tools already covered at the other level are offered for a level change rather than refused (§35.2.4) |
+| `setup.request_access` | se | `{tools: [string] (names or globs), reason: string, description?: string}` | `{granted: true, level: "tools"\|"confirm", patterns: [...], tools: [...]}` or `{granted: false, reason}`; `{error: "nothing_to_grant"\|"unknown_tools"\|"grants_unreadable", message}` (§19.4, §35.1.2). When the request names the code sandbox (`code.*`, or an unknown name beginning `code.`) the `message` of either error ends: *"A code workspace's network is not a tool grant — code.request_network {workspace, hosts} asks for it."* (seen live: a model asked here for `code.run.network`.) Patterns resolve by §35.2.1, so `["<server>.*"]` names a server's tools; one record per concrete tool is written with its `source`; tools already covered at the other level are offered for a level change rather than refused (§35.2.4) |
 | `setup.list_integrations` | ro | `{}` | `{integrations: [{name, description, activation, active: bool, provides, settings?: [dotted keys] (only when the manifest declares any, §19.6)}], mcp_servers: [{name, transport, connected: bool, tools: [...], granted: [...], error?, next_retry_at?, needs_auth?: true, refused_tools?: [{name, reason: "shadows_builtin"\|"reserved_name"\|"duplicate_name"}] (only when non-empty, §35.2.2)}], ungranted_tools: [...], stale_model_tags?: [{endpoint, model, probed_model}]}` (§19.6) — `connected` and `granted` are different questions (§19.4). `stale_model_tags` rides along **only when non-empty** (§10.2): an endpoint whose `caps` were measured against a model it no longer names, which is the state that makes the assistant report a capability the model actually has as missing — `setup.reprobe` is the answer. `connected` means the transport is **alive** (§11.6), never that a config entry exists; a dropped server reports `false` with the error that took it down and `next_retry_at`, the ISO time of its next automatic reconnect (App. A `mcp_reconnect_backoff`) — its tools stay listed (§11.6), so "down" has to say "and it will be tried again" or it reads as "gone". `needs_auth: true` is the other kind of down (§11.6): waiting on a person to sign in, never retried, answered by `setup.activate` |
 | `setup.activate` | se | `{integration: string, prefill?: {name: value}}` | activation-form round-trip (§19.6; for `google-calendar` the form carries `account`, and `rename_default` while the only account is `default`, so one integration holds several Google accounts; its outcomes include `{activated: false, error: "account_required", accounts: [names], message}` and `{activated: false, error: "invalid_account", message}`, both before any sign-in starts); returns the activation outcome, or `{pending: true, auth_url}` for `oauth` integrations, or `{submitted: false, …}`; `{error: "unknown_field", fields: [names]}` when `prefill` names a field the manifest does not have (K5). `integration` may instead name an `mcp.yaml` server with `auth: {type: oauth}` (§19.6): no link out → `{pending: true, integration, auth_url, redirect_uri, message}` (not suspended), or — a refresh still working — `{activated: true, integration, tools, granted: false, next_step}`; a link already out → the paste-back form (D.5 `oauth_paste`), returning `{activated: true, …}` as above when the pasted address or the callback completes it, `{activated: false, integration, error, message}` when the exchange fails, or `{submitted: false, reason, integration, auth_url, message}` (the link still works). `{error: "not_oauth"}` for a server that does not sign in with a browser, `{error: "already_active"}` for one that is connected. `{error: "unknown_integration", available: [names], message}` for a name that is neither; `{submitted: true, integration, error: "effect_failed", message}` when the activation effect threw. A sign-in asked for a server whose name is reserved (§35.2.3) is refused `{error: "invalid_server", message}` before any link is minted Also `{error: "always_on", message}` for a core facility that has nothing to activate, and `{error: "no_conversation", message}` when there is no chat to render its form in |
 | `setup.deactivate` | se | `{integration: string, account?: string (google-calendar only, §19.6)}` | `{integration, deactivated: true, secrets_retained: true, message}` — secrets retained (§19.6); with `account`: `{integration, account, removed: true, deactivated: bool (true when it was the last), secrets_retained: true, message}`, `{error: "unknown_account", accounts: [names], message}`, `{error: "accounts_not_supported", message}` for any other integration; `{error: "unknown_integration", available: [names], message}`, `{error: "always_on", message}` for a core facility, `{integration, deactivated: false, error: "not_active", message}`, `{error: "effect_failed", message}` |
@@ -9669,9 +9864,10 @@ the skill loader, so it exists whether or not any skill does.
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `code.run` | se | `{workspace: string, command: string (run by bash in /work), files?: {<relative path>: string} (written into the workspace first), stdin?: string, timeout_s?: int=60 (≤ 100)}` | `{workspace, created?: true, exit_code: int, stdout, stderr, truncated?: {stdout?: int, stderr?: int} (chars omitted; the whole streams are in `.run/`), duration_ms, files_mounted: bool, network: [hosts], denied_hosts?: [hosts], egress?: [{host, requests, bytes_out, bytes_in}] (only when a host was reached, §38.4), over_quota?: true, note?}` — a non-zero `exit_code` is a result. `{error: "sandbox_unavailable", reason: "bwrap_missing"\|"bwrap_too_old"\|"namespaces_denied", message}`, `{error: "invalid_workspace", message}` (the name rule, or something that is not a directory holds the name — checked before `files` is looked at), `{error: "invalid_path", path, message}` (a `files` key that is absolute, leaves the workspace, crosses a symlink, or is longer than the filesystem takes), `{error: "too_large", max_kb, message}` (content over the cap, too many keys, or a key too long), `{error: "too_many_workspaces", max, message}` (a new name past `code_max_workspaces`), `{error: "busy", message}`, `{error: "timeout", timeout_s, stdout, stderr, message}`, `{error: "stopped", message}` |
+| `code.run` | se | `{workspace: string, command: string (run by bash in /work), files?: {<relative path>: string} (written into the workspace first), stdin?: string, timeout_s?: int=60 (≤ 100)}` | `{workspace, created?: true, exit_code: int, stdout, stderr, truncated?: {stdout?: int, stderr?: int} (chars omitted; the whole streams are in `.run/`), duration_ms, files_mounted: bool, network: [hosts], denied_hosts?: [hosts], denied_more?: int, egress?: [{host, requests, bytes_out, bytes_in}] (only when a host was reached, §38.4), over_quota?: true, note?}` — a non-zero `exit_code` is a result. `{error: "sandbox_unavailable", reason: "bwrap_missing"\|"bwrap_too_old"\|"namespaces_denied", message}`, `{error: "invalid_workspace", message}` (the name rule, or something that is not a directory holds the name — checked before `files` is looked at), `{error: "invalid_path", path, message}` (a `files` key that is absolute, leaves the workspace, crosses a symlink, or is longer than the filesystem takes), `{error: "too_large", max_kb, message}` (content over the cap, too many keys, or a key too long), `{error: "proxy_unavailable", message}` (a granted workspace whose proxy socket could not be opened; nothing ran), `{error: "too_many_workspaces", max, message}` (a new name past `code_max_workspaces`), `{error: "busy", message}`, `{error: "timeout", timeout_s, stdout, stderr, message}`, `{error: "stopped", message}` |
 | `code.list` | ro | `{}` | `{available: bool, reason?, message?, workspaces: [{name, bytes, over_quota: bool, last_run_at?, files_mounted: bool, network: [{host, port?, private?: true, auth?: true}]}]}` — `auth: true` says a key is held, never which |
 | `code.export` | se | `{workspace: string, path: string (in the workspace), to: string (file-store path, §18), message: string}` | the F.8 write result `{path, committed, action: "created"\|"overwritten"}`; `{error: "invalid_workspace"\|"busy"\|"invalid_path"\|"not_found"\|"not_a_file"\|"too_large", message}`, plus F.8's own path errors for `to` |
+| `code.request_network` | se | `{workspace: string, hosts: [string] (`host` or `host:port`), files?: bool, auth?: [{host: string, header?: string="Authorization", prefix?: string="Bearer "}], reason: string}` | form round-trip (§38.4–38.5): `{granted: true, workspace, hosts: [...], files_mounted: bool, keys: [hosts that hold one]}` — the lists are what the human **submitted**, which may differ from what was asked — or `{granted: false, reason}`; `{error: "invalid_workspace"\|"invalid_host"\|"workspaces_unreadable"\|"no_conversation", message}` (`invalid_host`: a wildcard, a URL, a metadata address; `workspaces_unreadable`: the file exists and does not parse, §35.1.2). Declares `awaitsHuman`; an abandoned form writes nothing |
 
 `code.*` exists on Linux only (§38). Every tool returns
 `sandbox_unavailable` where the probe failed, `code.list` included (as
@@ -10117,6 +10313,32 @@ Returned verbatim as the result of `project.load` — write it for the
 assistant arriving cold.
 ```
 
+### G.15 `config/workspaces.yaml` (§38.4)
+
+```yaml
+workspaces:
+  - name: weather
+    files: false                 # /files mounted beside the network — the form's checkbox
+    granted_at: 2026-12-11T…Z
+    reason: fetch the forecast it charts   # the agent's own words
+    network:
+      - host: api.example.com    # exact, lower-case; no wildcards
+      - host: nas.lan
+        port: 8443               # default 443 (CONNECT) / 80 (plain)
+        private: true            # set by the form when the host is on a private address
+      - host: api.example.org
+        auth:                    # §38.5 — added by the proxy, never seen by the code
+          header: Authorization
+          value: Bearer ${secret:CODE_WEATHER_API_EXAMPLE_ORG}
+```
+
+Written only by `code.request_network`; carved out of `config.write`
+(F.6). A workspace with no record has no network and reads `/files`. One
+record per workspace: a submitted form replaces it, and an emptied host
+list removes it (the stored keys are retained, as §19.6 retains an
+integration's). A file that does not parse grants nothing and is never
+overwritten (§35.1.2). It is read at the start of every run.
+
 ## Appendix H — Prompt architecture
 
 ### H.1 Assembly order (all agent kinds)
@@ -10370,8 +10592,8 @@ System binaries are governed by the §23.1 systool registry, not this
 table: entries are `chromium` (PDF print), `notify-send` (desktop
 notifications), `gpg` (§27.1 secret-store backend), and `pdftoppm`
 (§34.4, rasterising a PDF for a printer that cannot read one), and `bwrap`
-(§38.2, the code sandbox; with it the image's `python3`, `ripgrep`, `jq`
-and `file`, which are what runs *inside* the sandbox and are called by
+(§38.2, the code sandbox; with it the image's `python3`, `ripgrep`, `jq`,
+`file` and `curl`, which are what runs *inside* the sandbox and are called by
 nothing in `src/`) — all optional,
 probed, degrading honestly (with the §27.1 exception: a *pinned* gpg
 backend whose binary vanishes is a startup failure, never a downgrade).

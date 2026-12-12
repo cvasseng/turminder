@@ -253,7 +253,17 @@ describe('the rule that outlived the history', () => {
       path.join('src', 'tools', 'integrations', 'code.ts'),
     ];
     for (const rel of files) {
-      const text = fs.readFileSync(path.join(root, rel), 'utf8');
+      let text = fs.readFileSync(path.join(root, rel), 'utf8');
+      // The forwarder (§38.4) is a script that runs *inside* the sandbox, as
+      // the sandbox's own command: its spawn is the wrapper's, in there. It is
+      // cut out here, whole, and pinned below to the one place it may go.
+      if (rel === path.join('src', 'code', 'egress.ts')) {
+        const start = text.indexOf('export const FORWARDER_SCRIPT = [');
+        const end = text.indexOf("].join('\\n');", start);
+        expect(start, 'the forwarder constant').toBeGreaterThan(-1);
+        expect(end, 'the forwarder constant').toBeGreaterThan(start);
+        text = text.slice(0, start) + text.slice(end);
+      }
       // The only process module use is in the sandbox, which spawns the probed
       // bwrap and nothing else.
       if (rel !== path.join('src', 'code', 'sandbox.ts')) {
@@ -263,12 +273,24 @@ describe('the rule that outlived the history', () => {
       expect(text, rel).not.toMatch(/\bexec(File)?(Sync)?\(/);
       expect(text, rel).not.toMatch(/['"`]git['"`]|GitRepo|history\.js|--git-dir|GIT_DIR/);
       // The one git the code module touches is the data repo's own, to commit
-      // its ignore file (§38.1) — never over a workspace.
+      // its ignore file (§38.1) and the network grants file the form writes
+      // (§38.4, G.15) — never over a workspace.
       for (const m of text.matchAll(/\.git\.commit\(([^)]*)\)/g)) {
-        expect(m[1], rel).toMatch(/\['\.gitignore'\]$/);
+        expect(m[1], rel).toMatch(/\['\.gitignore'\]$|\[WORKSPACES_FILE\]$/);
       }
     }
+    // The forwarder goes into a sandbox's argv after its bound-in node, and
+    // nowhere else: no module but the argument builder names it.
+    expect(
+      files.filter((rel) =>
+        fs.readFileSync(path.join(root, rel), 'utf8').includes('FORWARDER_SCRIPT'),
+      ),
+    ).toEqual([path.join('src', 'code', 'egress.ts'), path.join('src', 'code', 'sandbox.ts')]);
     const sandbox = fs.readFileSync(path.join(root, 'src', 'code', 'sandbox.ts'), 'utf8');
+    expect(sandbox).toMatch(/args\.push\(SANDBOX_NODE, '-e', FORWARDER_SCRIPT, '--'\)/);
+    expect(fs.readFileSync(path.join(root, 'src', 'code', 'grants.ts'), 'utf8')).toMatch(
+      /WORKSPACES_FILE = 'config\/workspaces\.yaml'/,
+    );
     // Both spawns take the command the probe resolved for bwrap.
     expect(sandbox.match(/\bspawn(Sync)?\(/g)).toHaveLength(2);
     expect(sandbox).toMatch(/spawnSync\(command, args/);

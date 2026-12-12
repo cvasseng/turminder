@@ -65,6 +65,7 @@ const base = (layout: HostLayout, over: Partial<SandboxInput> = {}): SandboxInpu
   layout,
   proc: true,
   tmpBytes: 268435456,
+  shmBytes: 67108864,
   filesRoot: '/data/files',
   limits: { cpuS: 60, fileBlocks: 262144, nproc: 256, memoryKb: 2097152 },
   command: 'echo hi',
@@ -101,10 +102,13 @@ describe('buildBwrapArgs is §38.2, exactly', () => {
       '--ro-bind', '/etc/ca-certificates', '/etc/ca-certificates',
       '--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache',
       '--dev', '/dev',
+      '--size', '67108864', '--tmpfs', '/dev/shm',
+      '--remount-ro', '/dev',
       '--proc', '/proc',
       '--size', '268435456', '--tmpfs', '/tmp',
       '--bind', '/data/workspaces/budget', '/work',
       '--ro-bind', '/data/files', '/files',
+      '--remount-ro', '/',
       '--chdir', '/work',
       '--', '/bin/bash', '-c', 'ulimit -c 0 -t "$1" -f "$2" -u "$3" -v "$4"; exec /bin/bash -c "$5"',
       '_', '60', '262144', '256', '2097152', 'echo hi',
@@ -145,8 +149,11 @@ describe('buildBwrapArgs is §38.2, exactly', () => {
       '--ro-bind', '/etc/alternatives', '/etc/alternatives',
       '--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache',
       '--dev', '/dev',
+      '--size', '67108864', '--tmpfs', '/dev/shm',
+      '--remount-ro', '/dev',
       '--size', '268435456', '--tmpfs', '/tmp',
       '--bind', '/data/workspaces/budget', '/work',
+      '--remount-ro', '/',
       '--chdir', '/work',
       '--', '/bin/bash', '-c', 'ulimit -c 0 -t "$1" -f "$2" -u "$3" -v "$4"; exec /bin/bash -c "$5"',
       '_', '60', '262144', '256', '2097152', 'echo hi',
@@ -253,7 +260,7 @@ describe('StreamCapture', () => {
     const omitted = all.length - 12_000;
     expect(r.omitted).toBe(omitted);
     expect(r.text).toBe(
-      `${all.slice(0, 4000)}\n… [${omitted} chars omitted — the whole output is in .run/stdout] …\n${all.slice(-8000)}`,
+      `${all.slice(0, 4000)}\n… [${omitted} chars omitted — the whole output is in .run/stdout: head, tail or rg it] …\n${all.slice(-8000)}`,
     );
   });
 });
