@@ -22,6 +22,15 @@
    Creating or changing an event asks which account when there are several.
    `turminder auth google --account <name>` signs one in from the terminal.
 
+ * On a model with a large context window the assistant keeps more of what
+   its tools return. The limits on a tool result, on documents it reads and
+   on sandbox output now scale with the window (on a 192k window: about
+   23,000, 117,000 and 11,000 characters, where they were 4,000, 20,000 and
+   1,500), and results already in a run are only dropped to save space once
+   half the window is used. An install whose window is unknown behaves as
+   before; `tool_result_max_chars` or `elide_threshold_chars` set by hand is
+   used exactly as set. A sandbox run's result is never cut off mid-way.
+
  * A code workspace can be given network access to named hosts. The assistant
    asks with `code.request_network`; a form shows the host list for you to
    edit and approve, and whether that workspace may still read your files.
