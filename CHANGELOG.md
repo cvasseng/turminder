@@ -22,6 +22,19 @@
    Creating or changing an event asks which account when there are several.
    `turminder auth google --account <name>` signs one in from the terminal.
 
+ * The web tools (fetch, query, download, search) are harder to turn against
+   your own network. They used to judge only how the first address was
+   written and let redirects through unchecked; now the host is looked up,
+   every address it resolves to is judged, the connection goes to the address
+   that was checked, and each redirect is checked again (at most five).
+   Cloud metadata and link-local addresses are refused whatever the settings;
+   the machine itself and your LAN stay governed by
+   `web.fetch_allow_private_hosts`. A page is read up to 8 MB after
+   decompression, so a compressed bomb costs megabytes; a search service that
+   answers with something else says so plainly. Failures are plain sentences
+   ("no answer from example.com within 20 s", "the server's certificate is
+   not valid for example.com").
+
  * On a model with a large context window the assistant keeps more of what
    its tools return. The limits on a tool result, on documents it reads and
    on sandbox output now scale with the window (on a 192k window: about
