@@ -22,6 +22,15 @@
    Creating or changing an event asks which account when there are several.
    `turminder auth google --account <name>` signs one in from the terminal.
 
+ * The assistant can take a screenshot of a web page (`web.screenshot`) and
+   save it as a PNG in your files. It asks every time, showing the address
+   with its port and whether the page is on the public internet or on your
+   network, and the approval covers only what it showed. The page is rendered
+   in a throwaway browser profile whose every request goes through a proxy:
+   the page you asked for is allowed, anything else it loads must be public,
+   and the machine itself is never reachable. One capture at a time, at most
+   20 megapixels and 20 MB. Pages with a self-signed certificate fail.
+
  * The web tools (fetch, query, download, search) are harder to turn against
    your own network. They used to judge only how the first address was
    written and let redirects through unchecked; now the host is looked up,

@@ -73,7 +73,7 @@ server](docs/running.md#running-in-a-container).
 - Schedules that know the laptop was shut: a late reminder still arrives, a stale digest does not.
 - A notification nobody was there to see waits under "While you were away" instead of expiring.
 - Watchers that poll in plain code and wake the model only when the answer changes.
-- Asana, Google Calendar, weather, web search, page fetch and file download built in, anything else over MCP.
+- Asana, Google Calendar, weather, web search, page fetch, page screenshots and file download built in, anything else over MCP.
 - Runs shell commands and scripts in a sandbox (Linux): one workspace of its own, your files read-only, no secrets, no network.
 - An MCP server that drops is reported as down and reconnected on the next call, with no restart.
 - MCP servers that sign in through the browser connect with a link you approve.
