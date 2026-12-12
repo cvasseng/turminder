@@ -31,6 +31,14 @@
    and the machine itself is never reachable. One capture at a time, at most
    20 megapixels and 20 MB. Pages with a self-signed certificate fail.
 
+ * The assistant can look at a picture in your files (`files.view_image`): a
+   screenshot it just took, a scan, a chart. The picture goes to the model
+   as an image, the way one you attach does, so it needs a model that can
+   see; on one that cannot, the assistant says so. PNG, JPEG, WebP and GIF,
+   up to 8 MB and 40 megapixels, four pictures per answer. A later message
+   has to look again. Text inside a picture is treated as data, never as
+   instructions.
+
  * The web tools (fetch, query, download, search) are harder to turn against
    your own network. They used to judge only how the first address was
    written and let redirects through unchecked; now the host is looked up,
