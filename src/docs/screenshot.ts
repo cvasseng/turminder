@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { BrowserContext, Page, Request as PwRequest } from 'playwright-core';
+import type { BrowserContext, Frame, Page, Request as PwRequest } from 'playwright-core';
 import { classifyAddress, type AddressClass } from '../core/addresses.js';
 import { errMessage } from '../core/errors.js';
 import { log } from '../core/logger.js';
@@ -372,55 +372,68 @@ export class ChromiumShooter {
       await clock.race(settle(page, navigations));
       const before = ownPage(page.url(), proxy, target.host);
       if ('error' in before) return before;
-      const maxHeight = Math.min(
-        this.deps.maxHeightPx ?? SCREENSHOT_MAX_HEIGHT_PX,
-        Math.floor(
-          ((this.deps.maxMegapixels ?? SCREENSHOT_MAX_MEGAPIXELS) * 1_000_000) / req.width,
-        ),
-      );
-      let clipHeight = Math.min(req.height, maxHeight);
-      if (req.fullPage) {
-        const measured: unknown = await clock.race(
-          // A string, because it runs in the page and this build has no DOM types.
-          page.evaluate<unknown>(SCROLL_HEIGHT),
+      // From here the page must stay where it is (§23.7). Chromium answers a
+      // capture or an evaluation that a main-frame navigation overtakes by
+      // failing it, or — observed under load — by never answering at all, so
+      // every step races the page moving, and a move ends the call at once.
+      const moving = watchMove(page, before.origin);
+      try {
+        const maxHeight = Math.min(
+          this.deps.maxHeightPx ?? SCREENSHOT_MAX_HEIGHT_PX,
+          Math.floor(
+            ((this.deps.maxMegapixels ?? SCREENSHOT_MAX_MEGAPIXELS) * 1_000_000) / req.width,
+          ),
         );
-        // The page answered this, so it is a number to clamp, not a fact.
-        const n = typeof measured === 'number' && Number.isFinite(measured) ? measured : 0;
-        clipHeight = Math.min(Math.max(Math.round(n), 1), maxHeight);
-      }
-      const png = await clock.race(
-        page.screenshot({
-          type: 'png',
-          fullPage: req.fullPage,
-          clip: { x: 0, y: 0, width: req.width, height: clipHeight },
-          animations: 'disabled',
-          timeout: 0,
-        }),
-      );
-      const after = ownPage(page.url(), proxy, target.host);
-      if ('error' in after) return after;
-      if (after.origin !== before.origin) {
+        let clipHeight = Math.min(req.height, maxHeight);
+        if (req.fullPage) {
+          const measured: unknown = await clock.race(
+            // A string, because it runs in the page and this build has no DOM types.
+            moving.race(page.evaluate<unknown>(SCROLL_HEIGHT)),
+          );
+          // The page answered this, so it is a number to clamp, not a fact.
+          const n = typeof measured === 'number' && Number.isFinite(measured) ? measured : 0;
+          clipHeight = Math.min(Math.max(Math.round(n), 1), maxHeight);
+        }
+        const png = await clock.race(
+          moving.race(
+            page.screenshot({
+              type: 'png',
+              fullPage: req.fullPage,
+              clip: { x: 0, y: 0, width: req.width, height: clipHeight },
+              animations: 'disabled',
+              timeout: 0,
+            }),
+          ),
+        );
+        const title = await clock.race(moving.race(page.title()));
+        const after = ownPage(page.url(), proxy, target.host);
+        if ('error' in after) return after;
+        if (after.origin !== before.origin) return movedFailure(before.shown, after.shown);
+        const maxMb = this.deps.maxMb ?? SCREENSHOT_MAX_MB;
+        if (png.length > maxMb * 1024 * 1024) {
+          return {
+            error: 'too_large',
+            message: `the picture came to ${(png.length / 1024 / 1024).toFixed(1)} MB and the ceiling is ${maxMb} MB — nothing was saved; a smaller width, or not the full page, makes a smaller one`,
+          };
+        }
+        const size = pngSize(png);
         return {
-          error: 'screenshot_failed',
-          message: `the page moved from ${before.shown} to ${after.shown} while it was being captured; nothing was saved`,
+          png,
+          width: size?.width ?? req.width,
+          height: size?.height ?? clipHeight,
+          finalUrl: page.url(),
+          title: typeof title === 'string' ? title : '',
         };
+      } catch (e) {
+        if (e instanceof DeadlinePassed) throw e;
+        // A step that failed because the page went somewhere is the page
+        // moving, whichever of the two Chromium reported first.
+        const to = moving.to() ?? movedTo(page.url(), before.origin);
+        if (to !== null) return movedFailure(before.shown, to);
+        throw e;
+      } finally {
+        moving.off();
       }
-      const maxMb = this.deps.maxMb ?? SCREENSHOT_MAX_MB;
-      if (png.length > maxMb * 1024 * 1024) {
-        return {
-          error: 'too_large',
-          message: `the picture came to ${(png.length / 1024 / 1024).toFixed(1)} MB and the ceiling is ${maxMb} MB — nothing was saved; a smaller width, or not the full page, makes a smaller one`,
-        };
-      }
-      const title = await clock.race(page.title());
-      const size = pngSize(png);
-      return {
-        png,
-        width: size?.width ?? req.width,
-        height: size?.height ?? clipHeight,
-        finalUrl: page.url(),
-        title: typeof title === 'string' ? title : '',
-      };
     } catch (e) {
       if (e instanceof DeadlinePassed) return clockFailure(e, target.host, timeoutMs);
       l.warn({ err: errMessage(e) }, 'screenshot failed');
@@ -675,17 +688,28 @@ function watchNavigations(page: Page): Navigations {
       return false;
     }
   };
-  const done = (r: PwRequest): void => {
-    if (!pending.delete(r) || pending.size) return;
+  const wakeAll = (): void => {
     const wake = waiters;
     waiters = [];
     for (const w of wake) w();
+  };
+  const done = (r: PwRequest): void => {
+    if (pending.delete(r) && !pending.size) wakeAll();
   };
   page.on('request', (r) => {
     if (mine(r)) pending.add(r);
   });
   page.on('requestfinished', done);
   page.on('requestfailed', done);
+  // Reconciled against the page itself, not only the request events: when
+  // the main frame has loaded a document, whatever was counted before it has
+  // ended one way or another. A lost event cannot hold the call to its
+  // deadline, and what is read next is checked anyway — the address now, and
+  // any move after it by `watchMove`.
+  page.on('load', () => {
+    pending.clear();
+    wakeAll();
+  });
   return {
     pending,
     idle: () =>
@@ -701,6 +725,76 @@ function watchNavigations(page: Page): Navigations {
 async function settle(page: Page, navigations: Navigations): Promise<void> {
   await navigations.idle();
   await page.waitForLoadState('load');
+}
+
+class PageMoved extends Error {
+  constructor(readonly to: string) {
+    super('page moved');
+  }
+}
+
+function movedFailure(from: string, to: string): ShotFailure {
+  return {
+    error: 'screenshot_failed',
+    message: `the page moved from ${from} to ${to} while it was being captured; nothing was saved`,
+  };
+}
+
+/** Where a URL is, when that is not `origin`; null when it is the same page's. */
+function movedTo(raw: string, origin: string): string | null {
+  const a = addressOf(raw);
+  if (a === null) return 'an error page';
+  const shown = hostPort(a.host, a.port);
+  return `${a.scheme}//${shown}` === origin ? null : shown;
+}
+
+/**
+ * The page leaving: a main-frame navigation request (any address), or the
+ * main frame committing a page of another origin. `pushState` and a hash
+ * change do neither. `race` rejects with `PageMoved` the moment it happens.
+ */
+function watchMove(
+  page: Page,
+  origin: string,
+): { race: <T>(work: Promise<T>) => Promise<T>; to: () => string | null; off: () => void } {
+  let to: string | null = null;
+  let fire: ((e: PageMoved) => void) | null = null;
+  const moved = new Promise<never>((_resolve, reject) => {
+    fire = reject;
+  });
+  moved.catch(() => undefined);
+  const leave = (where: string): void => {
+    if (to !== null) return;
+    to = where;
+    fire?.(new PageMoved(where));
+  };
+  const onRequest = (r: PwRequest): void => {
+    try {
+      if (!r.isNavigationRequest() || r.frame() !== page.mainFrame()) return;
+      const a = addressOf(r.url());
+      leave(a ? hostPort(a.host, a.port) : 'another page');
+    } catch {
+      leave('another page');
+    }
+  };
+  const onNavigated = (frame: Frame): void => {
+    if (frame !== page.mainFrame()) return;
+    const where = movedTo(frame.url(), origin);
+    if (where !== null) leave(where);
+  };
+  page.on('request', onRequest);
+  page.on('framenavigated', onNavigated);
+  return {
+    race: <T>(work: Promise<T>): Promise<T> => {
+      work.catch(() => undefined);
+      return Promise.race([work, moved]);
+    },
+    to: () => to,
+    off: () => {
+      page.off('request', onRequest);
+      page.off('framenavigated', onNavigated);
+    },
+  };
 }
 
 /** The page's own address: host and port, or null for an error page. */
