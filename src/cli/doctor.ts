@@ -3,6 +3,7 @@ import { bootstrap } from '../app.js';
 import { dbVersion } from '../db/index.js';
 import { driftedShippedAssets } from '../prompts/shipped.js';
 import { staleEndpoints } from '../tools/integrations/setup/reprobe.js';
+import { Sandbox } from '../code/sandbox.js';
 import { globalOpts } from './common.js';
 
 export function registerDoctorCommand(program: Command): void {
@@ -68,6 +69,17 @@ export function registerDoctorCommand(program: Command): void {
           version: probe.version ?? null,
           ...(probe.ok ? {} : { reason: probe.reason ?? null, hint: probe.hint }),
         })),
+        // The code sandbox (§38.2): the probe's own answer, the same line every
+        // `code.*` tool would give. Linux only; elsewhere there is none.
+        sandbox:
+          process.platform === 'linux'
+            ? (() => {
+                const status = new Sandbox({ systools: app.systools }).status();
+                return status.ok
+                  ? { available: true, proc: status.proc }
+                  : { available: false, reason: status.reason, message: status.message };
+              })()
+            : null,
       };
       process.stdout.write(JSON.stringify(report, null, 2) + '\n');
       if (app.newUiToken) {

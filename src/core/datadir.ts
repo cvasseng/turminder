@@ -76,6 +76,13 @@ const DERIVED_DIRS = ['secrets', 'cache', 'uploads'] as const;
 
 const EMBEDS_TMP_IGNORE = 'embeds/tmp/';
 const UPLOADS_IGNORE = 'uploads/';
+/**
+ * Code workspaces (§38.1): runs write large and numerous files that the data
+ * repo must not track. Exported because the line is checked for each time the
+ * code integration prepares `workspaces/`, not by a layout step — an older
+ * data dir gains it then, in one commit.
+ */
+export const WORKSPACES_IGNORE = 'workspaces/';
 
 const DATA_GITIGNORE = `# Machine data and secrets never enter git (spec §12.2).
 events.db
@@ -85,6 +92,7 @@ secrets/
 cache/
 ${EMBEDS_TMP_IGNORE}
 ${UPLOADS_IGNORE}
+${WORKSPACES_IGNORE}
 `;
 
 const DEFAULT_TURMINDER_YAML = `# Turminder service settings (spec App. G.1).
@@ -113,6 +121,7 @@ systools:                 # §23.1 — path overrides; default: probe $PATH
   gpg: null               # §27.1 gpg secret backend
   git: null               # §12.2 data-repo versioning
   pdftoppm: null          # §34.4 PDF → JPEG pages for printers with no PDF interpreter
+  bwrap: null             # §38.2 the code sandbox (Linux)
 secrets:                  # §27.1
   backend: auto           # auto | os | gpg | plain — pinned at onboarding
   gpg_key: null           # recipient key id, gpg backend only

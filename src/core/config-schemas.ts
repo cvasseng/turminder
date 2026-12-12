@@ -66,6 +66,7 @@ export const BootYamlSchema = z
         gpg: z.string().nullable().optional(),
         git: z.string().nullable().optional(),
         pdftoppm: z.string().nullable().optional(),
+        bwrap: z.string().nullable().optional(),
       })
       .partial()
       .optional(),
@@ -171,6 +172,21 @@ export const TurminderYamlSchema = z.strictObject({
       git: z.string().nullable().optional(),
       /** Absolute path to poppler's pdftoppm, for printing a PDF (§34.4). */
       pdftoppm: z.string().nullable().optional(),
+      /** Absolute path to bubblewrap, the code sandbox (§38.2, Linux). */
+      bwrap: z.string().nullable().optional(),
+    })
+    .optional(),
+  code: z
+    .strictObject({
+      /**
+       * A run's default wall clock, which is also its CPU seconds (§38.2). A
+       * call may ask for more, up to `code_timeout_max_s` (App. A).
+       */
+      timeout_s: z.number().int().positive().optional(),
+      /** Address space per run (`ulimit -v`). */
+      memory_mb: z.number().int().positive().optional(),
+      /** Above it a workspace's runs can no longer write (§38.1). */
+      workspace_max_mb: z.number().positive().optional(),
     })
     .optional(),
   secrets: z

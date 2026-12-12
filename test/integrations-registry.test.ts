@@ -147,6 +147,8 @@ describe('the manifest registry (§19.5)', () => {
       'project',
       'usage',
       'watch',
+      // Linux only (§38): the code sandbox is not registered anywhere else.
+      ...(process.platform === 'linux' ? ['code'] : []),
       'setup',
     ]);
     expect(manifestFor('asana')?.activation).toBe('form');

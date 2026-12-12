@@ -810,6 +810,8 @@ describe('paging determinism (§21.2.7)', () => {
     expect(catalog).toEqual([...catalog].sort());
     expect(catalog).toEqual([
       'clock',
+      // Linux only (§38).
+      ...(process.platform === 'linux' ? ['code'] : []),
       'config',
       'docs',
       'embeds',

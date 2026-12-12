@@ -1663,6 +1663,7 @@ data/
   memory/          # markdown memories
   files/           # shared workspace: notes, todos, drafts, binaries (§18)
   uploads/         # chat attachments: content-addressed, TTL-pruned, gitignored (§26.1)
+  workspaces/      # code workspaces, gitignored (§38.1)
   embeds/          # LLM-authored HTML artifacts; tmp/ is gitignored (§22.1)
   handlers/        # event handler markdown
   skills/          # skill markdown
@@ -1679,7 +1680,7 @@ data/
 - **Git over the source half:** `config/`, `memory/`, `files/`, `handlers/`,
   `skills/`, `embeds/` form a git repository; the memory agent, file store,
   embed store, and handler-authoring flows commit per mutation. `events.db`,
-  `secrets/`, `cache/`, `uploads/` and `embeds/tmp/` are `.gitignore`d (the
+  `secrets/`, `cache/`, `uploads/`, `workspaces/` and `embeds/tmp/` are `.gitignore`d (the
   scaffold ships the ignore file). Any git remote is the sync/backup story.
 - **Git is a systool, not a hard dependency** (§23.1): when the binary is
   absent, the scaffold skips `git init`, every mutation proceeds without a
@@ -1879,6 +1880,13 @@ sends.
    `config.write`'s, because instructions are the point of authoring one and
    they can only use what was approved.
 
+5. **Code the assistant runs is contained by construction (§38).** It runs
+   only inside the sandbox of §38.2 — one workspace, the file store
+   read-only, no other part of the data dir, no network interface — and
+   never outside it: where the sandbox cannot be built the tools refuse.
+   It has no network; per-workspace network grants are designed and not
+   yet built (plan, Phase 23).
+
 ### 14.5 Embed containment (summary; §22.3–22.4 are normative)
 
 Embeds are LLM-authored code running in the user's browser — the
@@ -2065,6 +2073,22 @@ under their own grants.
 - **Quick note extras** — a global hotkey for the box, attaching the
   clipboard or a screenshot, a history of sent notes in the box. The tray
   item and the typed line are the whole of v1. (§28.7)
+
+- **A workspace script as a tool of its own** — a script the assistant
+  wrote, exposed under its own tool name or bound to a handler directly.
+  v1 reaches it as `code.run {workspace, command}`; a registered tool
+  changes the tool list, which §20–21 make a decision of its own. (§38)
+- **A history of each workspace** — an audit trail and undo for code that
+  persists. Built once and removed before shipping; it comes back only as a
+  step that runs entirely inside the sandbox, survives being interrupted,
+  and is linear in the size of the tree. (§38.1)
+- **Runs longer than a tool call** — a build or a long computation that
+  outlives the 120 s a tool call is given needs a run that is started,
+  left, and asked about later. v1 caps a run at `code_timeout_max_s`. (§38.3)
+- **The code sandbox beyond bubblewrap** — macOS and Windows have no
+  backend and the integration is absent there; a sidecar-container backend
+  for hosts that deny the namespaces; wildcard hosts in a network grant;
+  data libraries (numpy, pandas) in the image. (§38.2, §38.4, §38.6)
 
 ## 17. Decisions adopted with a flag
 
@@ -3977,6 +4001,9 @@ does. This is now a first-class concept:
   macOS meant a mid-onboarding Xcode dialog; absent git now degrades per
   §12.2 instead), and `pdftoppm` (poppler, §34.4 — PDF → JPEG pages for the
   many printers with no PDF interpreter, path override `systools.pdftoppm`).
+  `bwrap` (bubblewrap, §38.2 — the code sandbox, Linux only, path override
+  `systools.bwrap`) is probed by version **and** by building a sandbox,
+  because a binary that is present can still be forbidden its namespaces.
 - A feature whose tool is absent **degrades honestly**: the tool result /
   UI message names the missing binary and the install hint. Probing is
   cached per process; `turminder doctor` reports the registry.
@@ -7222,7 +7249,8 @@ changes are amended in place and agree with it.
    `web.fetch_allow_private_hosts`, `data_defaults.confirm_ttl_s`,
    `data_defaults.form_timeout_s`, and the keys that name what gets executed
    or where files land: `daemon.notify_command`, `files.dir`, `systools`
-   (the whole block). The result carries `pinned: [dotted keys
+   (the whole block), `code` (the whole block: its limits are the
+   sandbox's). The result carries `pinned: [dotted keys
    whose sent value differed and was discarded]` and, when non-empty,
    `message: "these settings decide what I may do without asking, so only
    you can change them — edit config/turminder.yaml yourself"`. A file that
@@ -7676,7 +7704,7 @@ audit of what the image carries (2026-12-10).
 | `contrib/docker/entrypoint.sh` | the image's entrypoint (36.3) |
 | `contrib/docker/compose.yaml` | one service, one named volume, the port; the gpg key and the first-device door present but commented out |
 | `contrib/docker/smoke.sh` | the end-to-end check of 36.5; `npm run docker:smoke` runs it |
-| `contrib/docker/seccomp-chromium.json` | Docker's default seccomp profile plus what Chromium's user-namespace sandbox needs (36.2) |
+| `contrib/docker/seccomp-chromium.json` | Docker's default seccomp profile plus what Chromium's user-namespace sandbox and the code sandbox (§38.6) need (36.2) |
 
 ### 36.2 The image
 
@@ -7692,7 +7720,8 @@ audit of what the image carries (2026-12-10).
 - **Packages (runtime, Debian):** `git`, `gnupg`, `poppler-utils`
   (`pdftoppm`), `chromium` (Debian's build — §23.4: Google's prebuilt
   hangs on headless print), `fonts-dejavu-core`, `ca-certificates`,
-  `tini`, with `--no-install-recommends` and the apt lists removed.
+  `tini`, and for the code sandbox (§38) `bubblewrap`, `python3`,
+  `ripgrep`, `jq` and `file`, with `--no-install-recommends` and the apt lists removed.
   `notify-send` is not installed: the bundled daemon is off on a server
   (`daemon.bundled` defaults false) and §23.1's honest degradation covers
   the rest.
@@ -7727,6 +7756,12 @@ audit of what the image carries (2026-12-10).
   change; `--no-sandbox` is never used. Without the profile the service
   still runs and PDF export fails with `print_failed`; the docs say so
   in one sentence.
+- **The code sandbox builds its namespaces.** The same profile also allows
+  `mount`, `umount2` and `pivot_root` unconditionally (§38.6), named in its
+  `_comment` beside the Chromium change. The file keeps its name — it is
+  referenced from deployed compose files. Without the profile `code.*`
+  returns `sandbox_unavailable`; the docs say so, by that name, in the same
+  sentence.
 - **CLI inside the container.** `/usr/local/bin/turminder` is a wrapper
   that sets `GNUPGHOME=/run/turminder-gnupg` (unless already set) **only
   when `/run/secrets/turminder-gpg.asc` exists** — the same condition the
@@ -7827,6 +7862,23 @@ no model endpoint. Steps:
    (no `private-keys-v1.d`, no `*.asc`). Then the same container started
    with a corrupt key file fails to start with the entrypoint's message,
    under a 60 s deadline (a container that keeps running is a failure).
+9. **Code sandbox:** in the container started with the seccomp profile,
+   `docker exec … turminder code run smoke 'rg -c hello /files/smoke/hello.md
+   && echo kept > kept.txt'` exits 0 and prints a count; a second run
+   `'cat kept.txt; ls /data; cat /proc/1/environ'` prints `kept` and fails
+   both other commands (the data dir and the host's `/proc` are not there);
+   `'python3 -c "import urllib.request as u; u.urlopen(\"http://1.1.1.1\", timeout=3)"'`
+   exits non-zero (no network). A second container **without** the profile
+   fails the first command with `sandbox_unavailable` — the profile is what
+   makes it work, and nothing ran unsandboxed.
+   Where `docker info` lists AppArmor among its security options, **both**
+   containers of this step are started with `--security-opt
+   apparmor=unconfined` (§38.6: Docker's default AppArmor profile denies
+   the mounts whatever seccomp says), so they still differ only in the
+   seccomp profile. CI's runner is such a host: this step is where the
+   AppArmor answer is exercised on every nightly and release. The no-network
+   check requires the interpreter's own network error, not merely a failed
+   exit — a missing `python3` must fail the step, not pass it.
 
 ### 36.6 Publishing
 
@@ -7982,6 +8034,186 @@ cause; it now says it.
   credentials, and only the host is kept.
 - Chat runs are untouched; their stop line already says what to raise.
 
+## 38. Code workspaces: a sandbox the assistant runs code in (normative)
+
+The assistant can run shell commands and scripts — `grep` over the file
+store, a Python script over a CSV, a small program it wrote last week and
+keeps. It does so inside a sandbox that sees one folder of its own, the file
+store read-only, and nothing else of the data dir; the network is closed
+(opening named hosts for one workspace is designed and not yet built). Owner's request,
+2026-12-11. The tools are App. F.24 (`code.*`).
+
+Everything here is Linux-only. On any other platform the `code` integration
+is **not registered** (no tools, no index line). On Linux it is always
+registered and, where the sandbox cannot be built, every tool says why
+(38.2). **There is no unsandboxed fallback, on any platform, under any
+setting.**
+
+### 38.1 Workspaces
+
+- A **workspace** is a directory `data/workspaces/<name>/`. `<name>` matches
+  `^[a-z0-9][a-z0-9-]{0,39}$`. A workspace is created by the first
+  `code.run` that names it, up to `code_max_workspaces` (App. A). It is the unit of everything below: what a run
+  can write, what the network grant names.
+- A run mounts **its own workspace only**. Workspaces never see each other,
+  so a workspace without network cannot plant code in one that has it.
+- `data/workspaces/` is `.gitignore`d in the data repo (§12.2): runs write
+  large and numerous files, and the file store's commit-per-write, device
+  sync (§18.6) and index must not see them. It is part of a backup of the
+  data dir like everything outside `cache/`. The scaffold's ignore file
+  carries `workspaces/`; a data dir older than that gains the line (one
+  commit): the line is checked for each time the service prepares
+  `workspaces/`, not only when the directory is new, because without it a
+  person's own `git add -A` in the data dir would walk into a workspace.
+- **No history in v1.** A per-workspace git history was built and taken
+  out again before it shipped (owner's call, 2026-12-12). Git executes what
+  a work tree tells it to in more ways than can be switched off one by one:
+  review first got code running on the host through an embedded
+  repository's own config during a host-side `git add`; moved into the
+  sandbox, the commit step then failed in ways that broke the history for
+  good (a stale lock after an over-quota recovery or an interrupted step)
+  and cost half a minute per run on a large tree. The rule that came out
+  of it stays: **the service never runs a program over workspace content
+  outside the sandbox.** A history is deferred (§16).
+- **The service never follows a symlink inside a workspace.** A run can
+  create `leak -> /data/secrets/…`; the link is dead inside the sandbox and
+  live outside it. Every service-side path into a workspace (`files` written
+  before a run, `code.export`, the size measurement) goes through one
+  resolver, `resolveWorkspacePath`, which walks the path with `lstat` and
+  refuses any symlink component (`{error: "invalid_path"}`); the size
+  measurement counts a link as a link. The service touches a workspace only
+  while holding that workspace's run lock, so no run is changing it
+  underneath.
+- **Size.** The workspace is measured before each run (which decides the
+  limit below, so a restart does not forget) and after it. The measurement
+  **fails closed**: a directory that cannot be listed (a path longer than
+  the host allows, for one), or more than `code_workspace_max_entries`
+  entries (App. A), counts as over quota — deleting inside the sandbox,
+  where paths are shorter, is still the way back. Above
+  `code.workspace_max_mb` the next runs still start — deleting is how the
+  assistant recovers — but with the file-size limit set to 0, so nothing
+  can be written, and the result carries `over_quota: true` and a message
+  saying so.
+
+### 38.2 The sandbox
+
+One mechanism: **bubblewrap** (`bwrap`, a §23.1 systool, ≥ 0.8.0, path
+override `systools.bwrap`). The invocation is fixed; a run chooses only the
+workspace, the limits and the command:
+
+```
+bwrap --unshare-all --die-with-parent --new-session --clearenv
+      --setenv PATH /usr/local/bin:/usr/bin:/bin
+      --setenv HOME /work --setenv TMPDIR /tmp --setenv LANG C.UTF-8
+      --setenv TURMINDER_WORKSPACE <name>
+      --ro-bind /usr /usr
+      <for each of /bin /sbin /lib /lib32 /lib64 /libx32 that exists on the
+       host: --symlink <its target> <path> when it is a symlink, else
+       --ro-bind <path> <path>>
+      <for each of /etc/ssl /etc/ca-certificates /etc/alternatives
+       /etc/ld.so.cache that exists: --ro-bind <path> <path>>
+      --dev /dev
+      [--proc /proc]                      # only where the probe found it works
+      --size <code_tmp_mb in bytes> --tmpfs /tmp
+      --bind <data>/workspaces/<name> /work
+      [--ro-bind <file store root> /files] # 38.4 decides
+      --chdir /work
+      -- /bin/bash -c 'ulimit -c 0 -t "$1" -f "$2" -u "$3" -v "$4"; exec /bin/bash -c "$5"'
+         _ <cpu s> <file blocks> <nproc> <memory kb> <command>
+```
+
+- The command is an **argument**, never interpolated into the wrapper.
+- `bwrap` itself is started by absolute path with an **empty environment**:
+  `--clearenv` empties the command's environment, but `bwrap`'s own process
+  is the sandbox's pid 1, and where `/proc` is mounted its environment is
+  readable at `/proc/1/environ`.
+- **What is inside:** `/work` (read-write, the workspace), `/tmp` (a fresh
+  tmpfs per run, gone afterwards), `/files` (the file store, read-only,
+  including an external `files.dir`), the host's `/usr` read-only, a
+  minimal `/dev`. **What is not:** the rest of the data dir (`secrets/`,
+  `config/`, `events.db`, `uploads/`, other workspaces), `/home`, `/run`,
+  the service's environment, any network interface but loopback.
+- **`/proc`** is a fresh mount of the sandbox's own pid namespace where the
+  kernel allows it and absent where it does not (inside a Docker container
+  it does not). The host's `/proc` is **never** bound in: it holds the
+  environment of every process of the same uid.
+- **Limits:** no core dumps (a process killed by a limit would otherwise
+  hand its core to the host's handler); CPU seconds = the run's timeout; `code_file_max_mb` per file;
+  `code_nproc` processes; `code.memory_mb` of address space; `/tmp` capped
+  at `code_tmp_mb`; a wall clock of `timeout_s` after which the `bwrap`
+  process is killed — it is the sandbox's pid-1 parent, so everything in
+  the pid namespace dies with it. The run's abort signal and service
+  shutdown kill it the same way.
+- **Probe** (§23.1, once per process, on first use): `bwrap --version` (stdout,
+  ≥ 0.8.0), then the invocation above over a temporary directory running
+  `/bin/true`, then once more with `--proc /proc` to learn whether `/proc`
+  is available. Failure sets the reason every `code.*` tool returns as
+  `{error: "sandbox_unavailable", reason, message}`:
+
+  | `reason` | When | `message` ends with |
+  |---|---|---|
+  | `bwrap_missing` | binary not found | "install bubblewrap" |
+  | `bwrap_too_old` | version < 0.8.0 | "bubblewrap 0.8.0 or newer is needed" |
+  | `namespaces_denied` | the probe run failed | "in a container, start it with the seccomp profile from contrib/docker (see Running in a container); on a host, unprivileged user namespaces must be enabled" |
+
+  `turminder doctor` prints the same line.
+
+### 38.3 A run
+
+1. Validate the name; take the workspace's lock (`{error: "busy"}` when a
+   run already holds it — one run per workspace) and a global slot
+   (`code_max_concurrent`; the call waits for one).
+2. Create the workspace if new. Write `files` (each path through
+   `resolveWorkspacePath`, parents created, total ≤ `code_files_arg_max_kb`)
+   — this is how the assistant authors a script and runs it in one call.
+3. Run (38.2). `stdin` is the `stdin` argument, or closed.
+4. Save the complete streams to `/work/.run/stdout` and `/work/.run/stderr`
+   (overwritten each run, each cut off at
+   `code_file_max_mb` like any file a run writes). The **result** carries
+   each stream capped at `code_output_max_chars`: the first third and the
+   last two thirds, joined by a line `… [<n> chars omitted — the whole
+   output is in .run/stdout] …`, with `truncated: {stdout?: n, stderr?: n}`.
+5. Measure the workspace, release the lock.
+
+A non-zero exit code is a **result**, not an error: `exit_code` says it and
+the streams say why. `{error: "timeout"}` carries the capped streams too.
+`code.run` is tier `se` and is in the default chat grant (F.7): it changes
+nothing outside its workspace, so it does not ask. A handler gets it by its
+grant like any tool. `turminder code run <workspace> <command…>` is the
+same run from the CLI (a one-shot, §35.8), printing the streams and exiting
+with the command's code; the container smoke check uses it (§36.5).
+
+`code.export` is the only way out of a workspace into the file store: it
+copies one regular file (through `resolveWorkspacePath`, ≤
+`code_export_max_mb`) to a store path by the F.8 write rules, commit
+included. A run cannot write the store.
+
+### 38.6 In a container
+
+§36.2: the image carries `bubblewrap`, `python3`, `ripgrep`, `jq` and
+`file`, and the shipped seccomp profile additionally allows `mount`,
+`umount2` and `pivot_root`, which `bwrap` needs to build its mount
+namespace (owner's call, 2026-12-11, measured: with Docker's default
+profile, and with the profile as it stood for Chromium, the probe fails;
+with the three calls it passes). No capability is added and the container
+is not privileged; without host privileges those calls succeed only inside
+a user namespace the caller created. A container started without the
+profile runs normally and `code.*` reports `sandbox_unavailable` (reason `namespaces_denied`). `/proc` is
+absent inside the sandbox there (38.2).
+
+**AppArmor.** Docker's default AppArmor profile denies `mount`, so on a
+host where Docker applies it the probe fails whatever the seccomp profile
+says. The image cannot fix that from inside; the docs give the two host-side
+answers and say which is which: `--security-opt apparmor=unconfined`
+(compose: `security_opt: [apparmor=unconfined]`), which removes Docker's
+AppArmor layer from this container and is reasonable where the container
+has a machine or VM to itself (owner's call for the reference deployment,
+2026-12-11); and, for a shared host, an AppArmor profile that is Docker's
+default without the mount denial, loaded by the host's administrator. The
+shipped `compose.yaml` carries the `apparmor=unconfined` line **commented
+out**, with one line saying what it trades. Neither is applied by default:
+without one, `code.*` reports `namespaces_denied` and nothing else changes.
+
 # Appendices — normative implementation detail
 
 These appendices are binding. Where an appendix is more specific than the
@@ -8093,6 +8325,17 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `print_status_cache_s` | 15s | §34.4 — live device status, cached in `meta` so a repeated question is not a repeated request |
 | `scan_timeout_s` | 300s | §34.5 — one eSCL page retrieval; 1200 dpi is genuinely slow |
 | `scan_dir` / `scan_inbox` | `scans/` / `scans/inbox/` | §34.5 — where a pulled scan lands, and the drop folder the shipped handler watches |
+| Workspace name | `^[a-z0-9][a-z0-9-]{0,39}$` | §38.1 |
+| `code.timeout_s` / `code_timeout_max_s` | 60s / 100s | §38.2 — a run's wall clock and CPU seconds; `timeout_s` on the call may raise it to the max, which sits under the 120 s every bundled tool call is given (a longer run would be cut off as `stopped`, not `timeout`); a configured value above the max is used as the max |
+| `code.memory_mb` | 2048 | §38.2 — address space (`ulimit -v`) |
+| `code.workspace_max_mb` | 512 | §38.1 — above it runs cannot write |
+| `code_file_max_mb` / `code_nproc` / `code_tmp_mb` | 256 / 256 / 256 | §38.2 — one file, processes, the `/tmp` tmpfs |
+| `code_output_max_chars` | 1,500 per stream | §38.3 — first third + last two thirds; small so a whole result fits `tool_result_max_chars` (§20.3) — the complete output is in `.run/`, which is what `head`, `tail` and `rg` are for |
+| `code_files_arg_max_kb` / `code_files_max_keys` / `code_files_key_max_chars` | 256 KB of content in total / 100 keys / 1024 chars a key | §38.3 — the `files` a call writes before running; the key limits keep a call from stalling the service on thousands of paths |
+| `code_max_concurrent` | 2 | §38.3 — runs at once, across workspaces |
+| `code_max_workspaces` | 50 | §38.1 — workspaces that may exist; the bound on what the sandbox can hold on disk is this times `code.workspace_max_mb`, plus what one run can write before its quota is next measured |
+| `code_workspace_max_entries` | 100,000 | §38.1 — files and directories counted before a workspace is called over quota |
+| `code_export_max_mb` | 20 | §38.3 — one `code.export` |
 | Secret value cap (`secret_value_max_kb`) | 64 KB per value (JSON blobs welcome) | §27.1 |
 | Capture content cap (`capture_max_chars`) | 100,000 chars | §29.3 |
 | Capture field cap (`capture_field_max_chars`) | 4000 chars per matcher field | §29.3 |
@@ -9034,7 +9277,8 @@ keys only the user can change, §35.1): `skills.fetch`, `config.read`,
 while their integration is active, §19.6), `memory.*`, `schedule.*`, `watch.*`,
 `usage.*`, `project.*`, `web.*`, `handler.*` (F.20 — the approval form is
 its gate),
-`time.*`, `weather.*`, `deliver.notify`, `docs.*`, `history.*`, `files.*`
+`time.*`, `weather.*`, `code.*` (§38.3: a run changes nothing outside its
+workspace; the integration exists on Linux only), `deliver.notify`, `docs.*`, `history.*`, `files.*`
 with `files.delete` at the `confirm` level, `web.download` inheriting
 `web.*` deliberately (§23.6 — it writes the store, but so does `files.write`,
 and it is bounded by `download_max_mb` and the same URL policy `web.fetch`
@@ -9421,6 +9665,22 @@ empty list.
 Always granted (F.7). Not a hub integration of its own: it is built from
 the skill loader, so it exists whether or not any skill does.
 
+### F.24 `code` (§38)
+
+| tool | tier | args | returns |
+|---|---|---|---|
+| `code.run` | se | `{workspace: string, command: string (run by bash in /work), files?: {<relative path>: string} (written into the workspace first), stdin?: string, timeout_s?: int=60 (≤ 100)}` | `{workspace, created?: true, exit_code: int, stdout, stderr, truncated?: {stdout?: int, stderr?: int} (chars omitted; the whole streams are in `.run/`), duration_ms, files_mounted: bool, network: [hosts], denied_hosts?: [hosts], egress?: [{host, requests, bytes_out, bytes_in}] (only when a host was reached, §38.4), over_quota?: true, note?}` — a non-zero `exit_code` is a result. `{error: "sandbox_unavailable", reason: "bwrap_missing"\|"bwrap_too_old"\|"namespaces_denied", message}`, `{error: "invalid_workspace", message}` (the name rule, or something that is not a directory holds the name — checked before `files` is looked at), `{error: "invalid_path", path, message}` (a `files` key that is absolute, leaves the workspace, crosses a symlink, or is longer than the filesystem takes), `{error: "too_large", max_kb, message}` (content over the cap, too many keys, or a key too long), `{error: "too_many_workspaces", max, message}` (a new name past `code_max_workspaces`), `{error: "busy", message}`, `{error: "timeout", timeout_s, stdout, stderr, message}`, `{error: "stopped", message}` |
+| `code.list` | ro | `{}` | `{available: bool, reason?, message?, workspaces: [{name, bytes, over_quota: bool, last_run_at?, files_mounted: bool, network: [{host, port?, private?: true, auth?: true}]}]}` — `auth: true` says a key is held, never which |
+| `code.export` | se | `{workspace: string, path: string (in the workspace), to: string (file-store path, §18), message: string}` | the F.8 write result `{path, committed, action: "created"\|"overwritten"}`; `{error: "invalid_workspace"\|"busy"\|"invalid_path"\|"not_found"\|"not_a_file"\|"too_large", message}`, plus F.8's own path errors for `to` |
+
+`code.*` exists on Linux only (§38). Every tool returns
+`sandbox_unavailable` where the probe failed, `code.list` included (as
+`available: false` with the reason, and the workspaces that exist). The
+shipped skill `running-code` (G.8) is where the habits live — reuse a
+workspace, `/files` is read-only, `/tmp` is thrown away, `code.export` to
+hand a file over, ask for hosts by name — so the tool descriptions stay
+short (§21).
+
 All YAML files are validated with zod schemas at load; validation errors
 name the file, key, and expected shape. All markdown frontmatter is YAML
 parsed with gray-matter.
@@ -9474,6 +9734,11 @@ systools:                 # §23.1 — path overrides; default: probe $PATH
   gpg: null               # §27.1 gpg backend
   git: null               # §12.2 data-repo versioning
   pdftoppm: null          # §34.4 PDF → JPEG pages for printers with no PDF interpreter
+  bwrap: null             # §38.2 the code sandbox (Linux)
+code:                     # §38 — pinned (§35.1.1): only you change these
+  timeout_s: 60           # a run's default wall clock; a call may ask for up to 100
+  memory_mb: 2048
+  workspace_max_mb: 512
 uploads:                  # §26.1
   max_mb: 20
   ttl_days: 30
@@ -10001,7 +10266,7 @@ src/
                   #   (+ mcp/oauth: the store-backed OAuthClientProvider, §19.6),
                   #   registry, integrations/{memory,schedule,deliver,events,web,config,
                   #   skills,asana,google,files,setup,time,weather,embeds,docs,
-                  #   history,usage,watch,project,print,handler}
+                  #   history,usage,watch,project,print,handler,code}
                   #   print/ is IPP + eSCL by hand over a pinned-certificate
                   #   transport (§34); setup/records.ts is the one writer of
                   #   config/integrations.yaml, shared by activation and §34.6
@@ -10017,6 +10282,8 @@ src/
   embeds/         # store, scoped tokens, runtime injection, reaper + handler cascade (§22),
                   #   binder + manifest (§23.2), vendor serving (§23.3)
   docs/           # pdf read (pdfjs-dist), chromium print pipeline (§23.4–23.5)
+  code/           # §38: workspaces (the one path resolver, size, history), the
+                  #   bwrap invocation + probe, the egress proxy and grants file
   chat/           # chat executor, onboarding flow, form lifecycle (§19)
   egress/         # outbox, channel router, spoken forms of deliveries (§33.3)
   voice/          # §33.2: the /api/voice adapter — transcript in, sentence-chunked speech out
@@ -10102,7 +10369,10 @@ Highcharts is NOT an npm dependency: embeds load it from the official CDN
 System binaries are governed by the §23.1 systool registry, not this
 table: entries are `chromium` (PDF print), `notify-send` (desktop
 notifications), `gpg` (§27.1 secret-store backend), and `pdftoppm`
-(§34.4, rasterising a PDF for a printer that cannot read one) — all optional,
+(§34.4, rasterising a PDF for a printer that cannot read one), and `bwrap`
+(§38.2, the code sandbox; with it the image's `python3`, `ripgrep`, `jq`
+and `file`, which are what runs *inside* the sandbox and are called by
+nothing in `src/`) — all optional,
 probed, degrading honestly (with the §27.1 exception: a *pinned* gpg
 backend whose binary vanishes is a startup failure, never a downgrade).
 

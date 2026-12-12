@@ -54,8 +54,9 @@ const core = (
 /**
  * Compiled in, like the base prompts: the registry describes what this build
  * can do, and `config/integrations.yaml` records what the user switched on.
+ * Every platform's list is this one, filtered by `manifestsFor`.
  */
-export const MANIFESTS: IntegrationManifest[] = [
+const ALL_MANIFESTS: IntegrationManifest[] = [
   core('memory', "The assistant's own long-term memory.", [
     'memory.query',
     'memory.save',
@@ -166,6 +167,11 @@ export const MANIFESTS: IntegrationManifest[] = [
     'Watch something whose status changes — a package, a build — without spending a turn per look.',
     ['watch.create', 'watch.list', 'watch.cancel', 'watch.poll'],
     ['watch.changed', 'watch.failed'],
+  ),
+  core(
+    'code',
+    'Run shell commands and scripts in a sandbox, in workspaces that keep their files between runs.',
+    ['code.run', 'code.list', 'code.export'],
   ),
   core(
     'setup',
@@ -327,6 +333,16 @@ export const MANIFESTS: IntegrationManifest[] = [
     },
   },
 ];
+
+/**
+ * The integrations this platform has. The code sandbox (§38) exists on Linux
+ * only, and elsewhere it is not registered at all — no tools, no catalog line.
+ */
+export function manifestsFor(platform: NodeJS.Platform): IntegrationManifest[] {
+  return platform === 'linux' ? ALL_MANIFESTS : ALL_MANIFESTS.filter((m) => m.name !== 'code');
+}
+
+export const MANIFESTS: IntegrationManifest[] = manifestsFor(process.platform);
 
 export function manifestFor(name: string): IntegrationManifest | null {
   return MANIFESTS.find((m) => m.name === name) ?? null;

@@ -55,6 +55,7 @@ import { EmbedEvents } from './embeds/events.js';
 import { EmbedReaper } from './embeds/reaper.js';
 import { embedsTools } from './tools/integrations/embeds.js';
 import { docsTools } from './tools/integrations/docs.js';
+import { codeServiceFor, type CodeService } from './tools/integrations/code.js';
 import { ChromiumPrinter, TransientDocs } from './docs/print.js';
 import { ChatExecutor } from './chat/executor.js';
 import { FormBroker } from './chat/forms.js';
@@ -190,6 +191,8 @@ export class Service {
 
   private models: ModelStack | null = null;
   private toolHub: ToolHub | null = null;
+  /** Code workspaces (§38); null off Linux, where the integration does not exist. */
+  private code: CodeService | null = null;
   private chatExecutor: ChatExecutor | null = null;
   private distillExecutor: DistillExecutor | null = null;
   private ingressAgent: IngressAgent | null = null;
@@ -682,6 +685,13 @@ export class Service {
       ...(this.opts.fetch ? { fetch: this.opts.fetch } : {}),
     });
 
+    this.code = codeServiceFor(process.platform, {
+      home: this.app.home,
+      config: this.app.config,
+      files: this.files,
+      systools: this.app.systools,
+    });
+
     this.toolHub = await ToolHub.create({
       home: this.app.home,
       config: this.app.config,
@@ -722,6 +732,7 @@ export class Service {
           binder: this.binder,
           runGrants: this.runGrants,
         }),
+        ...(this.code ? { code: this.code.tools() } : {}),
         docs: docsTools({
           files: this.files,
           embeds: this.embeds,
@@ -876,6 +887,8 @@ export class Service {
     for (const source of this.sourceStack?.sources ?? []) source.stop();
     this.confirm.interruptAll();
     this.forms.interruptAll();
+    // A run in flight is killed, everything in its sandbox with it (§38.2).
+    this.code?.stop();
     // Before anything is torn down: a title run still writing to the database
     // would otherwise fail on a closed connection.
     await this.background.stop();

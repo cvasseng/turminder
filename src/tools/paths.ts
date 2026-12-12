@@ -34,7 +34,8 @@ export const SETTINGS_FILE = 'config/turminder.yaml';
  * The file stays writable through `config.write` — it holds ordinary settings
  * the user may ask chat to change — but these keys decide what the assistant
  * may do without asking, and a grant the model can write itself is not one the
- * user gave; the last three name what gets executed or where files land.
+ * user gave; `daemon.notify_command`, `files.dir` and `systools` name what
+ * gets executed or where files land, and `code` is the sandbox's limits.
  * Every write keeps the values the file on disk already carries.
  */
 export const SETTINGS_PINNED_KEYS = [
@@ -48,6 +49,9 @@ export const SETTINGS_PINNED_KEYS = [
   'daemon.notify_command',
   'files.dir',
   'systools',
+  // The sandbox's limits (§38): a model that could raise them could give its
+  // own code a bigger box.
+  'code',
 ] as const;
 
 export class PathRejected extends Error {

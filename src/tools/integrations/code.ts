@@ -1,0 +1,684 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+import type { Config } from '../../core/config.js';
+import type { DataHome } from '../../core/datadir.js';
+import { log } from '../../core/logger.js';
+import type { SystoolRegistry } from '../../core/systools.js';
+import { FileStoreError, looksBinary, type FileStore } from '../../files/store.js';
+import {
+  CODE_EXPORT_MAX_MB,
+  CODE_FILE_MAX_MB,
+  CODE_FILES_ARG_MAX_KB,
+  CODE_FILES_KEY_MAX_CHARS,
+  CODE_FILES_MAX_KEYS,
+  CODE_MAX_CONCURRENT,
+  CODE_MAX_WORKSPACES,
+  CODE_NPROC,
+  CODE_TIMEOUT_MAX_S,
+  CODE_TMP_MB,
+  CODE_WORKSPACE_MAX_ENTRIES,
+  Sandbox,
+  buildBwrapArgs,
+  type RunOutcome,
+  type SandboxDeps,
+} from '../../code/sandbox.js';
+import {
+  Workspaces,
+  measureWorkspace,
+  resolveWorkspacePath,
+  validWorkspaceName,
+  type InvalidPath,
+} from '../../code/workspaces.js';
+import { PathRejected } from '../paths.js';
+import { toolError, type ToolContext, type ToolDefinition } from '../types.js';
+
+const l = log('tool:code');
+
+/**
+ * App. A limits a test may shrink, so a timeout or a cut-off stream can be
+ * shown without waiting 100 s or writing 256 MB. Production passes none.
+ */
+export interface CodeLimits {
+  timeoutMaxS: number;
+  /** Where `.run/stdout` and `.run/stderr` are cut off. */
+  streamSaveMaxBytes: number;
+  /** Entries counted before a workspace is called over quota (App. A). */
+  workspaceMaxEntries: number;
+  /** Workspaces that may exist (`code_max_workspaces`). */
+  maxWorkspaces: number;
+}
+
+export interface CodeDeps {
+  home: DataHome;
+  config: Config;
+  /** `/files` is this store's root, read-only (§38.2). */
+  files: FileStore;
+  systools: SystoolRegistry;
+  /** Probe seams for tests (§38.2); production reads the host. */
+  sandbox?: Pick<SandboxDeps, 'layout' | 'tryRun'>;
+  limits?: Partial<CodeLimits>;
+}
+
+interface WorkspaceInfo {
+  bytes: number;
+  over_quota: boolean;
+  last_run_at?: string;
+}
+
+const nameArg = z.string().describe('workspace name: lower-case letters, digits, -');
+
+const MB = 1024 * 1024;
+
+/**
+ * Code workspaces (§38, App. F.24): a run in a bubblewrap sandbox that sees its
+ * own workspace, `/tmp`, and the file store read-only — and nothing else. There
+ * is no other way in: where the sandbox cannot be built, every tool says why.
+ */
+export class CodeService {
+  readonly sandbox: Sandbox;
+  readonly workspaces: Workspaces;
+  /** Each workspace as last measured, for `code.list` while one is busy. */
+  private readonly measured = new Map<string, WorkspaceInfo>();
+
+  private readonly limits: CodeLimits;
+
+  constructor(private readonly deps: CodeDeps) {
+    this.limits = {
+      timeoutMaxS: CODE_TIMEOUT_MAX_S,
+      streamSaveMaxBytes: CODE_FILE_MAX_MB * MB,
+      workspaceMaxEntries: CODE_WORKSPACE_MAX_ENTRIES,
+      maxWorkspaces: CODE_MAX_WORKSPACES,
+      ...deps.limits,
+    };
+    this.sandbox = new Sandbox({ systools: deps.systools, ...(deps.sandbox ?? {}) });
+    this.workspaces = new Workspaces(deps.home, CODE_MAX_CONCURRENT);
+  }
+
+  /** Service shutdown kills every run in flight (§38.2). */
+  stop(): void {
+    this.sandbox.stopAll();
+  }
+
+  private get quotaBytes(): number {
+    return this.deps.config.settings.codeWorkspaceMaxMb * MB;
+  }
+
+  tools(): ToolDefinition[] {
+    return [this.runTool(), this.listTool(), this.exportTool()];
+  }
+
+  private runTool(): ToolDefinition {
+    return {
+      name: 'code.run',
+      description:
+        'Run a bash command in a sandboxed code workspace: /work is kept between runs, /files is the file store read-only, /tmp is scratch, no network. Fetch the running-code skill first.',
+      tier: 'se',
+      args: z.object({
+        workspace: nameArg,
+        command: z.string().min(1).describe('run by bash in /work'),
+        files: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe('relative path → content, written into the workspace before the run'),
+        stdin: z.string().optional(),
+        timeout_s: z.number().int().positive().max(CODE_TIMEOUT_MAX_S).optional(),
+      }),
+      execute: (args, ctx) => this.run(args, ctx),
+    };
+  }
+
+  async run(
+    args: {
+      workspace: string;
+      command: string;
+      files?: Record<string, string>;
+      stdin?: string;
+      timeout_s?: number;
+    },
+    ctx: ToolContext,
+  ): Promise<unknown> {
+    const status = this.sandbox.status();
+    if (!status.ok) return this.sandbox.unavailable();
+    const name = args.workspace;
+    if (!validWorkspaceName(name)) return invalidWorkspace(name);
+
+    const release = this.workspaces.tryLock(name);
+    if (!release) {
+      return toolError(
+        'busy',
+        `a run is already going in workspace ${name}; wait for it to end`,
+      );
+    }
+    let releaseSlot: (() => void) | null = null;
+    try {
+      releaseSlot = await this.workspaces.acquireSlot(ctx.signal);
+      if (!releaseSlot) return toolError('stopped', 'the run was stopped before it started');
+
+      const workspaceAbs = this.workspaces.dir(name);
+      const keys = Object.keys(args.files ?? {});
+      if (keys.length > CODE_FILES_MAX_KEYS) {
+        return toolError(
+          'too_large',
+          `files has ${keys.length} keys; at most ${CODE_FILES_MAX_KEYS} are written per call — write a script that makes the rest`,
+          { max_kb: CODE_FILES_ARG_MAX_KB },
+        );
+      }
+      const longKey = keys.find((k) => k.length > CODE_FILES_KEY_MAX_CHARS);
+      if (longKey !== undefined) {
+        return toolError(
+          'too_large',
+          `a files key is ${longKey.length} chars; a key may be at most ${CODE_FILES_KEY_MAX_CHARS}`,
+          { max_kb: CODE_FILES_ARG_MAX_KB },
+        );
+      }
+      // Before anything looks beneath the name: a link or a file holding it is
+      // refused here, so its target is never probed (F.24).
+      const kind = this.workspaces.kind(name);
+      if (kind === 'other') return notAWorkspace(name);
+      // Every `files` key is checked — against the others and against what is
+      // on disk — and the total sized, before anything is created or written:
+      // a refused call leaves no trace.
+      const writes = planFiles(workspaceAbs, args.files ?? {});
+      if ('error' in writes) return writes;
+      const total = writes.reduce((n, w) => n + Buffer.byteLength(w.content, 'utf8'), 0);
+      if (total > CODE_FILES_ARG_MAX_KB * 1024) {
+        return toolError(
+          'too_large',
+          `files add up to ${Math.ceil(total / 1024)} KB; at most ${CODE_FILES_ARG_MAX_KB} KB are written per call — write a smaller script, or build the data inside the run`,
+          { max_kb: CODE_FILES_ARG_MAX_KB },
+        );
+      }
+      if (kind === 'absent') {
+        const max = this.limits.maxWorkspaces;
+        if (this.workspaces.list().length >= max) {
+          return toolError(
+            'too_many_workspaces',
+            `there are already ${max} workspaces, the most there may be — reuse one (code.list shows them) instead of starting ${name}`,
+            { max },
+          );
+        }
+      }
+
+      const created = this.workspaces.create(name);
+      if (created === null) return notAWorkspace(name);
+      for (const w of writes) {
+        const written = writeWorkspaceFile(workspaceAbs, w);
+        if (written) return written;
+      }
+
+      const overQuota = this.measure(name).over_quota;
+      const streams = openRunStreams(workspaceAbs);
+      if ('error' in streams) return streams;
+
+      this.deps.files.ensure();
+      const settings = this.deps.config.settings;
+      // A configured default above the max is used as the max (App. A).
+      const timeoutS = Math.min(
+        args.timeout_s ?? settings.codeTimeoutS,
+        this.limits.timeoutMaxS,
+      );
+      const filesMounted = true;
+      let outcome: RunOutcome;
+      try {
+        outcome = await this.sandbox.run({
+          command: status.command,
+          args: buildBwrapArgs({
+            workspace: name,
+            workspaceAbs,
+            layout: this.sandbox.layout(),
+            proc: status.proc,
+            tmpBytes: CODE_TMP_MB * MB,
+            filesRoot: filesMounted ? this.deps.files.root : null,
+            limits: this.sandboxLimits(timeoutS, overQuota),
+            command: args.command,
+          }),
+          ...(args.stdin !== undefined ? { stdin: args.stdin } : {}),
+          timeoutMs: timeoutS * 1000,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          stdoutFd: streams.stdout,
+          stderrFd: streams.stderr,
+          saveMaxBytes: this.limits.streamSaveMaxBytes,
+        });
+      } finally {
+        fs.closeSync(streams.stdout);
+        fs.closeSync(streams.stderr);
+      }
+
+      if (outcome.outcome === 'failed') {
+        return {
+          error: 'sandbox_unavailable',
+          reason: 'bwrap_missing',
+          message: `bubblewrap could not be started: ${outcome.message ?? 'unknown error'} — install bubblewrap`,
+        };
+      }
+      l.debug(
+        { workspace: name, outcome: outcome.outcome, duration_ms: outcome.durationMs },
+        'code run',
+      );
+
+      // §38.3 step 5: measure, then the lock goes (in `finally`).
+      this.measure(name, new Date().toISOString());
+      if (outcome.outcome === 'stopped') {
+        return toolError('stopped', 'the run was stopped; everything it started was killed');
+      }
+
+      if (outcome.outcome === 'timeout') {
+        return toolError(
+          'timeout',
+          `the run took longer than ${timeoutS}s and was killed with everything it started — the streams so far are below, and in .run/`,
+          { timeout_s: timeoutS, stdout: outcome.stdout.text, stderr: outcome.stderr.text },
+        );
+      }
+
+      const truncated = {
+        ...(outcome.stdout.omitted ? { stdout: outcome.stdout.omitted } : {}),
+        ...(outcome.stderr.omitted ? { stderr: outcome.stderr.omitted } : {}),
+      };
+      return {
+        workspace: name,
+        ...(created ? { created: true } : {}),
+        exit_code: outcome.exitCode ?? -1,
+        stdout: outcome.stdout.text,
+        stderr: outcome.stderr.text,
+        ...(Object.keys(truncated).length ? { truncated } : {}),
+        duration_ms: outcome.durationMs,
+        files_mounted: filesMounted,
+        network: [],
+        ...(overQuota
+          ? {
+              over_quota: true,
+              note: `this workspace is over its ${settings.codeWorkspaceMaxMb} MB limit, so this run could not write files — delete what it no longer needs (rm in a run) to get writing back`,
+            }
+          : {}),
+      };
+    } finally {
+      releaseSlot?.();
+      release();
+    }
+  }
+
+  private sandboxLimits(cpuS: number, overQuota: boolean) {
+    return {
+      cpuS,
+      fileBlocks: overQuota ? 0 : CODE_FILE_MAX_MB * 1024,
+      nproc: CODE_NPROC,
+      memoryKb: this.deps.config.settings.codeMemoryMb * 1024,
+    };
+  }
+
+  /** Measure a workspace (§38.1 *Size*) and remember it. The walk fails closed. */
+  private measure(name: string, lastRunAt?: string): WorkspaceInfo {
+    const m = measureWorkspace(this.workspaces.dir(name), this.limits.workspaceMaxEntries);
+    const previous = this.measured.get(name)?.last_run_at;
+    const at = lastRunAt ?? previous;
+    const info: WorkspaceInfo = {
+      bytes: m.bytes,
+      over_quota: m.incomplete || m.bytes > this.quotaBytes,
+      ...(at ? { last_run_at: at } : {}),
+    };
+    this.measured.set(name, info);
+    return info;
+  }
+
+  private listTool(): ToolDefinition {
+    return {
+      name: 'code.list',
+      description: 'List the code workspaces, their size, and whether the sandbox works here.',
+      tier: 'ro',
+      isEmpty: (result) =>
+        ((result as { workspaces?: unknown[] }).workspaces ?? []).length === 0,
+      args: z.object({}),
+      execute: async () => this.list(),
+    };
+  }
+
+  list(): unknown {
+    const workspaces = this.workspaces.list().map((name) => {
+      const info = this.inspect(name);
+      return {
+        name,
+        bytes: info.bytes,
+        over_quota: info.over_quota,
+        ...(info.last_run_at ? { last_run_at: info.last_run_at } : {}),
+        files_mounted: true,
+        network: [],
+      };
+    });
+    const status = this.sandbox.status();
+    if (!status.ok) {
+      return { available: false, reason: status.reason, message: status.message, workspaces };
+    }
+    return { available: true, workspaces };
+  }
+
+  /**
+   * Size and last run of one workspace. Measured under its lock; a workspace a
+   * run holds is reported as last measured, since the service touches a
+   * workspace only while holding its lock (§38.1).
+   */
+  private inspect(name: string): WorkspaceInfo {
+    const release = this.workspaces.tryLock(name);
+    if (!release) return this.measured.get(name) ?? { bytes: 0, over_quota: false };
+    try {
+      const abs = this.workspaces.dir(name);
+      let lastRunAt = this.measured.get(name)?.last_run_at;
+      if (!lastRunAt) {
+        const stdout = resolveWorkspacePath(abs, '.run/stdout');
+        if (!('error' in stdout)) {
+          try {
+            const st = fs.lstatSync(stdout.abs);
+            if (st.isFile()) lastRunAt = st.mtime.toISOString();
+          } catch {
+            /* never ran */
+          }
+        }
+      }
+      return this.measure(name, lastRunAt);
+    } finally {
+      release();
+    }
+  }
+
+  private exportTool(): ToolDefinition {
+    return {
+      name: 'code.export',
+      description:
+        "Copy one file from a code workspace into the file store, committed — the only way a run's output reaches the store.",
+      tier: 'se',
+      args: z.object({
+        workspace: nameArg,
+        path: z.string().min(1).describe('path in the workspace'),
+        to: z.string().min(1).describe('file-store path'),
+        message: z.string().min(1).describe('git commit message, one line'),
+      }),
+      execute: async (args) => this.export(args),
+    };
+  }
+
+  export(args: { workspace: string; path: string; to: string; message: string }): unknown {
+    const unavailable = this.sandbox.unavailable();
+    if (unavailable) return unavailable;
+    const name = args.workspace;
+    if (!validWorkspaceName(name)) return invalidWorkspace(name);
+    const kind = this.workspaces.kind(name);
+    if (kind === 'other') return notAWorkspace(name);
+    if (kind === 'absent') {
+      return toolError('not_found', `there is no workspace called ${name}`);
+    }
+    const release = this.workspaces.tryLock(name);
+    if (!release) {
+      return toolError('busy', `a run is going in workspace ${name}; export once it ends`);
+    }
+    try {
+      const resolved = resolveWorkspacePath(this.workspaces.dir(name), args.path);
+      if ('error' in resolved) return resolved;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(resolved.abs);
+      } catch {
+        return toolError('not_found', `${resolved.rel} does not exist in workspace ${name}`);
+      }
+      if (!st.isFile()) {
+        return toolError(
+          'not_a_file',
+          `${resolved.rel} is not a regular file; export one file`,
+        );
+      }
+      if (st.size > CODE_EXPORT_MAX_MB * MB) {
+        return toolError(
+          'too_large',
+          `${resolved.rel} is ${(st.size / MB).toFixed(1)} MB; one export is at most ${CODE_EXPORT_MAX_MB} MB`,
+        );
+      }
+      // O_NOFOLLOW on the last component too: the resolver saw a regular file,
+      // and the open must not meet anything else.
+      let data: Buffer;
+      try {
+        const fd = fs.openSync(resolved.abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        try {
+          data = fs.readFileSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch (e) {
+        return toolError('not_a_file', `${resolved.rel} could not be read (${fsCode(e)})`);
+      }
+      return writeToStore(this.deps.files, args.to, data, args.message);
+    } finally {
+      release();
+    }
+  }
+}
+
+/**
+ * The `code` integration exists on Linux only (§38): on any other platform it
+ * is not registered at all — no tools, no catalog line.
+ */
+export function codeServiceFor(platform: NodeJS.Platform, deps: CodeDeps): CodeService | null {
+  return platform === 'linux' ? new CodeService(deps) : null;
+}
+
+/**
+ * The errno code alone: a filesystem error's message carries the host path of
+ * the data dir, which has no business in a tool result.
+ */
+function fsCode(e: unknown): string {
+  return (e as NodeJS.ErrnoException).code ?? 'error';
+}
+
+function notAWorkspace(name: string): { error: string; message: string } {
+  return toolError(
+    'invalid_workspace',
+    `something that is not a workspace is in the way of ${name}; use another name`,
+  );
+}
+
+function invalidWorkspace(name: string): { error: string; message: string } {
+  return toolError(
+    'invalid_workspace',
+    `"${name}" is not a workspace name: 1–40 lower-case letters, digits and -, starting with a letter or digit`,
+  );
+}
+
+interface PlannedWrite {
+  abs: string;
+  rel: string;
+  content: string;
+}
+
+/**
+ * Every `files` key checked before anything is written (§38.3 step 2): through
+ * the resolver, against each other (one key may not be a directory another
+ * key needs as a file), and against what exists (a parent that is a regular
+ * file, a target that is a directory). Read-only; runs under the run lock.
+ */
+function planFiles(
+  workspaceAbs: string,
+  files: Record<string, string>,
+): PlannedWrite[] | InvalidPath {
+  const writes: PlannedWrite[] = [];
+  for (const [rel, content] of Object.entries(files)) {
+    const resolved = resolveWorkspacePath(workspaceAbs, rel);
+    if ('error' in resolved) return resolved;
+    writes.push({ ...resolved, content });
+  }
+  const refuse = (p: string, message: string): InvalidPath => ({
+    error: 'invalid_path',
+    path: p,
+    message,
+  });
+  const asFiles = new Set(writes.map((w) => w.rel));
+  for (const w of writes) {
+    const segments = w.rel.split('/');
+    for (let i = 1; i < segments.length; i += 1) {
+      const parent = segments.slice(0, i).join('/');
+      if (asFiles.has(parent)) {
+        return refuse(
+          w.rel,
+          `${parent} is written as a file in this call, so it cannot also be a directory`,
+        );
+      }
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(path.join(workspaceAbs, parent));
+      } catch {
+        break; // the rest is created
+      }
+      if (!st.isDirectory()) return refuse(w.rel, `${parent} exists and is not a directory`);
+    }
+    try {
+      if (!fs.lstatSync(w.abs).isFile()) {
+        return refuse(w.rel, `${w.rel} exists and is not a regular file`);
+      }
+    } catch {
+      /* new file */
+    }
+  }
+  return writes;
+}
+
+/**
+ * A `files` entry, written after the resolver passed it (§38.3 step 2):
+ * missing parents are created as real directories, and the file itself is
+ * opened without following a link.
+ */
+function writeWorkspaceFile(
+  workspaceAbs: string,
+  w: { abs: string; rel: string; content: string },
+): InvalidPath | null {
+  const refuse = (message: string): InvalidPath => ({
+    error: 'invalid_path',
+    path: w.rel,
+    message,
+  });
+  try {
+    const segments = w.rel.split('/');
+    let cursor = workspaceAbs;
+    for (const seg of segments.slice(0, -1)) {
+      cursor = path.join(cursor, seg);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(cursor);
+      } catch {
+        fs.mkdirSync(cursor);
+        continue;
+      }
+      if (!st.isDirectory()) return refuse(`${seg} is not a directory`);
+    }
+    try {
+      const st = fs.lstatSync(w.abs);
+      if (!st.isFile()) return refuse(`${w.rel} exists and is not a regular file`);
+    } catch {
+      /* new file */
+    }
+    const fd = fs.openSync(
+      w.abs,
+      fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_TRUNC |
+        fs.constants.O_NOFOLLOW,
+      0o644,
+    );
+    try {
+      fs.writeSync(fd, w.content);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return null;
+  } catch (e) {
+    // What the filesystem refuses (a name it will not take, no space) is the
+    // caller's path problem, not a crash.
+    return refuse(`${w.rel} could not be written (${fsCode(e)})`);
+  }
+}
+
+/**
+ * `.run/stdout` and `.run/stderr`, truncated for this run. A run may have left
+ * anything at those names — a link, a directory — so whatever is there that is
+ * not a regular file is removed (a link is removed, never followed) and the
+ * files are opened with `O_NOFOLLOW`. The descriptors are held for the whole
+ * run, so what the run does to the names meanwhile cannot redirect the writes.
+ */
+function openRunStreams(
+  workspaceAbs: string,
+): { stdout: number; stderr: number } | InvalidPath {
+  const runDir = path.join(workspaceAbs, '.run');
+  const clear = (p: string, keep: (st: fs.Stats) => boolean): void => {
+    try {
+      const st = fs.lstatSync(p);
+      if (!keep(st)) fs.rmSync(p, { recursive: true, force: true });
+    } catch {
+      /* absent */
+    }
+  };
+  clear(runDir, (st) => st.isDirectory());
+  fs.mkdirSync(runDir, { recursive: true });
+  const open = (file: string): number => {
+    const p = path.join(runDir, file);
+    clear(p, (st) => st.isFile());
+    return fs.openSync(
+      p,
+      fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_TRUNC |
+        fs.constants.O_NOFOLLOW,
+      0o644,
+    );
+  };
+  const stdout = open('stdout');
+  try {
+    return { stdout, stderr: open('stderr') };
+  } catch (e) {
+    fs.closeSync(stdout);
+    return {
+      error: 'invalid_path',
+      path: '.run/stderr',
+      message: `.run/stderr could not be opened (${fsCode(e)})`,
+    };
+  }
+}
+
+/**
+ * Into the store by the F.8 write rules, commit included (§38.3): text goes
+ * through the same write `files.write` uses, so the index and the marker scan
+ * see it; anything else is written as bytes, the way `web.download` saves one.
+ */
+function writeToStore(store: FileStore, to: string, data: Buffer, message: string): unknown {
+  try {
+    const abs = store.resolve(to);
+    let existed = false;
+    try {
+      const st = fs.lstatSync(abs);
+      if (st.isDirectory())
+        return toolError('is_directory', `${to} is a directory in the store`);
+      existed = true;
+    } catch {
+      /* new */
+    }
+    const text = asText(data);
+    if (text !== null) {
+      const r = store.write(to, text, message);
+      return { path: r.path, committed: r.committed, action: r.action };
+    }
+    const r = store.writeBinary(to, data, message);
+    return {
+      path: r.path,
+      committed: r.committed,
+      action: existed ? 'overwritten' : 'created',
+    };
+  } catch (e) {
+    if (e instanceof FileStoreError) return toolError(e.code, e.message);
+    if (e instanceof PathRejected) return toolError('path_rejected', e.reason);
+    throw e;
+  }
+}
+
+function asText(data: Buffer): string | null {
+  if (looksBinary(data)) return null;
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
+  } catch {
+    return null;
+  }
+}

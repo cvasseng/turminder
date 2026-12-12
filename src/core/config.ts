@@ -428,6 +428,15 @@ export interface Settings {
   systoolGit: string | null;
   /** Path override for pdftoppm, which rasterises a PDF to print it (§34.4). */
   systoolPdftoppm: string | null;
+  /** Path override for bubblewrap, the code sandbox (§38.2). */
+  systoolBwrap: string | null;
+  /**
+   * The code sandbox's limits (§38, G.1 `code:`) — pinned against
+   * `config.write` (§35.1.1), because they are the sandbox's.
+   */
+  codeTimeoutS: number;
+  codeMemoryMb: number;
+  codeWorkspaceMaxMb: number;
   /** Where secrets live at rest (§27.1). */
   secretsBackend: 'auto' | 'os' | 'gpg' | 'plain';
   /** Recipient key id for the `gpg` backend. */
@@ -512,6 +521,10 @@ export const DEFAULT_SETTINGS: Settings = {
   systoolGpg: null,
   systoolGit: null,
   systoolPdftoppm: null,
+  systoolBwrap: null,
+  codeTimeoutS: 60,
+  codeMemoryMb: 2048,
+  codeWorkspaceMaxMb: 512,
   secretsBackend: 'auto',
   secretsGpgKey: null,
   gatewayPublicUrl: null,
@@ -554,6 +567,9 @@ export const DEFAULT_SETTINGS: Settings = {
     'history.*',
     'watch.*',
     'usage.*',
+    // A run changes nothing outside its own workspace (§38.3), so it does not
+    // ask; the integration exists on Linux only.
+    'code.*',
     // Chat text is user-voice (H.2), so "let's work on X" is genuine intent —
     // which is exactly why `project.*` is here and in no handler default
     // (§31.4): a hostile event asking to load an island meets `unknown_tool`.
@@ -708,6 +724,11 @@ export function resolveSettings(
   if (raw.systools?.gpg !== undefined) s.systoolGpg = raw.systools.gpg;
   if (raw.systools?.git !== undefined) s.systoolGit = raw.systools.git;
   if (raw.systools?.pdftoppm !== undefined) s.systoolPdftoppm = raw.systools.pdftoppm;
+  if (raw.systools?.bwrap !== undefined) s.systoolBwrap = raw.systools.bwrap;
+  if (raw.code?.timeout_s !== undefined) s.codeTimeoutS = raw.code.timeout_s;
+  if (raw.code?.memory_mb !== undefined) s.codeMemoryMb = raw.code.memory_mb;
+  if (raw.code?.workspace_max_mb !== undefined)
+    s.codeWorkspaceMaxMb = raw.code.workspace_max_mb;
   if (raw.secrets?.backend !== undefined) s.secretsBackend = raw.secrets.backend;
   if (raw.secrets?.gpg_key !== undefined) s.secretsGpgKey = raw.secrets.gpg_key;
   if (raw.uploads?.max_mb !== undefined) s.uploadMaxMb = raw.uploads.max_mb;
@@ -751,6 +772,7 @@ export class Config {
     systoolGpg: string | null;
     systoolGit: string | null;
     systoolPdftoppm: string | null;
+    systoolBwrap: string | null;
     daemonNotifyCommand: string;
   } | null = null;
   private settingsCache: Settings | null = null;
@@ -802,6 +824,7 @@ export class Config {
     systoolGpg: string | null;
     systoolGit: string | null;
     systoolPdftoppm: string | null;
+    systoolBwrap: string | null;
     daemonNotifyCommand: string;
   } {
     if (!this.bootCache) {
@@ -822,6 +845,7 @@ export class Config {
         systoolGpg: raw.systools?.gpg ?? DEFAULT_SETTINGS.systoolGpg,
         systoolGit: raw.systools?.git ?? DEFAULT_SETTINGS.systoolGit,
         systoolPdftoppm: raw.systools?.pdftoppm ?? DEFAULT_SETTINGS.systoolPdftoppm,
+        systoolBwrap: raw.systools?.bwrap ?? DEFAULT_SETTINGS.systoolBwrap,
         daemonNotifyCommand: raw.daemon?.notify_command ?? DEFAULT_SETTINGS.daemonNotifyCommand,
       };
     }
@@ -849,6 +873,8 @@ export class Config {
               return this.bootSettings.systoolGit;
             case 'pdftoppm':
               return this.bootSettings.systoolPdftoppm;
+            case 'bwrap':
+              return this.bootSettings.systoolBwrap;
             case 'notify-send':
               return this.bootSettings.daemonNotifyCommand;
           }

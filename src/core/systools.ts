@@ -10,7 +10,7 @@ const l = log('systools');
  * is the whitelist: reaching for a binary that is not here is a spec change,
  * not an implementation decision — the same rule App. J applies to npm.
  */
-export type SystoolName = 'chromium' | 'notify-send' | 'gpg' | 'git' | 'pdftoppm';
+export type SystoolName = 'chromium' | 'notify-send' | 'gpg' | 'git' | 'pdftoppm' | 'bwrap';
 
 export interface SystoolContract {
   name: SystoolName;
@@ -32,6 +32,11 @@ export interface SystoolContract {
   versionStream?: 'stdout' | 'stderr';
   /** Refuse anything older: the flags we pin did not exist before this. */
   minMajor?: number;
+  /**
+   * The same refusal for a tool whose major says nothing: bubblewrap is still
+   * 0.x, so its floor is a whole dotted version, compared part by part.
+   */
+  minVersion?: string;
   /** Said to the user, verbatim, when the binary is absent. */
   hint: string;
   /**
@@ -85,6 +90,18 @@ export const SYSTOOL_CONTRACTS: Record<SystoolName, SystoolContract> = {
     versionStream: 'stderr',
     hint: 'install poppler-utils (Debian/Ubuntu: apt install poppler-utils; Fedora: dnf install poppler-utils; macOS: brew install poppler) or set systools.pdftoppm in config/turminder.yaml — without it, printing a PDF works only on printers that read PDF themselves',
   },
+  bwrap: {
+    name: 'bwrap',
+    candidates: ['bwrap'],
+    versionArgs: ['--version'],
+    versionRe: /bubblewrap (\d+)\.\d+(?:\.\d+)?/,
+    // The §38.2 invocation is pinned against 0.8.0, the release the container
+    // image's measurement was made with (§38.6). Present is not enough either:
+    // the sandbox probe in `src/code/sandbox.ts` then builds one, because a
+    // binary can be installed and still be forbidden its namespaces.
+    minVersion: '0.8.0',
+    hint: 'install bubblewrap (Debian/Ubuntu: apt install bubblewrap; Fedora: dnf install bubblewrap; Arch: pacman -S bubblewrap) or set systools.bwrap in config/turminder.yaml',
+  },
   'notify-send': {
     name: 'notify-send',
     candidates: ['notify-send'],
@@ -103,7 +120,25 @@ export interface SystoolProbe {
   version?: string;
   /** Why not, when `ok` is false. Present for logs and `turminder doctor`. */
   reason?: string;
+  /**
+   * A candidate answered, with a version below the contract's floor. Lets a
+   * caller tell "too old" from "missing" without parsing `reason` (§38.2's
+   * `bwrap_too_old` and `bwrap_missing` are different instructions).
+   */
+  outdated?: true;
   hint: string;
+}
+
+/** Numeric dotted-version comparison: `a < b`. Missing parts count as 0. */
+export function versionBelow(a: string, b: string): boolean {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const x = pa[i] ?? 0;
+    const y = pb[i] ?? 0;
+    if (x !== y) return x < y;
+  }
+  return false;
 }
 
 /** The honest-degradation result shape a tool returns (§23.1, App. F.14). */
@@ -251,6 +286,7 @@ export class SystoolRegistry {
     // reports as a typo instead of silently falling through to a PATH hit.
     const candidates = configured ? [configured] : contract.candidates;
     const failures: string[] = [];
+    let outdated = false;
     if (contract.probeByPath) {
       for (const command of candidates) {
         const found = this.lookup(command);
@@ -276,6 +312,13 @@ export class SystoolRegistry {
       const major = Number(match[1]);
       if (contract.minMajor !== undefined && major < contract.minMajor) {
         failures.push(`${command}: version ${version} is older than ${contract.minMajor}`);
+        outdated = true;
+        continue;
+      }
+      const dotted = /\d+(?:\.\d+)*/.exec(version)?.[0] ?? '';
+      if (contract.minVersion !== undefined && versionBelow(dotted, contract.minVersion)) {
+        failures.push(`${command}: version ${dotted} is older than ${contract.minVersion}`);
+        outdated = true;
         continue;
       }
       return { name, ok: true, command, version, hint: contract.hint };
@@ -284,6 +327,7 @@ export class SystoolRegistry {
       name,
       ok: false,
       reason: failures.join('; ') || 'no candidate binary',
+      ...(outdated ? { outdated: true as const } : {}),
       hint: contract.hint,
     };
   }
