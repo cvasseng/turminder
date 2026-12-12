@@ -74,6 +74,12 @@ export interface ToolHubDeps {
    */
   webResolve?: Resolver;
   /**
+   * `web.screenshot` (§23.7), built by the service: it needs the sockets its
+   * proxy runs on, which only `net` opens, and the chromium systool. Joins
+   * the other `web.*` tools; absent where nothing built it.
+   */
+  webScreenshot?: ToolDefinition[];
+  /**
    * The clock and timer the reconnect backoff runs on. Substitutable so a test
    * can pin the schedule without sleeping through it (constitution rule 4).
    */
@@ -230,6 +236,7 @@ export class ToolHub {
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
           ...(deps.webResolve ? { resolve: deps.webResolve } : {}),
         }),
+        ...(deps.webScreenshot ?? []),
       ],
       skills: skillTools(deps.skills),
       usage: usageTools({ trace: deps.repos.trace }),

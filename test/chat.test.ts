@@ -526,7 +526,8 @@ describe('onboarding (plan §3c)', () => {
      * `web.download` is in here because it inherits `web.*` deliberately
      * (App. F.7, §23.6): it writes the store, but so does `files.write`, and
      * it is bounded by `download_max_mb` and the same URL policy `web.fetch`
-     * runs under.
+     * runs under. `web.screenshot` is drawn too, at the `confirm` level
+     * (App. F.7, §23.7): visible, and it asks every time.
      */
     expect(tools.sort()).toEqual([
       'deliver.notify',
@@ -552,6 +553,7 @@ describe('onboarding (plan §3c)', () => {
       'web.download',
       'web.fetch',
       'web.query',
+      'web.screenshot',
       'web.search',
     ]);
     // Emitting events onto its own loop is a handler's business, not chat's.

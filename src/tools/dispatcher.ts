@@ -30,7 +30,18 @@ export type ConfirmOutcome =
  * and suspends the run until a click, the delivery's expiry, the call's abort
  * signal, or shutdown.
  */
-export type ConfirmFn = (call: DispatchCall, handle: ToolHandle) => Promise<ConfirmOutcome>;
+export type ConfirmFn = (call: DispatchCall, handle: ToolHandle) => Promise<ConfirmAnswer>;
+
+/**
+ * An outcome, or an approval that carries the basis the tool's summary
+ * recorded (§35.3) — what the human was shown, handed back to the tool. Only
+ * an approval carries one; every other ending is the bare outcome.
+ */
+export type ConfirmAnswer =
+  | ConfirmOutcome
+  | { outcome: 'approved'; basis: unknown }
+  /** The tool's summary refused the call; nobody was asked and it never runs. */
+  | { outcome: 'refused'; error: string; message: string };
 
 /**
  * The default for dispatchers built with no `confirm` globs at all — the embed
@@ -173,16 +184,28 @@ export class GrantedDispatcher implements ToolDispatcher {
       return this.ungranted(call.name, traceArgs);
     }
 
+    let confirmed: { basis?: unknown } | undefined;
     if (gated.includes(handle)) {
       // The run's own clock stops for the human (§35.3.3); the card's
       // `expires_at` is this wait's deadline.
       call.onConfirmWait?.(true);
-      let outcome: ConfirmOutcome;
+      let answer: ConfirmAnswer;
       try {
-        outcome = await this.confirm(call, handle);
+        answer = await this.confirm(call, handle);
       } finally {
         call.onConfirmWait?.(false);
       }
+      if (typeof answer !== 'string' && answer.outcome === 'refused') {
+        // Refused by the tool's own rules before anyone was asked (§23.7):
+        // nobody declined it, so it carries no `denied`.
+        return {
+          ok: false,
+          output: toolError(answer.error, answer.message),
+          ...traceArgs,
+          ...(handle.external ? { source: handle.source } : {}),
+        };
+      }
+      const outcome = typeof answer === 'string' ? answer : answer.outcome;
       if (outcome !== 'approved') {
         const { error, message, denied } = CONFIRM_REFUSALS[outcome];
         return {
@@ -213,6 +236,10 @@ export class GrantedDispatcher implements ToolDispatcher {
         return this.ungranted(call.name, traceArgs);
       }
       handle = still;
+      // The tool is told a human approved this very call, and what they were
+      // shown (§35.3). Set here and nowhere else: only this path is approval.
+      confirmed =
+        typeof answer === 'string' || !('basis' in answer) ? {} : { basis: answer.basis };
     }
 
     try {
@@ -225,11 +252,14 @@ export class GrantedDispatcher implements ToolDispatcher {
       // that sent a model re-sending its writes (2026-08-30).
       const outcome = await handle.call(
         call.args,
-        call.signal || call.runWindow !== undefined
+        call.signal || call.runWindow !== undefined || confirmed || this.ctx.confirmed
           ? {
               ...this.ctx,
               ...(call.signal ? { signal: call.signal } : {}),
               ...(call.runWindow !== undefined ? { runWindow: call.runWindow } : {}),
+              // Never inherited from the run's context: only the approval above
+              // confirms a call.
+              confirmed,
             }
           : this.ctx,
       );

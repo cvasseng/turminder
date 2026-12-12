@@ -3,7 +3,7 @@ import { msUntil } from '../core/time.js';
 import type { Config } from '../core/config.js';
 import { describeConfirm } from './confirm-summary.js';
 import type { ToolHandle } from '../tools/types.js';
-import type { ConfirmOutcome } from '../tools/dispatcher.js';
+import type { ConfirmAnswer, ConfirmOutcome } from '../tools/dispatcher.js';
 import type { DispatchCall } from '../model/dispatcher.js';
 import type { Outbox } from '../egress/outbox.js';
 
@@ -70,29 +70,57 @@ export class ConfirmBroker {
     return name ?? 'The assistant';
   }
 
-  /** Ask the human (§35.3.3). Never rejects: every ending is an outcome. */
-  request(
+  /**
+   * Ask the human (§35.3.3). Never rejects: every ending is an outcome. An
+   * approval of a tool whose summary recorded a basis comes back carrying it
+   * (§35.3), for the dispatcher to hand to the tool.
+   */
+  async request(
     call: DispatchCall,
     handle: ToolHandle,
     ctx: { runId: string | null; eventId: string | null; handlerName?: string | null },
-  ): Promise<ConfirmOutcome> {
+  ): Promise<ConfirmAnswer> {
     const runId = ctx.runId;
     if (!runId) {
       l.warn({ tool: call.name }, 'no run id to correlate a confirmation');
-      return Promise.resolve('no_run');
+      return 'no_run';
     }
     // After shutdown has begun (§35.3.3): a card now would hold `stop()` until
     // it expired, for a question the process will not be here to hear.
-    if (this.closed) return Promise.resolve('interrupted');
+    if (this.closed) return 'interrupted';
     const signal = call.signal;
     // A run already stopped asks nobody: a card for a dead question would be
     // the very thing §35.3.4 exists to retract.
-    if (signal?.aborted) return Promise.resolve('stopped');
+    if (signal?.aborted) return 'stopped';
 
-    const described = describeConfirm(handle, call.args, {
+    const described = await describeConfirm(handle, call.args, {
       actor: this.actor(ctx.handlerName),
       dataDir: this.config.home.root,
+      ...(signal ? { signal } : {}),
     });
+    // The summary may have taken a lookup's time (§35.3): whatever ended
+    // meanwhile still ends the question before anyone is shown it.
+    if (this.closed) return 'interrupted';
+    if (signal?.aborted) return 'stopped';
+    // The tool refuses this call before anyone is asked (§23.7): no card.
+    if (described.refuse) {
+      l.info({ run: runId, tool: call.name }, 'refused before asking');
+      return { outcome: 'refused', ...described.refuse };
+    }
+    const outcome = await this.wait(call, runId, ctx.eventId, signal, described);
+    return outcome === 'approved' && described.basis !== undefined
+      ? { outcome, basis: described.basis }
+      : outcome;
+  }
+
+  /** Queue the card and wait for its one ending. */
+  private wait(
+    call: DispatchCall,
+    runId: string,
+    eventId: string | null,
+    signal: AbortSignal | undefined,
+    described: Awaited<ReturnType<typeof describeConfirm>>,
+  ): Promise<ConfirmOutcome> {
     const delivery = this.outbox.queue({
       intent: 'confirm',
       payload: {
@@ -108,7 +136,7 @@ export class ConfirmBroker {
         ],
       },
       createdByRun: runId,
-      eventId: ctx.eventId,
+      eventId,
     });
 
     return new Promise<ConfirmOutcome>((resolve) => {

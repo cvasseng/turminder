@@ -965,9 +965,9 @@ describe('print.* tools (App. F.19)', () => {
     expect(JSON.stringify(devices)).not.toContain('PASSWORD');
   });
 
-  it('puts pages and copies in front of whoever approves it', () => {
+  it('puts pages and copies in front of whoever approves it', async () => {
     const list = tools([DEVICE], (async () => new Response('')) as typeof globalThis.fetch);
-    const summary = tool(list, 'print.document').confirmSummary!({
+    const summary = await tool(list, 'print.document').confirmSummary!({
       path: 'notes/lease.pdf',
       copies: 3,
       pages: '2-7',

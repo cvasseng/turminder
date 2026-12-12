@@ -2092,6 +2092,14 @@ under their own grants.
   wrote, exposed under its own tool name or bound to a handler directly.
   v1 reaches it as `code.run {workspace, command}`; a registered tool
   changes the tool list, which §20–21 make a decision of its own. (§38)
+- **The assistant looking at a picture in the store** — a screenshot, a
+  scan, a chart it made. Today only an image the user attaches reaches the
+  model (§26.3); a tool result that puts an image into context is a change
+  to context assembly (§20) and gets its own design. (§23.7)
+- **Browsing by script** — Playwright scripts the assistant writes and runs
+  in the code sandbox against hosts granted to that workspace. Chromium
+  starts inside the sandbox on a plain host; inside a container the sandbox
+  has no `/proc`, which is being measured first. (§38)
 - **A history of each workspace** — an audit trail and undo for code that
   persists. Built once and removed before shipping; it comes back only as a
   step that runs entirely inside the sandbox, survives being interrupted,
@@ -4351,6 +4359,89 @@ The fix is one hop, not a second reader:
   `web.download` and then `docs.outline`. This is the §23.5 rule again —
   errors teach — and it is the difference between a model reporting "I
   can't read PDFs" and a model reading the PDF.
+
+### 23.7 A page as a picture (normative)
+
+`web.screenshot` renders a page in headless Chromium and saves it as a PNG
+in the file store. Owner's request, 2026-12-12: public pages and pages on
+the owner's own network, **asked about each time**.
+
+- **It asks.** In the default chat grant `web.screenshot` sits at the
+  `confirm` level (F.7), public or private target alike. The confirm's
+  summary is the server's (§35.3): the scheme, the host **with its port
+  when one is given**, and the path (the query is left out), and either
+  *"on the public internet"* or *"on your network"*, decided from the addresses the
+  host resolves to — never from anything the model wrote. **The approval
+  covers what was shown, and nothing wider.** A confirm can wait a long
+  time, and a name can answer differently when the capture finally runs:
+  the tool is handed back which of the two the human was shown (§35.3,
+  the summary's *basis*), resolves again, and when the question said
+  "public internet" a private answer now is `url_refused`, naming the
+  host. "On your network" allows either.
+- **Anything the model wrote that the question shows** — the save path, a
+  URL that will not parse — is shown as one line under §14.2 item 6: it
+  cannot add a line of its own to the question, in the card or in the
+  plain text a phone or a speaker gets.
+- **Never the machine itself.** A target that is, or resolves to, a
+  loopback address is `url_refused` before anyone is asked, whatever the
+  settings: on loopback are the service's own port and whatever else the
+  host runs for itself, and a picture of those is not something to ask a
+  person about. (This is stricter than `web.fetch`, which may read the
+  owner's loopback services under its setting; a browser executes what it
+  loads.)
+- **URL policy** otherwise is `web.fetch`'s (F.5): http(s) only, no
+  credentials in the URL, metadata addresses refused. A private-address target is allowed
+  when a human confirmed this call, or when
+  `web.fetch_allow_private_hosts` is set; under a grant that does not ask
+  (a handler's `tools`) and without that setting it is `url_refused`, as
+  for `web.fetch`.
+- **The page does not get the network; the proxy does.** A rendered page
+  makes its own requests — scripts, images, redirects — and from inside
+  the service's network those can reach the router, other services, the
+  service itself. So Chromium is started with every request routed through
+  the egress proxy of §38.4 (`--proxy-server` at a loopback port opened for
+  this one call, proxy bypass list empty) under this policy: the target
+  host is allowed, private or not, per the rule above; **every other host
+  must resolve to public addresses only**; loopback and metadata addresses
+  never pass. A page on the public internet therefore cannot make the
+  browser fetch something on the owner's network, and a page on the
+  owner's network can load its own assets and public ones. **Ports:** the
+  target's host may be reached on the target's own port and on 80 and 443;
+  every other host on 80 and 443 only — a confirmed page on the owner's
+  network does not get the browser as a way to that machine's other
+  services. Chromium is started with an environment of its own (a path, a
+  home inside the temporary profile, a locale, `TZ=UTC`) and nothing of
+  the service's, and with its form-autofill and other reporting to its
+  maker switched off as far as flags allow.
+- **Where the page ends up is checked at the end.** If the page's own
+  address is one the proxy answered for itself — refused, or could not
+  resolve or reach — by a redirect, a script or a timed refresh, during
+  the wait as well as before it, the result is `screenshot_failed` naming
+  that host and port, never a picture of the proxy's own message. The
+  address is read again **after** the picture is taken, and a picture
+  whose page moved on meanwhile is thrown away the same way. A refused *part* of a page
+  that did load is not a failure.
+- **Mechanics.** The §23.1 `chromium` systool, driven by `playwright-core`
+  (App. J; it brings no browser of its own) with the same non-interactive
+  flags as the print pipeline (§23.4) and Chromium's own sandbox on —
+  `--no-sandbox` is never used. A fresh profile in a temporary directory
+  per call, removed afterwards: no cookies, storage or cache outlive it.
+  The viewport is `width` × `height`; `full_page` captures the whole
+  scroll height up to `screenshot_max_height_px`, and never more than
+  `screenshot_max_megapixels` in all (App. A). A picture larger than
+  `screenshot_max_mb` is `too_large` and is not saved (a page of noise at
+  full size came to 126 MB). One capture runs at a time; others wait
+  their turn within their own timeout (`screenshot_max_concurrent`). The call waits
+  for the page's load event and then `wait_ms`, within
+  `screenshot_timeout_s` overall.
+- **The result is a file**, never bytes in a tool result (the §34.5 rule):
+  `path` defaults to `screenshots/<YYYY-MM-DD>-<host>[-<n>].png`, written
+  by the F.8 rules and committed; a given `path` must end in `.png`. The
+  result carries the final URL and the page's title as untrusted text
+  (H.2), each one line and cut at `screenshot_text_max_chars`. Profiles
+  left behind by a service that was killed mid-capture are removed at the
+  next start. Showing the picture to the model
+  itself is a separate capability (§16).
 
 ---
 
@@ -7433,6 +7524,29 @@ The confirm round-trip keeps its delivery, its card and its
 `notification.action` event (one loop, one audit trail). What changes is
 where the answer is applied and how the wait ends.
 
+**A tool is told that its call was confirmed, and on what basis.** A tool's
+confirm summary may be worked out asynchronously (it may need a lookup;
+the broker awaits it before the question is shown, for at most
+`confirm_summary_lookup_s` (App. A) and no longer than the run's abort
+allows; a summary that fails or does not answer in time falls back to
+what it can say, as before), and may carry a
+**basis**: a small value of the tool's own that says what the human was
+shown and is never displayed. When the human approves, the dispatcher
+passes the call to the tool marked `confirmed`, with that basis. Only an
+approved confirm sets it: a call under a grant that does not ask is not
+confirmed, and neither is a denied or expired one, which never runs. For
+bundled tools the mark travels with the rest of the call's context;
+external MCP servers are never sent it. `web.screenshot` (§23.7) is the
+first tool that reads it.
+
+**A summary may refuse the call instead of asking.** When the summary
+itself can tell that the call will be refused whatever anyone answers (a
+screenshot of the machine itself, §23.7), it says so with an
+`{error, message}`: no question is shown, the tool does not run, and that
+is the call's result, recorded as a refusal and not as a denial by the
+user. A summary can only stop a call this way; nothing it returns can let
+one through without the question being asked and approved.
+
 1. **The answer is applied at intake, not at processing.** When an `event`
    frame of type `notification.action` arrives on a device session, the
    session calls `ConfirmBroker.settle` **before** `intake.submit`, then
@@ -8576,6 +8690,9 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `speech_probe_max_candidates` | 3 | §10.9 — models a speech probe tries, in listing order, when none is named |
 | `web_fetch_max_redirects` | 5 | F.5 — redirect hops a fetch follows, each re-checked |
 | `web_fetch_max_body_mb` | 8 | F.5 — decompressed bytes of a page `web.fetch` / `web.query` will read; the rest is left unread |
+| `screenshot_timeout_s` / `screenshot_max_height_px` | 30s / 16384 | §23.7 — one `web.screenshot`; the tallest full-page capture |
+| `screenshot_max_megapixels` / `screenshot_max_mb` / `screenshot_max_concurrent` | 20 / 20 / 1 | §23.7 — the most pixels in one picture; the largest file saved; captures at once |
+| `screenshot_text_max_chars` / `confirm_summary_lookup_s` | 300 / 5s | §23.7, §35.3 — `title` and `final_url` in a result; the lookup a confirm summary may wait for |
 | `print_probe_timeout_s` | 10s | §34.1 — one IPP `Get-Printer-Attributes` or eSCL `ScannerCapabilities` call |
 | `print_discovery_window_s` | 4s | §34.3 — how long the mDNS listener stays open |
 | `print_sweep_concurrency` / `print_sweep_timeout_ms` | 32 / 400ms | §34.3 — the `/24` fallback sweep, only when mDNS found nothing |
@@ -9349,6 +9466,7 @@ itself during the §11.3 confirmation round-trip. No model ever requests one.
 | `web.search` | ro | `{query: string, max_results?: int=5, category?: "general"\|"news"\|"it"\|"science"}` | `{results: [{title, url, snippet, engine}]}` — result strings are untrusted (App. H.2); `{error: "search_failed", message, instance}` on an HTTP or network failure, with `message` ending `— if the search address is wrong, setup.configure {integration: "web"} changes it` (§19.6) |
 | `web.fetch` | ro | `{url: string, max_chars?: int=web.fetch_max_chars, format?: "text"\|"html"="text"}` | `{url, title?, content, truncated, redirected_from?, note?}` — extracted text (or raw HTML); content untrusted (App. H.2). `url` is the page that answered; `redirected_from` and its `note` appear when that is a different page from the one asked for (§37.1). Misses (error, empty, redirected) count toward the §37.2 target backstop, keyed by host. URL policy: http(s) only, no in-URL credentials, cloud-metadata addresses refused; private/LAN hosts gated by `web.fetch_allow_private_hosts` (default true). Readable types are an **allowlist**, not a blocklist (§23.6): `text/*`, `application/json`, `application/xml`, `+json`, `+xml`. Anything else → `{error: "unsupported_content", content_type, url, message}` whose message names `web.download` then `docs.outline` — it never extracts a document itself |
 | `web.download` | se | `{url: string, path?: string (store-relative; default `download_dir`/<name from the URL>.<ext from the content type>)}` | `{path, content_type, bytes, url}` — fetches a URL and writes the bytes into the files store, so `docs.outline`/`docs.read` (F.14), `print.document` (F.19) and the index can all reach it (§23.6). Same URL policy as `web.fetch` — one door, never two. `{error: "too_large", limit_mb, message}` above `download_max_mb`, checked against `Content-Length` *and* the bytes actually read; `{error: "fetch_failed"\|"url_refused", message}` otherwise. Side-effecting because it writes the user's store, and the file is kept on purpose |
+| `web.screenshot` | se | `{url: string, path?: string (file-store path; default `screenshots/<date>-<host>.png`), full_page?: bool=false, width?: int=1280 (320..2560), height?: int=800 (240..2160), wait_ms?: int=0 (≤ 10000), message?: string (commit message)}` | `{path, mime: "image/png", bytes, width, height, final_url, title, committed: bool, untrusted: true}` — §23.7. `{error: "url_refused", message}` (the F.5 policy, or a private target nobody confirmed), `{error: "systool_missing", …}` when chromium is absent, `{error: "screenshot_failed"\|"timeout"\|"too_large"\|"write_failed", message}` (the message names a host the proxy refused when that is why; `write_failed` is a store failure that is not about the path, as for `web.download`), plus F.8's path errors for `path` |
 | `web.query` | ro | `{url: string, selector?: string (CSS), find?: string (text search), attr?: string, max_matches?: int=20}` | `{url, matches: [...], match_count, truncated, redirected_from?, note?}` — pull specific things from a page instead of reading it whole. `redirected_from`/`note` and the §37.2 miss rule exactly as `web.fetch` (§37.1) |
 
 `web.query` semantics (all content untrusted per H.2; same URL policy as
@@ -9609,7 +9727,8 @@ workspace; the integration exists on Linux only), `deliver.notify`, `docs.*`, `h
 with `files.delete` at the `confirm` level, `web.download` inheriting
 `web.*` deliberately (§23.6 — it writes the store, but so does `files.write`,
 and it is bounded by `download_max_mb` and the same URL policy `web.fetch`
-runs under), `embeds.*` with
+runs under), `web.screenshot` at the `confirm` level (§23.7 — it asks for
+public and private targets alike), `embeds.*` with
 `embeds.promote` and `embeds.delete` at the `confirm` level, and `setup.*`
 with `setup.deactivate` at the `confirm` level. Onboarding grant:
 `config.read`, `config.write`, `setup.token_create` (the "connect your
@@ -10711,6 +10830,7 @@ for manifests, tool conventions, sources, activation wiring, and tests.
 | FS watch | `chokidar` | RAG reindex |
 | HTML parsing | `cheerio` | `web.query` selectors + table→rows (App. F.5) |
 | Tests | `vitest` | |
+| Browser driving | `playwright-core` | §23.7; drives the §23.1 `chromium` systool, downloads no browser (owner, 2026-12-12) |
 | PDF read | `pdfjs-dist` | pure npm, no system deps (§23.5) |
 | DOCX read | `docx2js` | own library (cvasseng), pinned; OpenXML → JSON, read-only (§23.5) |
 | OS vault | `@napi-rs/keyring` | keyring-rs bindings, prebuilt; §27.1 `os` backend only — lazy-imported, never loaded under other backends |

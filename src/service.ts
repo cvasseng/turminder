@@ -58,6 +58,8 @@ import { docsTools } from './tools/integrations/docs.js';
 import { codeServiceFor, type CodeService } from './tools/integrations/code.js';
 import { connectEgress, listenEgress, resolveEgress } from './net/egress-listener.js';
 import { ChromiumPrinter, TransientDocs } from './docs/print.js';
+import { ChromiumShooter, sweepScreenshotProfiles } from './docs/screenshot.js';
+import { webScreenshotTools } from './tools/integrations/web-screenshot.js';
 import { ChatExecutor } from './chat/executor.js';
 import { FormBroker } from './chat/forms.js';
 import { RevealBroker } from './chat/reveals.js';
@@ -702,6 +704,9 @@ export class Service {
       egress: { listen: listenEgress, connect: connectEgress, resolve: resolveEgress },
     });
 
+    // A capture killed with the service left its profile behind (§23.7).
+    sweepScreenshotProfiles();
+
     this.toolHub = await ToolHub.create({
       home: this.app.home,
       config: this.app.config,
@@ -788,6 +793,17 @@ export class Service {
       },
       ...(this.opts.fetch ? { fetch: this.opts.fetch } : {}),
       ...(this.opts.webResolve ? { webResolve: this.opts.webResolve } : {}),
+      // The browser reaches the network only through a proxy on these sockets (§23.7).
+      webScreenshot: webScreenshotTools({
+        settings: () => this.app.config.settings,
+        files: this.files,
+        zone: () => this.app.config.identity()?.frontmatter.timezone ?? 'UTC',
+        shooter: new ChromiumShooter({
+          systools: this.app.systools,
+          sockets: { listen: listenEgress, connect: connectEgress, resolve: resolveEgress },
+        }),
+        ...(this.opts.webResolve ? { resolve: this.opts.webResolve } : {}),
+      }),
     });
 
     if (this.opts.watchMemory !== false) {

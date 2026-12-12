@@ -30,6 +30,15 @@ export interface ToolContext {
    * for the run, two identical calls get the same shape.
    */
   runWindow?: number;
+  /**
+   * Set only when a human approved this very call at a `confirm` (§35.3): a
+   * call under a grant that does not ask is not confirmed, and a denied or
+   * expired one never runs. `basis` is what the tool's own summary said the
+   * human was shown (`ConfirmLines.basis`), so an approval covers that and
+   * nothing wider (§23.7). Bundled tools only — never sent to an external
+   * server.
+   */
+  confirmed?: { basis?: unknown };
 }
 
 export const META_KEY = 'turminder';
@@ -133,8 +142,15 @@ export interface ToolDefinition<A = any> {
    * not the tool's business, because a handler-gated call has to say *which
    * handler* is asking. Display text only: never a secret, never a value the
    * model wrote about itself.
+   *
+   * It may be asynchronous when what the human must be told needs a lookup
+   * (§35.3) — the broker awaits it before the question is shown, for at most
+   * `confirm_summary_lookup_s` and no longer than the run's abort allows, and
+   * `opts.signal` fires when that time is up so the summary can still say
+   * what it knows. A summary that throws, rejects or does not answer in time
+   * falls back to the generic lines.
    */
-  confirmSummary?(args: A): ConfirmLines;
+  confirmSummary?(args: A, opts?: ConfirmSummaryOptions): ConfirmLines | Promise<ConfirmLines>;
   /**
    * What a successful call changed, in one terse phrase for the run record
    * (§20.2): `created embed <id> "<title>" (persistent; bindings: a, b)`,
@@ -153,6 +169,25 @@ export interface ToolDefinition<A = any> {
 export interface ConfirmLines {
   action: string;
   lines: { label: string; value: string }[];
+  /**
+   * What the human is being shown, in the tool's own small value (§35.3) —
+   * never rendered, never sent to a device. Handed back to the tool as
+   * `ToolContext.confirmed.basis` when the call is approved. JSON only: it
+   * crosses the in-process MCP transport.
+   */
+  basis?: unknown;
+  /**
+   * This call is refused before anyone is asked (§23.7: a target that is the
+   * machine itself). The tool does not run and this is its result. A summary
+   * can only stop a call this way, never let one through.
+   */
+  refuse?: { error: string; message: string };
+}
+
+/** What the broker hands a summary that may need to look something up (§35.3). */
+export interface ConfirmSummaryOptions {
+  /** Fires when the summary's time is up, or the run was stopped. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -184,7 +219,10 @@ export interface ToolHandle {
   /** Content-bearing arg fields to stub after execution (§20.6). */
   bulkArgs?: readonly string[];
   /** This tool's own words for an approval dialog (§7.3); bundled only. */
-  confirmSummary?(args: unknown): ConfirmLines;
+  confirmSummary?(
+    args: unknown,
+    opts?: ConfirmSummaryOptions,
+  ): ConfirmLines | Promise<ConfirmLines>;
   /** The run-record phrase for a successful call (§20.2); bundled only. */
   effect?(args: unknown, result: unknown): string | null;
   call(args: unknown, ctx: ToolContext): Promise<ToolCallOutcome>;

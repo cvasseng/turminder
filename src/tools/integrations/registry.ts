@@ -87,8 +87,8 @@ const ALL_MANIFESTS: IntegrationManifest[] = [
   core('events', 'Emitting events onto the assistant’s own loop.', ['events.emit']),
   core(
     'web',
-    'Web search, reading a page, pulling named pieces out of one, and saving a document from a URL.',
-    ['web.search', 'web.fetch', 'web.query', 'web.download'],
+    'Web search, reading a page, pulling named pieces out of one, saving a document from a URL, and a screenshot of a page.',
+    ['web.search', 'web.fetch', 'web.query', 'web.download', 'web.screenshot'],
     undefined,
     [
       {

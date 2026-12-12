@@ -13,6 +13,7 @@ import type { McpYaml } from '../../core/config-schemas.js';
 import {
   META_KEY,
   type ConfirmLines,
+  type ConfirmSummaryOptions,
   type ToolContext,
   type ToolDefinition,
   type ToolHandle,
@@ -85,7 +86,7 @@ export class McpConnection {
      */
     private readonly summaries: ReadonlyMap<
       string,
-      (args: unknown) => ConfirmLines
+      (args: unknown, opts?: ConfirmSummaryOptions) => ConfirmLines | Promise<ConfirmLines>
     > = new Map(),
     /**
      * Tools that wait on a person, and how long that wait may take in seconds
@@ -204,7 +205,13 @@ export class McpConnection {
         .filter((d) => d.confirmSummary)
         .map(
           (d) =>
-            [d.name, d.confirmSummary!.bind(d) as (args: unknown) => ConfirmLines] as const,
+            [
+              d.name,
+              d.confirmSummary!.bind(d) as (
+                args: unknown,
+                opts?: ConfirmSummaryOptions,
+              ) => ConfirmLines | Promise<ConfirmLines>,
+            ] as const,
         ),
     );
     const awaitsHuman = new Map(
@@ -346,6 +353,12 @@ export class McpConnection {
               // server's business: the hub caps its results either way.
               ...(!this.external && ctx.runWindow !== undefined
                 ? { run_window: ctx.runWindow }
+                : {}),
+              // A human approved this call, and on what basis (§35.3). Only
+              // ever for a bundled tool: an external server is told nothing
+              // about who approved what.
+              ...(!this.external && ctx.confirmed
+                ? { confirmed: { basis: ctx.confirmed.basis ?? null } }
                 : {}),
             },
           },

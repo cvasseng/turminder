@@ -18,6 +18,92 @@ export interface ConfirmDescription {
   details: ConfirmDetail[];
   /** The same content as one plain-text block, for a channel with no DOM. */
   text: string;
+  /**
+   * The tool's own record of what this question showed (§35.3), handed back
+   * to it on approval. Never rendered and never put in a delivery.
+   */
+  basis?: unknown;
+  /** The tool refuses this call before anyone is asked (§23.7); nobody is. */
+  refuse?: { error: string; message: string };
+}
+
+/** A summary's answer, every property read once and checked. */
+interface Picked {
+  action?: string;
+  lines?: ConfirmDetail[];
+  basis?: unknown;
+  refuse?: { error: string; message: string };
+}
+
+/**
+ * What a summary said, taken apart exactly once. A `refuse` counts only when
+ * it is an object with a non-empty string `error` and a non-empty string
+ * `message` (a tool error always has one, §35.4.1):
+ * anything else is ignored and the question is asked, as for a summary that
+ * said nothing useful — a malformed refusal never becomes a refusal, and
+ * never lets anything through either.
+ */
+function pick(answer: unknown): Picked | undefined {
+  if (!answer || typeof answer !== 'object') return undefined;
+  const a = answer as Record<string, unknown>;
+  const action = a.action;
+  const lines = a.lines;
+  const basis = a.basis;
+  const refuse = a.refuse;
+  const out: Picked = {};
+  if (typeof action === 'string') out.action = action;
+  if (Array.isArray(lines)) {
+    out.lines = lines.map((d: unknown) => {
+      const line = (d ?? {}) as Record<string, unknown>;
+      return { label: String(line.label ?? ''), value: String(line.value ?? '') };
+    });
+  }
+  if (basis !== undefined) out.basis = basis;
+  if (refuse && typeof refuse === 'object') {
+    const r = refuse as Record<string, unknown>;
+    const error = r.error;
+    const message = r.message;
+    if (
+      typeof error === 'string' &&
+      error.trim() &&
+      typeof message === 'string' &&
+      message.trim()
+    ) {
+      out.refuse = { error, message };
+    }
+  }
+  return out;
+}
+
+/** App. A: how long the broker waits for a summary that needs a lookup (§35.3). */
+export const CONFIRM_SUMMARY_LOOKUP_S = 5;
+
+const NO_ANSWER = Symbol('no answer');
+
+/**
+ * The summary's answer, or `NO_ANSWER` once `signal` has fired and the
+ * summary has had one more turn of the event loop to say what it knows — a
+ * summary that honours the signal answers in that turn; one that does not is
+ * not waited for.
+ */
+function answeredBy<T>(work: Promise<T>, signal: AbortSignal): Promise<T | typeof NO_ANSWER> {
+  return new Promise((resolve, reject) => {
+    const giveUp = (): void => {
+      setImmediate(() => resolve(NO_ANSWER));
+    };
+    if (signal.aborted) giveUp();
+    else signal.addEventListener('abort', giveUp, { once: true });
+    work.then(
+      (v) => {
+        signal.removeEventListener('abort', giveUp);
+        resolve(v);
+      },
+      (e: unknown) => {
+        signal.removeEventListener('abort', giveUp);
+        reject(e);
+      },
+    );
+  });
 }
 
 /** Where a value stops being readable and starts being a wall of text. */
@@ -186,14 +272,46 @@ export type ConfirmSubject = Pick<ToolHandle, 'name' | 'description'> &
  * and the arguments, so the server does the writing; the model's only
  * contribution is the values, rendered.
  */
-export function describeConfirm(
+export async function describeConfirm(
   handle: ConfirmSubject,
   args: unknown,
-  ctx: { actor: string; dataDir: string },
-): ConfirmDescription {
-  let override: { action: string; lines: ConfirmDetail[] } | undefined;
+  ctx: {
+    actor: string;
+    dataDir: string;
+    /** The run's abort: a summary stops looking when the run stops. */
+    signal?: AbortSignal;
+    /** `confirm_summary_lookup_s`, in ms; a test may lower it. */
+    lookupMs?: number;
+  },
+): Promise<ConfirmDescription> {
+  let picked: Picked | undefined;
+  const lookupS = (ctx.lookupMs ?? CONFIRM_SUMMARY_LOOKUP_S * 1000) / 1000;
+  const limit = new AbortController();
+  const timer = setTimeout(
+    () => limit.abort(new Error(`no answer within ${lookupS}s`)),
+    ctx.lookupMs ?? CONFIRM_SUMMARY_LOOKUP_S * 1000,
+  );
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, limit.signal]) : limit.signal;
   try {
-    override = handle.confirmSummary?.(args);
+    // Awaited, because a summary may need a lookup (§35.3), and bounded,
+    // because the question waits for it; a synchronous one reads as before.
+    if (handle.confirmSummary) {
+      const summary = handle.confirmSummary;
+      const answer = await answeredBy(
+        Promise.resolve().then(() => summary(args, { signal })),
+        signal,
+      );
+      if (answer === NO_ANSWER) {
+        l.warn(
+          { tool: handle.name },
+          'confirmSummary did not answer in time; describing generically',
+        );
+      } else {
+        // Every property is read here, inside the try: a getter that throws is
+        // a broken summary like any other.
+        picked = pick(answer);
+      }
+    }
   } catch (e) {
     // A broken override must not take the dialog down with it: the generic
     // rendering is always available, and a call nobody can be asked about is a
@@ -202,14 +320,16 @@ export function describeConfirm(
       { tool: handle.name, err: errMessage(e) },
       'confirmSummary failed; describing generically',
     );
+  } finally {
+    clearTimeout(timer);
   }
-  const action = override?.action ?? actionClause(handle);
-  const lines = override?.lines ?? genericDetails(handle, args, ctx.dataDir);
+  const action = picked?.action ?? actionClause(handle);
+  const lines = picked?.lines ?? genericDetails(handle, args, ctx.dataDir);
   // One door for the §27 rule. Whoever composed these lines — this module or a
   // tool's own override — a reference reaches no reader from here.
   const details = lines.map((d) => ({
-    label: maskSecretRefs(String(d.label ?? '')),
-    value: maskSecretRefs(String(d.value ?? '')),
+    label: maskSecretRefs(d.label),
+    value: maskSecretRefs(d.value),
   }));
   return {
     title: maskSecretRefs(`${ctx.actor} wants to ${action}`),
@@ -217,5 +337,7 @@ export function describeConfirm(
     text: details.length
       ? details.map((d) => `${d.label}: ${d.value}`).join('\n')
       : '(no arguments)',
+    ...(picked && picked.basis !== undefined ? { basis: picked.basis } : {}),
+    ...(picked?.refuse ? { refuse: picked.refuse } : {}),
   };
 }

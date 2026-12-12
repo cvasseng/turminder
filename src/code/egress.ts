@@ -310,6 +310,11 @@ export class EgressProxy {
   private readonly tallies = new Map<string, EgressTally>();
   private readonly denied = new Set<string>();
   private readonly deniedOver = new Set<string>();
+  /**
+   * Every `host\nport` the proxy answered for itself — refused (403), or
+   * could not resolve, reach or relay (502) — for `answeredItself`.
+   */
+  private readonly answeredAt = new Set<string>();
   private closed = false;
 
   constructor(private readonly deps: EgressProxyDeps) {
@@ -490,20 +495,42 @@ export class EgressProxy {
     return { ok: false, status: 403, body: this.deps.refusal(shown ?? '(no host)') };
   }
 
+  /** `refuse`, remembering the host *and port* that were refused. */
+  private refuseAt(req: EgressRequest): Refused {
+    this.answered(req.host, req.port);
+    return this.refuse(req.host);
+  }
+
+  private answered(host: string, port: number): void {
+    this.answeredAt.add(`${host.toLowerCase()}\n${port}`);
+  }
+
+  /**
+   * Did the proxy answer a request for this host on this port itself — a
+   * refusal, or a 502 because it could not resolve, reach or relay it? For a
+   * caller that must know whether one particular page is the proxy's own
+   * message rather than the server's (§23.7). The sandbox's report does not
+   * use it.
+   */
+  answeredItself(host: string, port: number): boolean {
+    return this.answeredAt.has(`${host.toLowerCase()}\n${port}`);
+  }
+
   private async admit(req: EgressRequest): Promise<Admitted> {
     // 1. The policy: exact host, and its port.
     const decision = this.deps.policy(req);
-    if (!decision.allow) return this.refuse(req.host);
+    if (!decision.allow) return this.refuseAt(req);
     // 2. Resolve once; every address must pass.
     const resolved = await this.lookup(req.host);
     if ('error' in resolved || resolved.length === 0) {
+      this.answered(req.host, req.port);
       return { ok: false, status: 502, body: `turminder: ${req.host} could not be resolved` };
     }
     for (const a of resolved) {
       const c = this.deps.classify(a.address);
       if (neverPasses(c) || (c === 'private' && !decision.allowPrivate)) {
         l.info({ host: req.host, class: c }, 'egress refused an address');
-        return this.refuse(req.host);
+        return this.refuseAt(req);
       }
     }
     return { ok: true, addresses: resolved };
@@ -598,6 +625,7 @@ export class EgressProxy {
     if (!admitted.ok) return rawAnswer(client, admitted);
     const up = await this.open(client, target.host, target.port, admitted.addresses);
     if (!up) {
+      this.answered(target.host, target.port);
       return rawAnswer(client, {
         ok: false,
         status: 502,
@@ -636,6 +664,7 @@ export class EgressProxy {
     if (!admitted.ok) return httpAnswer(res, admitted);
     const sock = await this.open(req.socket, host, port, admitted.addresses);
     if (!sock) {
+      this.answered(host, port);
       return httpAnswer(res, {
         ok: false,
         status: 502,
@@ -643,6 +672,7 @@ export class EgressProxy {
       });
     }
     const failed = (): void => {
+      this.answered(host, port);
       failResponse(res, `turminder: ${host} failed`);
       sock.destroy();
     };

@@ -16,10 +16,24 @@ function contextFromMeta(meta: unknown, signal?: AbortSignal): ToolContext {
     ...(typeof raw?.run_window === 'number' && raw.run_window > 0
       ? { runWindow: raw.run_window }
       : {}),
+    // Only a well-formed mark counts as an approval (§35.3): anything else in
+    // that slot is not one, and a tool that reads it fails closed.
+    ...(isConfirmedMark(raw?.confirmed)
+      ? {
+          confirmed:
+            raw.confirmed.basis === undefined || raw.confirmed.basis === null
+              ? {}
+              : { basis: raw.confirmed.basis },
+        }
+      : {}),
     // The request's own signal, aborted when the caller cancels or times out
     // the call (§19.1) — never something a caller can put in `_meta`.
     ...(signal ? { signal } : {}),
   };
+}
+
+function isConfirmedMark(value: unknown): value is { basis?: unknown } {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** Decimal notation only: `Number()` alone would also take 0x10, 0b11 and 0o7. */

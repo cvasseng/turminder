@@ -77,13 +77,14 @@ export function checkFetchUrl(raw: string, allowPrivate: boolean): URL {
  * as on the LAN, so it is gated with private addresses rather than refused.
  * Null is a name nothing is known about until it resolves.
  */
-function webVerdict(c: AddressClass | null): 'pass' | 'private' | 'never' {
+export function webVerdict(c: AddressClass | null): 'pass' | 'private' | 'never' {
   if (c === null || c === 'public') return 'pass';
   if (c === 'private' || c === 'loopback') return 'private';
   return 'never';
 }
 
-function classWords(c: AddressClass): string {
+/** A class in words, for a refusal that names what the host resolved to. */
+export function classWords(c: AddressClass): string {
   switch (c) {
     case 'loopback':
       return 'a loopback address';
@@ -303,7 +304,8 @@ function hostOf(raw: string): string {
   }
 }
 
-function untilAborted<T>(
+/** A wait that ends when `signal` does, as a value — never a hang, never a throw. */
+export function untilAborted<T>(
   work: Promise<T>,
   signal: AbortSignal,
 ): Promise<T | { error: 'aborted'; message: string }> {
@@ -344,7 +346,7 @@ function refused(hop: number, raw: string, reason: string): DoorFailure {
   };
 }
 
-function bareHost(hostname: string): string {
+export function bareHost(hostname: string): string {
   return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
 }
 

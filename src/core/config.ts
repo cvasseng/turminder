@@ -586,6 +586,8 @@ export const DEFAULT_SETTINGS: Settings = {
   chatConfirm: [
     'calendar.delete_event',
     'files.delete',
+    // It asks for public and private pages alike (§23.7).
+    'web.screenshot',
     'setup.deactivate',
     'embeds.promote',
     'embeds.delete',
