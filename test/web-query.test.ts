@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_SETTINGS } from '../src/core/config.js';
 import { PageCache, webFetchTools } from '../src/tools/integrations/web-fetch.js';
 import { webQueryTools } from '../src/tools/integrations/web-query.js';
+import { NAMES_ONLY } from '../src/tools/integrations/web-door.js';
 
 const ctx = { runId: null, eventId: null };
 const URL_UNDER_TEST = 'https://example.com/prices';
@@ -50,6 +51,7 @@ function queryTool(up: Upstream, pages?: PageCache) {
   return webQueryTools({
     settings: () => DEFAULT_SETTINGS,
     fetch: up.fetch,
+    resolve: NAMES_ONLY,
     ...(pages ? { pages } : {}),
   })[0]!;
 }
@@ -239,6 +241,7 @@ describe('the page cache the two readers share (App. F.5)', () => {
     const [fetchTool] = webFetchTools({
       settings: () => DEFAULT_SETTINGS,
       fetch: up.fetch,
+      resolve: NAMES_ONLY,
       pages,
     });
 
@@ -273,6 +276,7 @@ describe('the page cache the two readers share (App. F.5)', () => {
     const [fetchTool] = webFetchTools({
       settings: () => DEFAULT_SETTINGS,
       fetch: up.fetch,
+      resolve: NAMES_ONLY,
       pages,
     });
     // web.fetch keeps 200k of markup by default; the query wants the lot.
@@ -289,7 +293,11 @@ describe('web.query url policy — the same door as web.fetch', () => {
   it('refuses exactly what web.fetch refuses, without a request', async () => {
     for (const url of [...refused, 'http://169.254.169.254/latest/meta-data']) {
       const up = serving(PRICES);
-      const [fetchTool] = webFetchTools({ settings: () => DEFAULT_SETTINGS, fetch: up.fetch });
+      const [fetchTool] = webFetchTools({
+        settings: () => DEFAULT_SETTINGS,
+        fetch: up.fetch,
+        resolve: NAMES_ONLY,
+      });
       const queried = await query(up, { url, selector: 'p' });
       const fetched = (await fetchTool!.execute({ url }, ctx)) as { error: string };
       expect(queried.error, url).toBe('url_refused');
@@ -303,6 +311,7 @@ describe('web.query url policy — the same door as web.fetch', () => {
     const tool = webQueryTools({
       settings: () => ({ ...DEFAULT_SETTINGS, fetchAllowPrivateHosts: false }),
       fetch: up.fetch,
+      resolve: NAMES_ONLY,
     })[0]!;
     const result = (await tool.execute(
       { url: 'http://192.168.1.10/status', selector: 'p' },
@@ -315,7 +324,11 @@ describe('web.query url policy — the same door as web.fetch', () => {
   it('passes an upstream failure through as data', async () => {
     const dead = (async () =>
       new Response('nope', { status: 503 })) as unknown as typeof globalThis.fetch;
-    const tool = webQueryTools({ settings: () => DEFAULT_SETTINGS, fetch: dead })[0]!;
+    const tool = webQueryTools({
+      settings: () => DEFAULT_SETTINGS,
+      fetch: dead,
+      resolve: NAMES_ONLY,
+    })[0]!;
     const result = (await tool.execute({ url: URL_UNDER_TEST, selector: 'p' }, ctx)) as {
       error: string;
       message: string;
@@ -336,6 +349,7 @@ describe('why the tool exists (phase 19 exit criteria)', () => {
     const [fetchTool] = webFetchTools({
       settings: () => DEFAULT_SETTINGS,
       fetch: up.fetch,
+      resolve: NAMES_ONLY,
       pages,
     });
 
@@ -352,15 +366,24 @@ describe('why the tool exists (phase 19 exit criteria)', () => {
 
 describe('web.query redirects (§37.1)', () => {
   it('says so, joined with nothing else when matches were found', async () => {
-    const fetch = (async () => {
-      const res = new Response('<html><body><p id="a">hello</p></body></html>', {
+    // A redirect is a 302 the tool follows itself (F.5 "Where a fetch may go").
+    const fetch = (async (input: URL | string) => {
+      if (String(input) !== 'https://example.test/') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://example.test/' },
+        });
+      }
+      return new Response('<html><body><p id="a">hello</p></body></html>', {
         status: 200,
         headers: { 'content-type': 'text/html' },
       });
-      Object.defineProperty(res, 'url', { value: 'https://example.test/' });
-      return res;
     }) as unknown as typeof globalThis.fetch;
-    const t = webQueryTools({ settings: () => DEFAULT_SETTINGS, fetch })[0]!;
+    const t = webQueryTools({
+      settings: () => DEFAULT_SETTINGS,
+      fetch,
+      resolve: NAMES_ONLY,
+    })[0]!;
     const r = (await t.execute(
       { url: 'https://example.test/feed/', selector: '#a' },
       ctx,

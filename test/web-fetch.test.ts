@@ -9,6 +9,7 @@ import {
   UrlRefused,
   webFetchTools,
 } from '../src/tools/integrations/web-fetch.js';
+import { NAMES_ONLY } from '../src/tools/integrations/web-door.js';
 
 const ctx = { runId: null, eventId: null };
 const fetchTool = (over: Partial<typeof DEFAULT_SETTINGS> = {}) =>
@@ -210,17 +211,25 @@ describe('web.fetch redirects (§37.1)', () => {
   const NOTE = (asked: string, got: string) =>
     `you asked for ${asked}, but the site sent you to ${got} instead — a different page. What you asked for is not at that address.`;
 
-  /** An upstream that answers every request as `answering`, the way a redirect does. */
+  /**
+   * An upstream that redirects every other page to `answering`. The tools
+   * follow redirects themselves now (F.5 "Where a fetch may go"), so a
+   * redirect is a `302` the fake sends, not a `url` it pretends to have
+   * arrived at.
+   */
   function sending(answering: string, body = HOME) {
     let calls = 0;
-    const fetch = (async () => {
+    const fetch = (async (input: URL | string) => {
       calls += 1;
-      const res = new Response(body, {
+      const asked = new URL(String(input));
+      asked.hash = '';
+      if (asked.toString() !== answering) {
+        return new Response(null, { status: 302, headers: { location: answering } });
+      }
+      return new Response(body, {
         status: 200,
         headers: { 'content-type': 'text/html' },
       });
-      Object.defineProperty(res, 'url', { value: answering });
-      return res;
     }) as unknown as typeof globalThis.fetch;
     return { fetch, calls: () => calls };
   }
@@ -228,6 +237,7 @@ describe('web.fetch redirects (§37.1)', () => {
     webFetchTools({
       settings: () => DEFAULT_SETTINGS,
       fetch,
+      resolve: NAMES_ONLY,
       ...(pages ? { pages } : {}),
     })[0]!;
   const run = (t: ReturnType<typeof tool>, url: string) =>
@@ -288,8 +298,9 @@ describe('web.fetch redirects (§37.1)', () => {
     const up = sending('https://example.test/');
     const t = tool(up.fetch, new PageCache());
     await run(t, 'https://example.test/feed/');
+    const first = up.calls();
     const again = await run(t, 'https://example.test/feed/');
-    expect(up.calls()).toBe(1);
+    expect(up.calls()).toBe(first);
     expect(again.redirected_from).toBe('https://example.test/feed/');
     expect(again.note).toBe(NOTE('https://example.test/feed/', 'https://example.test/'));
   });

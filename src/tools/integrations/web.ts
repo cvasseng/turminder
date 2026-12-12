@@ -3,7 +3,17 @@ import { log } from '../../core/logger.js';
 import { errMessage } from '../../core/errors.js';
 import type { Settings } from '../../core/config.js';
 import type { ToolDefinition } from '../types.js';
-import { checkFetchUrl, UrlRefused } from './web-fetch.js';
+import {
+  assertDoorSeams,
+  dropBody,
+  openUrl,
+  readText,
+  WEB_FETCH_MAX_BODY_MB,
+  type DoorFailure,
+  type Opened,
+  type Resolver,
+  type Transport,
+} from './web-door.js';
 
 const l = log('tool:web');
 
@@ -47,6 +57,32 @@ function scrub(message: string, raw: string): string {
   return out;
 }
 
+/**
+ * One sentence for an answer that is not a result list, whatever it was
+ * instead — a login page, `null`, an array. Never an excerpt of the body,
+ * and never the parser's own words (F.5 rule 6).
+ */
+const NOT_RESULTS = 'that address answered, but not with search results';
+
+/** The `results` of a SearXNG JSON answer, or null when it is not one. */
+function searchResults(text: string): SearxResult[] | null {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
+  const results = (body as { results?: unknown }).results;
+  if (!Array.isArray(results)) return null;
+  return results.map((r) => (typeof r === 'object' && r !== null ? (r as SearxResult) : {}));
+}
+
+/** The search answer is read capped (F.5 rule 6): no results page is this big. */
+function tooLargeAnswer(): string {
+  return `the search address answered with more than ${WEB_FETCH_MAX_BODY_MB} MB, which no search result list is — nothing past that was read`;
+}
+
 function statusMessage(status: number): string {
   const hint =
     status === 403
@@ -64,29 +100,42 @@ function statusMessage(status: number): string {
 export async function checkSearxng(
   baseUrl: string,
   timeoutS: number,
-  doFetch: typeof globalThis.fetch = globalThis.fetch,
+  doFetch?: typeof globalThis.fetch,
+  door: { resolve?: Resolver; transport?: Transport } = {},
 ): Promise<{ ok: true } | { ok: false; message: string }> {
-  // web.fetch's policy minus its private-host gate: a search instance lives
-  // on loopback or the LAN as a rule (§19.6 step 3).
+  assertDoorSeams(
+    { ...(doFetch ? { fetch: doFetch } : {}), ...door },
+    'the search address check',
+  );
+  let url: URL;
   try {
-    checkFetchUrl(baseUrl, true);
-  } catch (e) {
-    if (e instanceof UrlRefused) return { ok: false, message: e.message };
-    throw e;
+    url = new URL('/search', baseUrl);
+  } catch {
+    return { ok: false, message: 'not a valid absolute URL' };
   }
+  url.searchParams.set('q', 'turminder');
+  url.searchParams.set('format', 'json');
   try {
-    const url = new URL('/search', baseUrl);
-    url.searchParams.set('q', 'turminder');
-    url.searchParams.set('format', 'json');
-    const res = await doFetch(url, {
-      headers: { accept: 'application/json' },
-      signal: AbortSignal.timeout(timeoutS * 1000),
+    const opened = await searchDoor(url, timeoutS, {
+      ...(doFetch ? { fetch: doFetch } : {}),
+      ...door,
     });
-    if (!res.ok) return { ok: false, message: statusMessage(res.status) };
-    const body = (await res.json()) as { results?: unknown };
-    if (!Array.isArray(body?.results)) {
-      return { ok: false, message: 'that address answered, but not with search results' };
+    if ('error' in opened) {
+      // A refusal is web.fetch's own message: it names a host, never userinfo.
+      if (opened.error === 'url_refused') return { ok: false, message: opened.message };
+      return {
+        ok: false,
+        message: `could not reach ${redactedOrigin(baseUrl)}: ${scrub(opened.message, baseUrl)}`,
+      };
     }
+    const res = opened.response;
+    if (!res.ok) {
+      dropBody(res);
+      return { ok: false, message: statusMessage(res.status) };
+    }
+    const read = await readText(res, WEB_FETCH_MAX_BODY_MB * 1024 * 1024);
+    if (!read.complete) return { ok: false, message: tooLargeAnswer() };
+    if (searchResults(read.text) === null) return { ok: false, message: NOT_RESULTS };
     return { ok: true };
   } catch (e) {
     return {
@@ -94,6 +143,24 @@ export async function checkSearxng(
       message: `could not reach ${redactedOrigin(baseUrl)}: ${scrub(errMessage(e), baseUrl)}`,
     };
   }
+}
+
+/**
+ * The search address through the web tools' door (F.5): held to the half of
+ * the policy that refuses metadata, link-local and the like whatever the
+ * settings say, but free to be loopback or private, since a person set it
+ * through a form (§19.6 step 3) — and its redirects are checked the same way.
+ */
+async function searchDoor(
+  url: URL,
+  timeoutS: number,
+  seams: { fetch?: typeof globalThis.fetch; resolve?: Resolver; transport?: Transport },
+): Promise<Opened | DoorFailure> {
+  return await openUrl(
+    url.toString(),
+    { headers: { accept: 'application/json' }, timeoutS },
+    { allowPrivate: true, ...seams },
+  );
 }
 
 interface SearxResult {
@@ -107,6 +174,9 @@ export interface WebSearchDeps {
   /** Read on every call, so a config reload applies (§35.4.4). */
   settings: () => Settings;
   fetch?: typeof globalThis.fetch;
+  /** The door's resolver and connection (F.5), for tests; production passes neither. */
+  resolve?: Resolver;
+  transport?: Transport;
 }
 
 /**
@@ -115,6 +185,7 @@ export interface WebSearchDeps {
  * body, and the prompt assembler fences them as such (App. H.2).
  */
 export function webTools(deps: WebSearchDeps): ToolDefinition[] {
+  assertDoorSeams(deps, 'web.search');
   return [
     {
       name: 'web.search',
@@ -132,7 +203,6 @@ export function webTools(deps: WebSearchDeps): ToolDefinition[] {
         category?: 'general' | 'news' | 'it' | 'science';
       }) {
         const settings = deps.settings();
-        const doFetch = deps.fetch ?? globalThis.fetch;
         const max = args.max_results ?? settings.searchMaxResults;
         const url = new URL('/search', settings.searxngUrl);
         url.searchParams.set('q', args.query);
@@ -140,19 +210,44 @@ export function webTools(deps: WebSearchDeps): ToolDefinition[] {
         if (args.category) url.searchParams.set('categories', args.category);
 
         try {
-          const res = await doFetch(url, {
-            headers: { accept: 'application/json' },
-            signal: AbortSignal.timeout(settings.searchTimeoutS * 1000),
+          const opened = await searchDoor(url, settings.searchTimeoutS, {
+            ...(deps.fetch ? { fetch: deps.fetch } : {}),
+            ...(deps.resolve ? { resolve: deps.resolve } : {}),
+            ...(deps.transport ? { transport: deps.transport } : {}),
           });
+          if ('error' in opened) {
+            return {
+              error: 'search_failed',
+              message: scrub(opened.message, settings.searxngUrl) + WRONG_ADDRESS_HINT,
+              instance: redactedOrigin(settings.searxngUrl),
+            };
+          }
+          const res = opened.response;
           if (!res.ok) {
+            dropBody(res);
             return {
               error: 'search_failed',
               message: statusMessage(res.status) + WRONG_ADDRESS_HINT,
               instance: redactedOrigin(settings.searxngUrl),
             };
           }
-          const body = (await res.json()) as { results?: SearxResult[] };
-          const results = (body.results ?? []).slice(0, max).map((r) => ({
+          const read = await readText(res, WEB_FETCH_MAX_BODY_MB * 1024 * 1024);
+          if (!read.complete) {
+            return {
+              error: 'search_failed',
+              message: tooLargeAnswer() + WRONG_ADDRESS_HINT,
+              instance: redactedOrigin(settings.searxngUrl),
+            };
+          }
+          const listed = searchResults(read.text);
+          if (listed === null) {
+            return {
+              error: 'search_failed',
+              message: NOT_RESULTS + WRONG_ADDRESS_HINT,
+              instance: redactedOrigin(settings.searxngUrl),
+            };
+          }
+          const results = listed.slice(0, max).map((r) => ({
             title: r.title ?? '',
             url: r.url ?? '',
             snippet: (r.content ?? '').slice(0, 600),

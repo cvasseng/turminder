@@ -3,7 +3,12 @@ import type net from 'node:net';
 import { Duplex } from 'node:stream';
 import { log } from '../core/logger.js';
 import type { EgressConnection, UpstreamConnection } from '../net/egress-listener.js';
-import { checkFetchUrl } from '../tools/integrations/web-fetch.js';
+import {
+  canonicalAddress,
+  classifyAddress,
+  classifyName,
+  type AddressClass,
+} from '../core/addresses.js';
 
 const l = log('code:egress');
 
@@ -51,15 +56,11 @@ export const FORWARDER_SCRIPT = [
 
 /* ── addresses (§38.4 "What counts as which address") ───────────────────── */
 
-export type AddressClass =
-  | 'loopback'
-  | 'metadata'
-  | 'multicast'
-  | 'broadcast'
-  | 'nat64_local'
-  | 'private'
-  | 'public'
-  | 'invalid';
+/**
+ * The classifier is shared with the web tools (App. F.5 rule 5) and lives in
+ * `core`; what each class *means* is this proxy's own call, below.
+ */
+export { canonicalAddress, classifyAddress, type AddressClass };
 
 /**
  * Never passes, whatever a grant says: the service's own port is on loopback,
@@ -68,135 +69,6 @@ export type AddressClass =
  */
 export function neverPasses(c: AddressClass): boolean {
   return c !== 'private' && c !== 'public';
-}
-
-const DOTTED_QUAD = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-
-/**
- * An address in the one spelling the checks read: IPv4 dotted, IPv6 as the
- * URL standard serialises it (lower-case, compressed, no brackets), and an
- * IPv4-mapped IPv6 address as the IPv4 address it is — `::ffff:127.0.0.1`
- * reaches loopback, so it must be judged as loopback. Null when it is not an
- * address at all.
- */
-export function canonicalAddress(raw: string): { v: 4 | 6; text: string } | null {
-  const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
-  if (DOTTED_QUAD.test(bare)) {
-    const parts = bare.split('.').map(Number);
-    return parts.every((n) => n <= 255) ? { v: 4, text: parts.join('.') } : null;
-  }
-  if (!bare.includes(':')) return null;
-  let host: string;
-  try {
-    host = new URL(`http://[${bare}]/`).hostname;
-  } catch {
-    return null;
-  }
-  const text = host.slice(1, -1);
-  const mapped = text.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (mapped) {
-    const hi = parseInt(mapped[1]!, 16);
-    const lo = parseInt(mapped[2]!, 16);
-    return { v: 4, text: [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.') };
-  }
-  return { v: 6, text };
-}
-
-/** `web.fetch`'s own policy, asked about one address (reused, not copied). */
-function fetchRefuses(urlHost: string, allowPrivate: boolean): boolean {
-  try {
-    checkFetchUrl(`http://${urlHost}/`, allowPrivate);
-    return false;
-  } catch {
-    return true;
-  }
-}
-
-/** Whether an IPv4 address lies in `base/bits`. */
-function inV4(text: string, base: string, bits: number): boolean {
-  const n = (t: string) => t.split('.').reduce((acc, o) => acc * 256 + Number(o), 0);
-  const size = 2 ** (32 - bits);
-  return Math.floor(n(text) / size) === Math.floor(n(base) / size);
-}
-
-/** The first 16 bits of a canonical IPv6 address. */
-function v6Head(text: string): number {
-  const first = text.startsWith('::') ? '0' : (text.split(':')[0] ?? '0');
-  return parseInt(first, 16);
-}
-
-/**
- * The production address check (§38.4), exactly. Never passes: loopback
- * (`127/8`, `0/8`, `::1`, `::`); all of `169.254/16`; whatever `web.fetch`
- * always refuses, plus `fd00:ec2::254` and `100.100.100.200`; multicast
- * (`224/4`, `ff00::/8`) and broadcast. Private: `web.fetch`'s private set plus
- * `fe80::/10`, `fec0::/10`, `100.64/10` and `198.18/15`. The rest is public.
- */
-export function classifyAddress(raw: string): AddressClass {
-  const a = canonicalAddress(raw);
-  if (!a) return 'invalid';
-  if (a.v === 4) return classifyV4(a.text);
-  // An IPv6 address that carries an IPv4 one is judged as both, and the
-  // stricter answer wins: behind a NAT64 gateway `64:ff9b::10.0.0.5` is a
-  // private host, whatever the IPv6 half looks like.
-  const groups = expandV6(a.text);
-  // Where the local-use NAT64 block carries its IPv4 depends on a prefix
-  // length only the gateway's operator knows, so no reading can be trusted.
-  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 1) return 'nat64_local';
-  const classes = [classifyV6(a.text), ...embeddedV4(groups).map(classifyV4)];
-  return classes.find(neverPasses) ?? (classes.includes('private') ? 'private' : 'public');
-}
-
-function classifyV4(t: string): AddressClass {
-  if (inV4(t, '127.0.0.0', 8) || inV4(t, '0.0.0.0', 8)) return 'loopback';
-  if (inV4(t, '169.254.0.0', 16) || t === '100.100.100.200') return 'metadata';
-  if (fetchRefuses(t, true)) return 'metadata';
-  if (inV4(t, '224.0.0.0', 4)) return 'multicast';
-  if (t === '255.255.255.255') return 'broadcast';
-  if (fetchRefuses(t, false)) return 'private';
-  if (inV4(t, '100.64.0.0', 10) || inV4(t, '198.18.0.0', 15)) return 'private';
-  return 'public';
-}
-
-function classifyV6(t: string): AddressClass {
-  if (t === '::1' || t === '::') return 'loopback';
-  if (t === 'fd00:ec2::254' || fetchRefuses(`[${t}]`, true)) return 'metadata';
-  const head = v6Head(t);
-  if (head >> 8 === 0xff) return 'multicast';
-  // fe80::/10 (link-local) and fec0::/10 (site-local): the top ten bits.
-  if (head >> 6 === 0x3fa || head >> 6 === 0x3fb) return 'private';
-  if (fetchRefuses(`[${t}]`, false)) return 'private';
-  return 'public';
-}
-
-/** A canonical IPv6 address as its eight 16-bit groups. */
-function expandV6(t: string): number[] {
-  const [left, right] = t.includes('::') ? t.split('::') : [t, undefined];
-  const parse = (part: string | undefined) =>
-    part ? part.split(':').map((g) => parseInt(g, 16)) : [];
-  const l = parse(left);
-  const r = parse(right);
-  return [...l, ...new Array<number>(8 - l.length - r.length).fill(0), ...r];
-}
-
-const v4Of = (a: number, b: number, c: number, d: number): string => [a, b, c, d].join('.');
-
-/**
- * The IPv4 addresses an IPv6 address carries (§38.4): IPv4-mapped
- * `::ffff:0:0/96`, IPv4-translated `::ffff:0:0:0/96`, IPv4-compatible
- * `::/96`, NAT64 `64:ff9b::/96`, and 6to4 `2002::/16`. The local-use block
- * `64:ff9b:1::/48` is not read at all: it never passes (`classifyAddress`).
- */
-function embeddedV4(g: number[]): string[] {
-  const last = v4Of(g[6]! >> 8, g[6]! & 255, g[7]! >> 8, g[7]! & 255);
-  const zero = (from: number, to: number) => g.slice(from, to).every((x) => x === 0);
-  const out: string[] = [];
-  if (zero(0, 5) && g[5] === 0xffff) out.push(last);
-  if (zero(0, 4) && g[4] === 0xffff && g[5] === 0) out.push(last);
-  if (zero(0, 6)) out.push(last);
-  if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) out.push(last);
-  if (g[0] === 0x2002) out.push(v4Of(g[1]! >> 8, g[1]! & 255, g[2]! >> 8, g[2]! & 255));
-  return out;
 }
 
 /** What a never-passing class is, in words for a refusal. */
@@ -221,7 +93,7 @@ export function neverPassesWords(c: AddressClass): string {
  * What a host is **on its face**, before anything resolves it (§38.4, the
  * form's field rejections): an address literal is judged as the address it
  * is — in any spelling the URL standard reads as one, `2130706433` included —
- * and a name is metadata when `web.fetch` always refuses it, loopback when it
+ * and a name is metadata when it is a metadata name (`classifyName`), loopback when it
  * is `localhost`. Null when it may pass, or only resolving it can tell.
  */
 export function classifyOnItsFace(host: string): AddressClass | null {
@@ -237,7 +109,7 @@ export function classifyOnItsFace(host: string): AddressClass | null {
     return neverPasses(c) ? c : null;
   }
   if (urlHost === 'localhost') return 'loopback';
-  if (fetchRefuses(urlHost, true)) return 'metadata';
+  if (classifyName(urlHost) === 'metadata') return 'metadata';
   return null;
 }
 

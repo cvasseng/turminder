@@ -6,6 +6,7 @@ import { errMessage } from '../../core/errors.js';
 import type { Settings } from '../../core/config.js';
 import { toolError, type ToolDefinition } from '../types.js';
 import { fetchPage, joinNotes, PageCache, redirectNote, webMissTarget } from './web-fetch.js';
+import { assertDoorSeams, type Resolver } from './web-door.js';
 
 const l = log('tool:web');
 
@@ -33,6 +34,8 @@ export interface WebQueryDeps {
   /** Read on every call, so a config reload applies (§35.4.4). */
   settings: () => Settings;
   fetch?: typeof globalThis.fetch;
+  /** Replaced with `fetch`, in tests only (F.5 rule 7). */
+  resolve?: Resolver;
   /** Shared with `web.fetch`, so refining a selector re-parses, not re-downloads. */
   pages?: PageCache;
 }
@@ -124,6 +127,7 @@ function queryIsEmpty(result: unknown): boolean {
  * and the number never passes through a model on its way there.
  */
 export function webQueryTools(deps: WebQueryDeps): ToolDefinition[] {
+  assertDoorSeams(deps, 'web.query');
   const pages = deps.pages ?? new PageCache();
   return [
     {
@@ -177,6 +181,7 @@ export function webQueryTools(deps: WebQueryDeps): ToolDefinition[] {
         const page = await fetchPage(args.url, QUERY_MAX_HTML_CHARS, {
           settings,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
+          ...(deps.resolve ? { resolve: deps.resolve } : {}),
           pages,
         });
         if ('error' in page) return page;

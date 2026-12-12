@@ -23,6 +23,7 @@ import { scheduleTools } from './integrations/schedule.js';
 import { webTools } from './integrations/web.js';
 import { PageCache, webFetchTools } from './integrations/web-fetch.js';
 import { webQueryTools } from './integrations/web-query.js';
+import type { Resolver } from './integrations/web-door.js';
 import { timeTools } from './integrations/time.js';
 import { weatherTools } from './integrations/weather.js';
 import { MANIFESTS, manifestForNamespace } from './integrations/registry.js';
@@ -67,6 +68,11 @@ export interface ToolHubDeps {
   onHandlersChanged?: () => void;
   /** Injected in tests so web.search never touches the network. */
   fetch?: typeof globalThis.fetch;
+  /**
+   * The web tools' resolver, replaced together with `fetch` and only in tests:
+   * a replaced transport without one is a construction error (App. F.5 rule 7).
+   */
+  webResolve?: Resolver;
   /**
    * The clock and timer the reconnect backoff runs on. Substitutable so a test
    * can pin the schedule without sleeping through it (constitution rule 4).
@@ -207,6 +213,7 @@ export class ToolHub {
         ...webTools({
           settings: () => deps.config.settings,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
+          ...(deps.webResolve ? { resolve: deps.webResolve } : {}),
         }),
         ...webFetchTools({
           settings: () => deps.config.settings,
@@ -215,11 +222,13 @@ export class ToolHub {
           // there is a store to write to (§23.6).
           ...(deps.files ? { files: deps.files } : {}),
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
+          ...(deps.webResolve ? { resolve: deps.webResolve } : {}),
         }),
         ...webQueryTools({
           settings: () => deps.config.settings,
           pages,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
+          ...(deps.webResolve ? { resolve: deps.webResolve } : {}),
         }),
       ],
       skills: skillTools(deps.skills),

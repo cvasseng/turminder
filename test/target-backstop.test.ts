@@ -12,6 +12,7 @@ import { webFetchTools } from '../src/tools/integrations/web-fetch.js';
 import { webQueryTools } from '../src/tools/integrations/web-query.js';
 import type { ToolDefinition } from '../src/tools/types.js';
 import type { ModelGateway } from '../src/model/gateway.js';
+import { NAMES_ONLY } from '../src/tools/integrations/web-door.js';
 
 /**
  * The target backstop (§37.2) and the budget-stop hotspot (§37.3): a model
@@ -373,11 +374,13 @@ describe('missTarget through the real dispatcher (§37.2)', () => {
 
   describe('web.fetch and web.query declare it', () => {
     const OK = `<html><body><p id="a">${'readable words '.repeat(10)}</p></body></html>`;
+    // A redirect is a 302 the tool follows itself (F.5 "Where a fetch may go").
     const answer = (status: number, body: string, answering?: string) =>
       (async (input: URL | string) => {
-        const res = new Response(body, { status, headers: { 'content-type': 'text/html' } });
-        Object.defineProperty(res, 'url', { value: answering ?? String(input) });
-        return res;
+        if (answering && String(input) !== answering) {
+          return new Response(null, { status: 302, headers: { location: answering } });
+        }
+        return new Response(body, { status, headers: { 'content-type': 'text/html' } });
       }) as unknown as typeof globalThis.fetch;
 
     const missOf = async (
@@ -386,8 +389,8 @@ describe('missTarget through the real dispatcher (§37.2)', () => {
       args: Record<string, unknown>,
     ) => {
       const defs = [
-        ...webFetchTools({ settings: () => DEFAULT_SETTINGS, fetch }),
-        ...webQueryTools({ settings: () => DEFAULT_SETTINGS, fetch }),
+        ...webFetchTools({ settings: () => DEFAULT_SETTINGS, fetch, resolve: NAMES_ONLY }),
+        ...webQueryTools({ settings: () => DEFAULT_SETTINGS, fetch, resolve: NAMES_ONLY }),
       ];
       const conn = await McpConnection.inProcess('web', defs);
       const d = new GrantedDispatcher(await conn.listTools(), { tools: ['web.*'] }, ctx);
@@ -424,19 +427,20 @@ describe('missTarget through the real dispatcher (§37.2)', () => {
       const HOME = `<html><body><p>${'the homepage has readable text '.repeat(5)}</p></body></html>`;
       const fetch = (async (input: URL | string) => {
         const u = new URL(String(input));
-        const send = (status: number, body: string, to?: string) => {
-          const res = new Response(body, { status, headers: { 'content-type': 'text/html' } });
-          Object.defineProperty(res, 'url', { value: to ?? u.toString() });
-          return res;
-        };
+        const send = (status: number, body: string) =>
+          new Response(body, { status, headers: { 'content-type': 'text/html' } });
+        // A redirect is a 302 the tool follows itself (F.5 "Where a fetch may go").
         if (u.pathname === '/feed/' || u.pathname === '/rss')
-          return send(200, HOME, 'https://example.test/');
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://example.test/' },
+          });
         if (u.pathname === '/') return send(200, HOME);
         return send(404, 'not found');
       }) as unknown as typeof globalThis.fetch;
       const conn = await McpConnection.inProcess(
         'web',
-        webFetchTools({ settings: () => DEFAULT_SETTINGS, fetch }),
+        webFetchTools({ settings: () => DEFAULT_SETTINGS, fetch, resolve: NAMES_ONLY }),
       );
       const disp = new GrantedDispatcher(await conn.listTools(), { tools: ['web.*'] }, ctx);
       const paths = ['/feed/', '/', '/rss', '/rss.xml'];

@@ -8574,6 +8574,8 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | Voice first-word budget | ≤ 3s on the reference box, no tools | §33.4 — an exit criterion, measured, not enforced |
 | Voice preview sentence | "Hello — I'm <instance name>. This is how I sound." | §33.5 — the only text `GET /api/voice/preview` ever speaks |
 | `speech_probe_max_candidates` | 3 | §10.9 — models a speech probe tries, in listing order, when none is named |
+| `web_fetch_max_redirects` | 5 | F.5 — redirect hops a fetch follows, each re-checked |
+| `web_fetch_max_body_mb` | 8 | F.5 — decompressed bytes of a page `web.fetch` / `web.query` will read; the rest is left unread |
 | `print_probe_timeout_s` | 10s | §34.1 — one IPP `Get-Printer-Attributes` or eSCL `ScannerCapabilities` call |
 | `print_discovery_window_s` | 4s | §34.3 — how long the mDNS listener stays open |
 | `print_sweep_concurrency` / `print_sweep_timeout_ms` | 32 / 400ms | §34.3 — the `/24` fallback sweep, only when mDNS found nothing |
@@ -9403,6 +9405,70 @@ itself during the §11.3 confirmation round-trip. No model ever requests one.
   `web.fetch` — extracted text under the same floor.
 - Static fetch only: a JS-rendered page returns its served shell. Rendered
   DOM querying via the chromium systool is §16-deferred.
+
+**Where a fetch may go (normative).** `web.fetch`, `web.download`,
+`web.query` and the search-address check share one door, and it judges
+**addresses, on every hop**, not the spelling of a host name. Found while
+building the code sandbox's proxy (2026-12-12): the check matched the host
+*text* of the first URL only and let the HTTP client follow redirects
+unchecked, so a name that resolves to a private address, an IPv4 address
+written inside an IPv6 one, and a public page answering `302` to
+`http://169.254.169.254/` all went through.
+
+1. The URL: `http` or `https`, no credentials, as before. The names
+   `localhost`, `*.local`, `*.internal` and the metadata names are judged as
+   names, as before.
+2. The host is resolved **once**; every address it resolves to is
+   classified by the one classifier the sandbox proxy uses (§38.4 *What
+   counts as which address*: IPv4-in-IPv6 unwrapped, the same classes),
+   with **one difference from the proxy: on this door loopback counts as
+   private.** The owner's own services live on loopback as well as on the
+   LAN — the default search address is `http://127.0.0.1:8080` (§19.6) —
+   and `web.fetch_allow_private_hosts` has always covered both; the
+   sandbox proxy refuses loopback outright because code there is the
+   model's, running unattended against a grant. So here: metadata
+   addresses and IPv4 link-local (all of `169.254.0.0/16`), the local-use
+   NAT64 block, multicast and broadcast refuse the fetch whatever the
+   settings say (IPv6 link-local `fe80::/10` is *private*, as in §38.4); loopback
+   (`0.0.0.0/8` and `::` with it) and private addresses refuse it unless
+   `web.fetch_allow_private_hosts` is set. The search address is held to
+   the first half only: it may be loopback or private, being an address a
+   person set through a form.
+3. The connection is made **to the address that was checked** (the name is
+   still what TLS verifies and what `Host` carries), so a second lookup
+   cannot answer differently.
+4. Redirects are followed by the tool, not the HTTP client: each `Location`
+   is resolved against the current URL and goes through 1–3 again, at most
+   `web_fetch_max_redirects` (App. A) hops. A refused hop refuses the
+   fetch with the tools' existing refusal, `{error: "url_refused",
+   message}`, naming the host of that hop.
+5. The classifier lives in one module both the web tools and the sandbox
+   proxy import; neither imports the other.
+6. **The door does not trust the server either.** It speaks HTTP to
+   arbitrary servers from inside the service process, so no answer may
+   take the service down or outlast the call's timeout: a status line,
+   header or body the transport cannot represent, an unasked `101`, a
+   connection that closes before answering, a body that does not decode —
+   each is `{error: "fetch_failed", message}` with a message that says
+   which, never an exception and never a call that hangs (review crashed
+   the service with a control character in a status line, and hung a call
+   past its timeout with a `101`; a later round crashed it on an ordinary
+   404, because discarding a body that was still arriving threw). A body
+   may be dropped at any moment, read or unread, without an error. A
+   status line's reason phrase is decoration: one the platform cannot
+   represent is dropped and the page read. Messages are the door's own
+   words (*"the server's certificate is not valid for <host>"*, *"the
+   server did not speak TLS"*), not a library's error text. A body — a
+   page's, and equally the search service's answer and its address check —
+   is read only up to `web_fetch_max_body_mb` (App. A) **after
+   decompression** and the rest is not read, so a compressed bomb costs megabytes, not the gigabyte it
+   decompresses to; the result is `truncated` as for any long page.
+   (`web.download` has its own cap, `download_max_mb`, enforced the same
+   way.)
+7. **There is no weaker mode in production.** Tests may replace the
+   transport and the resolver, each by name; a replaced transport without a
+   replaced resolver is an error at construction, not a door that quietly
+   stops resolving names.
 
 ### F.6 `config`
 

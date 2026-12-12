@@ -8,6 +8,7 @@ import { Service, type ServiceOptions } from '../src/service.js';
 import { internalToolName } from '../src/model/tool-names.js';
 import { FakeLlama, type RecordedRequest } from './fake-llama.js';
 import { tmpDir, write } from './helpers.js';
+import { NAMES_ONLY } from '../src/tools/integrations/web-door.js';
 
 export interface BootOptions extends ServiceOptions {
   /** Write a models.yaml pointing at the fake endpoint. */
@@ -113,6 +114,9 @@ export async function bootService(opts: BootOptions = {}): Promise<ServiceHarnes
     pollMs: 20,
     sweepMs: 0,
     greetOnStart: false,
+    // A test that replaces the network replaces the web tools' resolver with
+    // it, by name (App. F.5 rule 7): names are judged by their spelling.
+    ...(serviceOpts.fetch ? { webResolve: NAMES_ONLY } : {}),
     ...serviceOpts,
   });
   await service.start();

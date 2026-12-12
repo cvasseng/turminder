@@ -2,6 +2,7 @@ import { writeIntegrations, type Config } from '../../../core/config.js';
 import type { DataHome } from '../../../core/datadir.js';
 import type { IntegrationsYaml } from '../../../core/config-schemas.js';
 import type { EventIntake } from '../../../ingress/intake.js';
+import type { Resolver } from '../web-door.js';
 
 /**
  * The activation record and the one door that writes it (§19.6, G.12).
@@ -21,6 +22,8 @@ export interface ActivationContext {
    */
   reloadIntegrations: () => Promise<string[]>;
   fetch?: typeof globalThis.fetch;
+  /** Replaced with `fetch`, in tests only, for the search check (App. F.5 rule 7). */
+  webResolve?: Resolver;
 }
 
 export function recordFor(

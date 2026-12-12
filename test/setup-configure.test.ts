@@ -12,6 +12,7 @@ import { webTools } from '../src/tools/integrations/web.js';
 import type { ToolContext } from '../src/tools/types.js';
 import { bootService, TestClient, type ServiceHarness } from './service-harness.js';
 import { tmpDir, write } from './helpers.js';
+import { NAMES_ONLY } from '../src/tools/integrations/web-door.js';
 
 /**
  * A stand-in for a SearXNG instance: 200 with `results`, 403 (json format off),
@@ -378,6 +379,7 @@ describe('setup.configure: effective values and the URL policy', () => {
           calls.push(String(u));
           return new Response('{}');
         }) as typeof fetch,
+        webResolve: NAMES_ONLY,
       });
       const run = tool.execute({ integration: 'web' }, e.ctx);
       for (let n = 1; n <= 3; n++) {
@@ -407,7 +409,7 @@ describe('setup.configure: effective values and the URL policy', () => {
     // The check refuses credentials before any request.
     const checked: any = await (
       await import('../src/tools/integrations/web.js')
-    ).checkSearxng(cred, 2, throwing);
+    ).checkSearxng(cred, 2, throwing, { resolve: NAMES_ONLY });
     expect(checked.ok).toBe(false);
     expect(JSON.stringify(checked)).not.toContain(SENTINEL);
     expect(calls).toEqual([]);
@@ -415,6 +417,7 @@ describe('setup.configure: effective values and the URL policy', () => {
     const [tool] = webTools({
       settings: () => ({ ...e.config.settings, searxngUrl: cred }),
       fetch: throwing,
+      resolve: NAMES_ONLY,
     });
     const out: any = await tool!.execute({ query: 'x' }, {} as ToolContext);
     expect(out.error).toBe('search_failed');
@@ -434,6 +437,7 @@ describe('web.search failures point at setup.configure (F.5)', () => {
     const [tool] = webTools({
       settings: () => config.settings,
       fetch: (async () => new Response('no', { status: 403 })) as typeof fetch,
+      resolve: NAMES_ONLY,
     });
     const http403: any = await tool!.execute({ query: 'x' }, {} as ToolContext);
     expect(http403.error).toBe('search_failed');
@@ -447,6 +451,7 @@ describe('web.search failures point at setup.configure (F.5)', () => {
       fetch: (async () => {
         throw new Error('connect ECONNREFUSED');
       }) as typeof fetch,
+      resolve: NAMES_ONLY,
     });
     const netFail: any = await down!.execute({ query: 'x' }, {} as ToolContext);
     expect(netFail.message).toBe('connect ECONNREFUSED' + SUFFIX);

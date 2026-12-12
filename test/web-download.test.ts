@@ -10,6 +10,7 @@ import { buildDocx, para, run } from './docx-fixture.js';
 import { buildPdf } from './pdf-fixture.js';
 import { bootService, type ServiceHarness } from './service-harness.js';
 import { tmpDir } from './helpers.js';
+import { NAMES_ONLY } from '../src/tools/integrations/web-door.js';
 
 const ctx = { runId: null, eventId: null };
 
@@ -48,6 +49,7 @@ const tools = (
     settings: () => ({ ...DEFAULT_SETTINGS, ...over }),
     files: store,
     fetch: doFetch,
+    resolve: NAMES_ONLY,
   });
 
 const download = (doFetch: typeof globalThis.fetch, over: Partial<Settings> = {}) =>

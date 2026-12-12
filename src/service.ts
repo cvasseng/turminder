@@ -67,6 +67,7 @@ import { RunGrants } from './tools/run-grants.js';
 import { ChatStops } from './chat/stop.js';
 import { setupTools } from './tools/integrations/setup/tools.js';
 import { handlerTools } from './tools/integrations/handler.js';
+import type { Resolver } from './tools/integrations/web-door.js';
 import { ChatService } from './chat/service.js';
 import { ChatStreamHub } from './chat/stream.js';
 
@@ -81,6 +82,11 @@ export interface ServiceOptions {
   gateway?: GatewayOptions;
   /** Injected into tools that reach the network, e.g. web.search. */
   fetch?: typeof globalThis.fetch;
+  /**
+   * The web tools' resolver, for tests that inject `fetch` (App. F.5 rule 7:
+   * a replaced transport without a replaced resolver will not construct).
+   */
+  webResolve?: Resolver;
   /** The clock the MCP reconnect backoff runs on (§11.6); tests own it. */
   hubClock?: HubClock;
   /** Idle-conversation distillation sweep interval; 0 disables it. */
@@ -776,10 +782,12 @@ export class Service {
             history: await this.history.rebuild(),
           }),
           ...(this.opts.fetch ? { fetch: this.opts.fetch } : {}),
+          ...(this.opts.webResolve ? { webResolve: this.opts.webResolve } : {}),
         }),
         ...this.sourceStack.tools,
       },
       ...(this.opts.fetch ? { fetch: this.opts.fetch } : {}),
+      ...(this.opts.webResolve ? { webResolve: this.opts.webResolve } : {}),
     });
 
     if (this.opts.watchMemory !== false) {

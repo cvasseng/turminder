@@ -19,6 +19,7 @@ import { toolError, type ToolContext, type ToolDefinition } from '../../types.js
 import { SETTINGS_FILE } from '../../paths.js';
 import { MANIFESTS, manifestFor, type SettingSpec } from '../registry.js';
 import { checkSearxng } from '../web.js';
+import { assertDoorSeams, type Resolver } from '../web-door.js';
 
 const l = log('tool:setup');
 
@@ -30,6 +31,8 @@ export interface ConfigureDeps {
   home: DataHome;
   config: Config;
   fetch?: typeof globalThis.fetch;
+  /** Replaced with `fetch`, in tests only (App. F.5 rule 7). */
+  webResolve?: Resolver;
 }
 
 type Submitted = Record<string, string | number | undefined>;
@@ -56,6 +59,7 @@ const CHECKS: Record<string, Check> = {
       String(values['search.searxng_url'] ?? DEFAULTS['search.searxng_url']),
       Number(values['search.timeout_s'] ?? DEFAULTS['search.timeout_s']),
       deps.fetch,
+      deps.webResolve ? { resolve: deps.webResolve } : {},
     ),
 };
 
@@ -170,6 +174,13 @@ function withValues(fields: FieldSpec[], submitted: Submitted): FieldSpec[] {
  * keys into `config/turminder.yaml` — never the model writing YAML (§19.2).
  */
 export function configureTool(deps: ConfigureDeps): ToolDefinition {
+  assertDoorSeams(
+    {
+      ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      ...(deps.webResolve ? { resolve: deps.webResolve } : {}),
+    },
+    'setup.configure',
+  );
   return {
     name: 'setup.configure',
     description:

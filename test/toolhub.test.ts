@@ -13,6 +13,7 @@ import { ProjectScope } from '../src/projects/scope.js';
 import { GrantedDispatcher } from '../src/tools/dispatcher.js';
 import { webTools } from '../src/tools/integrations/web.js';
 import { tmpDir, write } from './helpers.js';
+import { NAMES_ONLY } from '../src/tools/integrations/web-door.js';
 
 interface Harness {
   home: DataHome;
@@ -194,7 +195,11 @@ describe('web.search integration (§11.2)', () => {
       );
     }) as unknown as typeof globalThis.fetch;
 
-    const [search] = webTools({ settings: () => DEFAULT_SETTINGS, fetch: fakeFetch });
+    const [search] = webTools({
+      settings: () => DEFAULT_SETTINGS,
+      fetch: fakeFetch,
+      resolve: NAMES_ONLY,
+    });
     const result = (await search!.execute(
       { query: 'capital of norway', max_results: 2 },
       {
@@ -220,7 +225,11 @@ describe('web.search integration (§11.2)', () => {
   it('reports a search failure as data instead of throwing', async () => {
     const fakeFetch = (async () =>
       new Response('nope', { status: 502 })) as unknown as typeof globalThis.fetch;
-    const [search] = webTools({ settings: () => DEFAULT_SETTINGS, fetch: fakeFetch });
+    const [search] = webTools({
+      settings: () => DEFAULT_SETTINGS,
+      fetch: fakeFetch,
+      resolve: NAMES_ONLY,
+    });
     const result = (await search!.execute({ query: 'x' }, { runId: null, eventId: null })) as {
       error: string;
     };

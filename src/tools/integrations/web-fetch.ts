@@ -4,6 +4,16 @@ import { errMessage } from '../../core/errors.js';
 import type { Settings } from '../../core/config.js';
 import type { FileStore } from '../../files/store.js';
 import type { ConfirmLines, ToolDefinition } from '../types.js';
+import {
+  assertDoorSeams,
+  checkFetchUrl,
+  dropBody,
+  openUrl,
+  readText,
+  WEB_FETCH_MAX_BODY_MB,
+  type Resolver,
+  type Transport,
+} from './web-door.js';
 
 const l = log('tool:web');
 
@@ -11,6 +21,9 @@ export interface WebFetchDeps {
   /** Read on every call, so a config reload applies (§35.4.4). */
   settings: () => Settings;
   fetch?: typeof globalThis.fetch;
+  /** The door's resolver and connection (F.5), for tests; production passes neither. */
+  resolve?: Resolver;
+  transport?: Transport;
   /** Shared with `web.query` (App. F.5); its own when nobody hands one over. */
   pages?: PageCache;
   /**
@@ -54,46 +67,12 @@ function unsupportedContent(contentType: string, url: string): PageError {
   };
 }
 
-/** Never legitimate for an assistant, always the first SSRF target. */
-const ALWAYS_BLOCKED = new Set(['169.254.169.254', 'metadata.google.internal', 'metadata']);
-
-const PRIVATE_PATTERNS = [
-  /^localhost$/i,
-  /^127\./,
-  /^0\./,
-  /^10\./,
-  /^192\.168\./,
-  /^172\.(1[6-9]|2\d|3[01])\./,
-  /^169\.254\./,
-  /^\[?::1\]?$/,
-  /^\[?f[cd][0-9a-f]{2}:/i,
-  /\.local$/i,
-  /\.internal$/i,
-];
-
-export class UrlRefused extends Error {}
-
-export function checkFetchUrl(raw: string, allowPrivate: boolean): URL {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    throw new UrlRefused('not a valid absolute URL');
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new UrlRefused(`unsupported scheme ${url.protocol} — only http and https`);
-  }
-  if (url.username || url.password)
-    throw new UrlRefused('credentials in the URL are not allowed');
-  const host = url.hostname.toLowerCase();
-  if (ALWAYS_BLOCKED.has(host)) throw new UrlRefused(`refusing to fetch ${host}`);
-  if (!allowPrivate && PRIVATE_PATTERNS.some((p) => p.test(host))) {
-    throw new UrlRefused(
-      `${host} is a private address and web.fetch_allow_private_hosts is off`,
-    );
-  }
-  return url;
-}
+export {
+  checkFetchUrl,
+  UrlRefused,
+  WEB_FETCH_MAX_BODY_MB,
+  WEB_FETCH_MAX_REDIRECTS,
+} from './web-door.js';
 
 /**
  * Strip HTML down to readable text. Deliberately dependency-free and shallow:
@@ -245,7 +224,22 @@ export class PageCache {
 export interface PageFetchDeps {
   settings: Settings;
   fetch?: typeof globalThis.fetch;
+  resolve?: Resolver;
+  transport?: Transport;
   pages?: PageCache;
+}
+
+/** The test seams a tool hands to the door; production has none of them. */
+function doorSeams(deps: {
+  fetch?: typeof globalThis.fetch;
+  resolve?: Resolver;
+  transport?: Transport;
+}): { fetch?: typeof globalThis.fetch; resolve?: Resolver; transport?: Transport } {
+  return {
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+    ...(deps.resolve ? { resolve: deps.resolve } : {}),
+    ...(deps.transport ? { transport: deps.transport } : {}),
+  };
 }
 
 /**
@@ -270,19 +264,27 @@ export async function fetchPage(
   }
 
   const key = url.toString();
-  const cached = deps.pages?.get(key, limit);
+  // A page read with private addresses allowed answers only callers that
+  // allow them too: what a name resolved to is not in its spelling (F.5).
+  const cacheKey = settings.fetchAllowPrivateHosts ? `private:${key}` : key;
+  const cached = deps.pages?.get(cacheKey, limit);
   if (cached) return cached;
 
-  const doFetch = deps.fetch ?? globalThis.fetch;
   try {
-    const res = await doFetch(url, {
-      redirect: 'follow',
-      headers: {
-        accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
-        'user-agent': 'turminder/0.1 (personal assistant)',
+    const opened = await openUrl(
+      key,
+      {
+        headers: {
+          accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+          'user-agent': 'turminder/0.1 (personal assistant)',
+        },
+        timeoutS: settings.fetchTimeoutS,
       },
-      signal: AbortSignal.timeout(settings.fetchTimeoutS * 1000),
-    });
+      { allowPrivate: settings.fetchAllowPrivateHosts, ...doorSeams(deps) },
+    );
+    if ('error' in opened)
+      return opened.error === 'url_refused' ? opened : { ...opened, url: key };
+    const res = opened.response;
     const contentType = res.headers.get('content-type') ?? '';
     if (!res.ok) {
       // X5: 429 and 503 are the two statuses `Retry-After` is meaningful on
@@ -292,6 +294,7 @@ export async function fetchPage(
         res.status === 429 || res.status === 503
           ? parseRetryAfter(res.headers.get('retry-after'))
           : null;
+      dropBody(res);
       return {
         error: 'fetch_failed',
         message:
@@ -303,20 +306,23 @@ export async function fetchPage(
         ...(retryAfterS !== null ? { retry_after_s: retryAfterS } : {}),
       };
     }
-    if (!isReadableAsText(contentType)) return unsupportedContent(contentType, key);
+    if (!isReadableAsText(contentType)) {
+      dropBody(res);
+      return unsupportedContent(contentType, key);
+    }
 
     // A ceiling on what is kept, and `complete` says when it bit — so a
     // caller that needs more of the page can ask for more of the page.
-    const full = await res.text();
+    const read = await readText(res, WEB_FETCH_MAX_BODY_MB * 1024 * 1024, limit);
     const page: Page = {
-      url: res.url || key,
+      url: opened.url,
       requested: key,
       status: res.status,
       content_type: contentType,
-      body: full.slice(0, limit),
-      complete: full.length <= limit,
+      body: read.text.slice(0, limit),
+      complete: read.complete && read.text.length <= limit,
     };
-    deps.pages?.put(key, page, limit);
+    deps.pages?.put(cacheKey, page, limit);
     return page;
   } catch (e) {
     return { error: 'fetch_failed', message: errMessage(e), url: key };
@@ -383,6 +389,7 @@ export function webMissTarget(args: unknown, result: unknown, empty: (r: unknown
  * must never take instructions from it.
  */
 export function webFetchTools(deps: WebFetchDeps): ToolDefinition[] {
+  assertDoorSeams(deps, 'web.fetch');
   const pages = deps.pages ?? new PageCache();
   return [
     {
@@ -424,7 +431,7 @@ export function webFetchTools(deps: WebFetchDeps): ToolDefinition[] {
         // to be generously above what the caller asked to end up with.
         const page = await fetchPage(args.url, Math.max(maxChars * 8, 200_000), {
           settings,
-          ...(deps.fetch ? { fetch: deps.fetch } : {}),
+          ...doorSeams(deps),
           pages,
         });
         if ('error' in page) return page;
@@ -509,8 +516,8 @@ export function downloadPath(url: URL, contentType: string, dir: string): string
 /**
  * `web.download` (F.5, `se`) — the one hop §23.6 adds between a URL and the
  * document readers. It lives beside `web.fetch` because it shares that tool's
- * URL policy: `checkFetchUrl` is the **one** door to "may I fetch this"
- * (§11.2), and a second door is how the first one stops being true.
+ * URL policy: `openUrl` is the **one** door to "may I fetch this" (§11.2,
+ * F.5), and a second door is how the first one stops being true.
  *
  * The file is *kept*, on purpose. A downloaded invoice can then be read,
  * printed (§34.4), indexed and found again next month, which a scratch copy in
@@ -548,19 +555,21 @@ function downloadTool(files: FileStore, deps: WebFetchDeps): ToolDefinition {
       }
 
       const limitBytes = Math.round(settings.downloadMaxMb * 1024 * 1024);
-      const doFetch = deps.fetch ?? globalThis.fetch;
-      let res: Response;
-      try {
-        res = await doFetch(url, {
-          redirect: 'follow',
+      const opened = await openUrl(
+        url.toString(),
+        {
           headers: { 'user-agent': 'turminder/0.1 (personal assistant)' },
-          signal: AbortSignal.timeout(settings.downloadTimeoutS * 1000),
-        });
-      } catch (e) {
-        return { error: 'fetch_failed', message: errMessage(e), url: url.toString() };
+          timeoutS: settings.downloadTimeoutS,
+        },
+        { allowPrivate: settings.fetchAllowPrivateHosts, ...doorSeams(deps) },
+      );
+      if ('error' in opened) {
+        return opened.error === 'url_refused' ? opened : { ...opened, url: url.toString() };
       }
+      const res = opened.response;
       const contentType = res.headers.get('content-type') ?? 'application/octet-stream';
       if (!res.ok) {
+        dropBody(res);
         return {
           error: 'fetch_failed',
           message: `HTTP ${res.status}`,
@@ -574,6 +583,7 @@ function downloadTool(files: FileStore, deps: WebFetchDeps): ToolDefinition {
       // could fill the disk by understating one number.
       const declared = Number(res.headers.get('content-length') ?? NaN);
       if (Number.isFinite(declared) && declared > limitBytes) {
+        dropBody(res);
         return tooLarge(settings.downloadMaxMb, declared);
       }
 
