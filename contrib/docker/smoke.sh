@@ -126,7 +126,11 @@ CODE="${RESP##*$'\n'}"; BODY="${RESP%$'\n'*}"
 [ "$(printf '%s' "$BODY" | json action)" = "created" ] || fail "action was not created: $BODY"
 [ "$(printf '%s' "$BODY" | json sha256)" = "$HELLO_SHA" ] || fail "PUT sha256 differs from the host's"
 [ "$(manifest_sha smoke/hello.md)" = "$HELLO_SHA" ] || fail "manifest sha256 differs from the host's"
-if ! docker exec "$C1" git -C /data log --format=%s | grep -Fxq 'Added on smoke: smoke/hello.md'; then
+# Read first, match after: `grep -q` leaves at its first match, and under
+# pipefail a writer cut off mid-output fails the pipeline although the line was
+# there (seen in CI: the commit was first in the log and the check failed).
+GIT_LOG=$(docker exec "$C1" git -C /data log --format=%s)
+if ! grep -Fxq 'Added on smoke: smoke/hello.md' <<<"$GIT_LOG"; then
   # What the commit attempt left behind: the PUT's own `committed` flag, the
   # repo's state, and the service's git warnings (no request bodies or tokens).
   echo "PUT committed=$(printf '%s' "$BODY" | json committed)" >&2
@@ -261,7 +265,8 @@ RC="$(timeout 60 docker wait "$C3")"
 WAIT_RC=$?
 set -e
 [ "$WAIT_RC" -eq 0 ] && [ "$RC" -ne 0 ] || fail "TURMINDER_GPG_KEY=--version did not stop the start"
-docker logs "$C3" 2>&1 | grep -q '^turminder: TURMINDER_GPG_KEY names no secret key' || fail "the no-secret-key message is missing"
+C3_LOGS=$(docker logs "$C3" 2>&1)
+grep -q '^turminder: TURMINDER_GPG_KEY names no secret key' <<<"$C3_LOGS" || fail "the no-secret-key message is missing"
 ok "TURMINDER_GPG_KEY=--version fails the start"
 
 # 9 ---------------------------------------------------------------------------
@@ -273,7 +278,8 @@ step "9. code sandbox: the profile is what lets bwrap build its namespaces"
 # profile denies mount whatever seccomp says (§38.6), so both containers of this
 # step are started with apparmor=unconfined and still differ only in seccomp.
 AA=()
-if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -qi apparmor; then
+DOCKER_SECURITY=$(docker info --format '{{.SecurityOptions}}' 2>/dev/null || true)
+if grep -qi apparmor <<<"$DOCKER_SECURITY"; then
   AA=(--security-opt apparmor=unconfined)
   ok "step 9 mode: AppArmor listed by docker info; both containers run with apparmor=unconfined"
 else
