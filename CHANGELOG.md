@@ -22,6 +22,30 @@
    Creating or changing an event asks which account when there are several.
    `turminder auth google --account <name>` signs one in from the terminal.
 
+ * The assistant can run shell commands and scripts in a sandbox (Linux, with
+   bubblewrap): `grep` and `jq` over your files, a Python script over a CSV,
+   a small program it keeps and reuses. Each run sees one workspace folder of
+   its own, a scratch `/tmp`, and your files read-only. It cannot see
+   secrets, config or other workspaces, and has no network. Where the sandbox
+   cannot be built it says so and runs nothing. The container image carries
+   the tools; start it with the shipped seccomp profile, and on a host where
+   Docker applies AppArmor see *Running in a container* for the extra option.
+   `turminder code run <workspace> <command>` does the same from a terminal.
+
+ * In the desktop app, the chat page's mic button starts the app's own voice
+   turn, where it used to fail with a microphone permission error.
+
+ * A voice turn that heard nothing says why: the recording was too short, or
+   no words were found in it. When the recording was nearly silent the page
+   adds that the browser may be using the wrong microphone.
+
+ * Adding a speech endpoint no longer fails because the first model the
+   server lists is broken: up to three listed models are tried and the first
+   that works is used. A server error is reported as one, with the other
+   models to try, and no longer as an unreachable address. A speech
+   synthesiser that requires a voice is given the first one it lists. The
+   assistant no longer claims typed replies are being spoken.
+
  * The chat UI on a phone or tablet stays put. It no longer zooms (on pinch,
    double tap or tapping a field), pans sideways with the drawer open, bounces
    the whole page at the end of the transcript or pulls to refresh, and
