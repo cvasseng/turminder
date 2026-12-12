@@ -109,8 +109,19 @@ published image.
 
 The seccomp profile is Docker's default plus the user-namespace calls Chromium's
 sandbox needs, with no capability added. Without it the service runs but PDF
-export fails with `print_failed`. Add the same `--security-opt` to the other
+export fails with `print_failed` and `code.*` returns `sandbox_unavailable`. Add the same `--security-opt` to the other
 `docker run` lines below that start the service.
+
+The profile also allows `mount`, `umount2` and `pivot_root`, which the code
+sandbox (`code.*`) needs to build its own namespaces; nothing else changes
+without it. On a host where
+Docker applies its default AppArmor profile, that profile refuses the sandbox
+its mounts whatever the seccomp profile says. There are two answers.
+`--security-opt apparmor=unconfined` (the commented-out line in
+`compose.yaml`) removes Docker's AppArmor layer from this container, which is
+reasonable where the container has a machine or VM to itself. On a shared
+host, have the administrator load an AppArmor profile that is Docker's
+default without the mount denial.
 
 `contrib/docker/compose.yaml` is the same thing as a compose file, with the
 optional parts below commented out. Run it from the repo root with

@@ -1,5 +1,5 @@
 {
-  "_comment": "Docker's default seccomp profile, moby tag docker-v29.8.1, vendor/github.com/moby/profiles/seccomp/default.json (the engine does not print it). Changed only to let Chromium's user-namespace sandbox start (spec 36.2): the clone3 ENOSYS rule is removed and three allow rules for clone, unshare (CLONE_NEWUSER) and clone3 are appended at the end of syscalls. No capability is added; the kernel still demands the privilege each namespace needs.",
+  "_comment": "Docker's default seccomp profile, moby tag docker-v29.8.1, vendor/github.com/moby/profiles/seccomp/default.json (the engine does not print it). Changed in two ways (spec 36.2). To let Chromium's user-namespace sandbox start: the clone3 ENOSYS rule is removed and three allow rules for clone, unshare (CLONE_NEWUSER) and clone3 are appended at the end of syscalls. The code sandbox (spec 38.6) additionally needs mount, umount2 and pivot_root, which bwrap uses to build its mount namespace: one more allow rule, unconditional, appended after the Chromium rules. No capability is added; the kernel still demands the privilege each namespace needs.",
   "defaultAction": "SCMP_ACT_ERRNO",
   "defaultErrnoRet": 1,
   "archMap": [
@@ -738,6 +738,11 @@
       "names": ["clone3"],
       "action": "SCMP_ACT_ALLOW",
       "comment": "Chromium's sandbox: clone3 takes its flags in a struct that a filter cannot read, so it is allowed outright (the kernel still demands the privilege each namespace needs)"
+    },
+    {
+      "names": ["mount", "umount2", "pivot_root"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "The code sandbox (spec 38.6): bwrap builds its mount namespace with these; without host privileges they succeed only inside a user namespace the caller created"
     }
   ]
 }

@@ -15,6 +15,7 @@ C1="tm-$RUN_ID-a"
 C2="tm-$RUN_ID-b"
 C3="tm-$RUN_ID-c"
 C4="tm-$RUN_ID-d"
+C5="tm-$RUN_ID-e"
 SECCOMP="$PWD/contrib/docker/seccomp-chromium.json"
 V1="tm-$RUN_ID-a"
 V2="tm-$RUN_ID-b"
@@ -25,7 +26,7 @@ BASE=""
 cleanup() {
   local rc=$?
   set +e
-  docker rm -f "$C1" "$C2" "$C3" "$C4" >/dev/null 2>&1
+  docker rm -f "$C1" "$C2" "$C3" "$C4" "$C5" >/dev/null 2>&1
   docker volume rm -f "$V1" "$V2" >/dev/null 2>&1
   [ -n "${TURMINDER_SMOKE_IMAGE:-}" ] || docker image rm -f "$IMAGE" >/dev/null 2>&1
   rm -rf "$WORK"
@@ -262,5 +263,53 @@ set -e
 [ "$WAIT_RC" -eq 0 ] && [ "$RC" -ne 0 ] || fail "TURMINDER_GPG_KEY=--version did not stop the start"
 docker logs "$C3" 2>&1 | grep -q '^turminder: TURMINDER_GPG_KEY names no secret key' || fail "the no-secret-key message is missing"
 ok "TURMINDER_GPG_KEY=--version fails the start"
+
+# 9 ---------------------------------------------------------------------------
+step "9. code sandbox: the profile is what lets bwrap build its namespaces"
+# A fresh container on the first volume (C1 is stopped, one data dir has one
+# live service), with the profile. The file the runs look at is put in the
+# store by hand; step 6 deleted the one from step 3.
+# Where Docker applies its default AppArmor profile (CI's runner does), that
+# profile denies mount whatever seccomp says (§38.6), so both containers of this
+# step are started with apparmor=unconfined and still differ only in seccomp.
+AA=()
+if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -qi apparmor; then
+  AA=(--security-opt apparmor=unconfined)
+  ok "step 9 mode: AppArmor listed by docker info; both containers run with apparmor=unconfined"
+else
+  ok "step 9 mode: no AppArmor listed by docker info; no AppArmor option added"
+fi
+docker run -d --name "$C5" ${AA[@]+"${AA[@]}"} --security-opt "seccomp=$SECCOMP" -p 127.0.0.1::7787 -v "$V1":/data "$IMAGE" >/dev/null
+wait_health "$C5" "http://127.0.0.1:$(docker port "$C5" 7787/tcp | head -n1 | sed 's/.*://')" || fail "the code container did not become healthy"
+docker exec "$C5" sh -c 'mkdir -p /data/files/smoke && printf "hello\n" > /data/files/smoke/hello.md'
+OUT="$(docker exec "$C5" turminder code run smoke 'rg -c hello /files/smoke/hello.md && echo kept > kept.txt' 2>"$WORK/code1.err")" ||
+  { cat "$WORK/code1.err" >&2; fail "the first sandbox run did not exit 0"; }
+[ "$(printf '%s' "$OUT" | tr -d '\r\n')" = "1" ] || fail "rg did not print a count of 1: '$OUT'"
+OUT="$(docker exec "$C5" turminder code run smoke 'cat kept.txt; ls /data; cat /proc/1/environ' 2>"$WORK/code2.err")" && RC=0 || RC=$?
+[ "$RC" -ne 0 ] || fail "reading the data dir and the host's /proc succeeded inside the sandbox"
+case "$OUT" in *kept*) ;; *) cat "$WORK/code2.err" >&2; fail "the file written by the first run is not there"; esac
+[ "$(grep -c 'No such file or directory' "$WORK/code2.err")" -ge 2 ] ||
+  { cat "$WORK/code2.err" >&2; fail "the data dir and /proc/1/environ were not both missing"; }
+if docker exec "$C5" turminder code run smoke 'python3 -c "import urllib.request as u; u.urlopen(\"http://1.1.1.1\", timeout=3)"' >/dev/null 2>"$WORK/code-net.err"; then
+  fail "a connect to a public address succeeded inside the sandbox"
+fi
+# The interpreter's own network error, not merely a failed exit: a missing
+# python3 or any other failure must not pass for "no network".
+grep -Eq 'URLError|Network is unreachable' "$WORK/code-net.err" ||
+  { tail -3 "$WORK/code-net.err" >&2; fail "the connect failed, but not with the interpreter's network error"; }
+ok "with the profile: a run counted the match and kept a file; the data dir and /proc/1 are not there; no network"
+# Same image, entrypoint and volume, default seccomp: the first command must be
+# refused with the sandbox's own error, and nothing runs unsandboxed.
+docker rm -f "$C5" >/dev/null
+docker run -d --name "$C5" ${AA[@]+"${AA[@]}"} -p 127.0.0.1::7787 -v "$V1":/data "$IMAGE" >/dev/null
+wait_health "$C5" "http://127.0.0.1:$(docker port "$C5" 7787/tcp | head -n1 | sed 's/.*://')" || fail "the container without the profile did not become healthy"
+if docker exec "$C5" turminder code run smoke 'rg -c hello /files/smoke/hello.md' >"$WORK/code3.out" 2>"$WORK/code3.err"; then
+  fail "the sandbox also ran without the profile; the check proves nothing"
+fi
+grep -q 'sandbox_unavailable' "$WORK/code3.err" ||
+  { tail -3 "$WORK/code3.err" >&2; fail "without the profile it failed, but not with sandbox_unavailable"; }
+[ ! -s "$WORK/code3.out" ] || fail "something ran without the sandbox"
+docker rm -f "$C5" >/dev/null
+ok "without the profile, the same command fails with sandbox_unavailable"
 
 printf '\nSMOKE PASSED\n'

@@ -9,9 +9,12 @@ services:
     image: turminder:local
     restart: unless-stopped
     # Docker's default profile plus what Chromium's sandbox needs for PDF
-    # export; no capability is added (spec 36.2).
+    # export and the code sandbox needs for its mounts; no capability is
+    # added (spec 36.2).
     security_opt:
       - seccomp=./seccomp-chromium.json
+      # The code sandbox's mounts are refused where Docker applies its default AppArmor profile; unconfined trades away that layer for this container (docs/running.md).
+      # - apparmor=unconfined
     ports:
       # Plain HTTP. Bind to a tailnet or VPN address rather than every
       # interface, and put https in front (docs/running.md).

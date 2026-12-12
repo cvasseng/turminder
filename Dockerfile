@@ -25,7 +25,7 @@ FROM node:22.23.4-bookworm-slim
 # `turminder` at the same id, and the process never runs as root.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates chromium fonts-dejavu-core git gnupg poppler-utils tini \
+      bubblewrap ca-certificates chromium file fonts-dejavu-core git gnupg jq poppler-utils python3 ripgrep tini \
  && rm -rf /var/lib/apt/lists/* \
  && userdel -r node \
  && groupadd --gid 1000 turminder \
