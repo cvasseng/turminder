@@ -14,6 +14,7 @@ import {
   META_KEY,
   type ConfirmLines,
   type ConfirmSummaryOptions,
+  type ImageOutcome,
   type ToolContext,
   type ToolDefinition,
   type ToolHandle,
@@ -116,6 +117,16 @@ export class McpConnection {
      * `mcp.yaml` entry (§35.2.3).
      */
     readonly external = false,
+    /**
+     * Per-tool picture hooks (§26.4). Last, after `external`, because it is
+     * absent from every external connection. Bundled integrations only: a picture
+     * put in front of the model is read by this process from the user's own
+     * store, never handed over by a server.
+     */
+    private readonly images: ReadonlyMap<
+      string,
+      (args: unknown, result: unknown) => Promise<ImageOutcome>
+    > = new Map(),
   ) {}
 
   get alive(): boolean {
@@ -230,6 +241,17 @@ export class McpConnection {
             ] as const,
         ),
     );
+    const images = new Map(
+      defs
+        .filter((d) => d.image)
+        .map(
+          (d) =>
+            [
+              d.name,
+              d.image!.bind(d) as (args: unknown, result: unknown) => Promise<ImageOutcome>,
+            ] as const,
+        ),
+    );
     return new McpConnection(
       name,
       client,
@@ -243,6 +265,8 @@ export class McpConnection {
       awaitsHuman,
       effects,
       missTargets,
+      false,
+      images,
     );
   }
 
@@ -299,6 +323,7 @@ export class McpConnection {
         ...(this.missTargets.has(t.name) ? { missTarget: this.missTargets.get(t.name)! } : {}),
         ...(this.summaries.has(t.name) ? { confirmSummary: this.summaries.get(t.name)! } : {}),
         ...(this.effects.has(t.name) ? { effect: this.effects.get(t.name)! } : {}),
+        ...(this.images.has(t.name) ? { image: this.images.get(t.name)! } : {}),
         // Half of the tool's identity (§35.2.1): an external tool is matched
         // by its server as well as its bare name.
         ...(this.external ? { external: true } : {}),
@@ -353,6 +378,11 @@ export class McpConnection {
               // server's business: the hub caps its results either way.
               ...(!this.external && ctx.runWindow !== undefined
                 ? { run_window: ctx.runWindow }
+                : {}),
+              // What the run can see (§26.4), for `files.view_image`. An
+              // external server is told nothing about the run's model.
+              ...(!this.external && ctx.runImages
+                ? { run_images: { vision: ctx.runImages.vision, shown: ctx.runImages.shown } }
                 : {}),
               // A human approved this call, and on what basis (§35.3). Only
               // ever for a bundled tool: an external server is told nothing

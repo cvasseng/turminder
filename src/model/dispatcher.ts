@@ -23,6 +23,32 @@ export interface DispatchCall {
    * the window is unknown, which is the budget before §20.12.
    */
   runWindow?: number;
+  /**
+   * What the run can see (§26.4), handed to the tool as
+   * `ToolContext.runImages`: whether the endpoint serving this turn has the
+   * `vision` capability, and how many pictures the run has been shown so
+   * far. Absent when no run is calling — then nothing can be shown.
+   */
+  runImages?: RunImages;
+}
+
+/** A run's eye (§26.4): can its endpoint see, and how much has it seen. */
+export interface RunImages {
+  vision: boolean;
+  /** Pictures already appended to this run's messages. */
+  shown: number;
+}
+
+/**
+ * A picture a tool asked to put in front of the model (§26.4). Bytes, moved by
+ * the server: never in a result, a trace row or a log line. The loop appends
+ * it as an image part after the turn's tool results.
+ */
+export interface ShownImage {
+  /** Store-relative, for the marker line beside the part. */
+  path: string;
+  data: Uint8Array;
+  mediaType: string;
 }
 
 export interface DispatchResult {
@@ -97,6 +123,12 @@ export interface DispatchResult {
    * the service going down under a waiting confirm, is its one user in v1.
    */
   fatal?: string;
+  /**
+   * The picture this call showed (§26.4), set by the dispatcher from the
+   * tool's own `image` hook on a call that succeeded. The output says what
+   * the file is; this carries the bytes, which go only into the image part.
+   */
+  image?: ShownImage;
 }
 
 /**

@@ -537,6 +537,7 @@ describe('onboarding (plan §3c)', () => {
       'files.list',
       'files.read',
       'files.search',
+      'files.view_image',
       'files.write',
       'memory.forget',
       'memory.query',

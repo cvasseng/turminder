@@ -16,6 +16,7 @@ function contextFromMeta(meta: unknown, signal?: AbortSignal): ToolContext {
     ...(typeof raw?.run_window === 'number' && raw.run_window > 0
       ? { runWindow: raw.run_window }
       : {}),
+    ...runImagesFrom(raw?.run_images),
     // Only a well-formed mark counts as an approval (§35.3): anything else in
     // that slot is not one, and a tool that reads it fails closed.
     ...(isConfirmedMark(raw?.confirmed)
@@ -30,6 +31,17 @@ function contextFromMeta(meta: unknown, signal?: AbortSignal): ToolContext {
     // the call (§19.1) — never something a caller can put in `_meta`.
     ...(signal ? { signal } : {}),
   };
+}
+
+/**
+ * What the calling run can see (§26.4). Only a well-formed value counts:
+ * anything else is no run's eye, and `files.view_image` then shows nothing.
+ */
+function runImagesFrom(value: unknown): { runImages?: { vision: boolean; shown: number } } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const { vision, shown } = value as { vision?: unknown; shown?: unknown };
+  if (typeof vision !== 'boolean' || typeof shown !== 'number' || !(shown >= 0)) return {};
+  return { runImages: { vision, shown } };
 }
 
 function isConfirmedMark(value: unknown): value is { basis?: unknown } {

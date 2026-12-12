@@ -6,6 +6,7 @@ import {
   usedToolsMarker,
 } from '../core/markers.js';
 import type { Turn, TurnAttachment } from '../db/repos/conversations.js';
+import { imagePart } from '../model/types.js';
 
 /**
  * How attachments enter a prompt (§26.3). `read` returns the bytes for an
@@ -78,8 +79,7 @@ function recordLine(turn: Turn): string | null {
   return turn.toolsUsed.length ? usedToolsMarker(turn.toolsUsed) : null;
 }
 
-type UserPart =
-  { type: 'text'; text: string } | { type: 'image'; image: Buffer; mediaType: string };
+type UserPart = { type: 'text'; text: string } | ReturnType<typeof imagePart>;
 
 /**
  * A user message carrying images. The bytes are read here, by the server, and
@@ -99,7 +99,7 @@ function userParts(
   for (const attachment of attachments) {
     const bytes = mode.kind === 'attach' ? mode.images.read(attachment) : null;
     if (bytes) {
-      parts.push({ type: 'image', image: bytes, mediaType: attachment.mime });
+      parts.push(imagePart(bytes, attachment.mime));
       continue;
     }
     // A reaped or missing file in the window is "gone", not "no vision here".

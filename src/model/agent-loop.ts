@@ -5,6 +5,7 @@ import {
   reservedMarkers,
   stableJson,
   stripReservedMarkers,
+  viewedImageMarker,
   type RunRecord,
 } from '../core/markers.js';
 import {
@@ -13,7 +14,12 @@ import {
   type ModelGateway,
   type TurnResult,
 } from './gateway.js';
-import { emptyDispatcher, type DispatchResult, type ToolDispatcher } from './dispatcher.js';
+import {
+  emptyDispatcher,
+  type DispatchResult,
+  type ShownImage,
+  type ToolDispatcher,
+} from './dispatcher.js';
 import { resultBudget } from '../core/result-budget.js';
 import {
   compactRung,
@@ -24,6 +30,7 @@ import {
   type ElisionSettings,
 } from './elide.js';
 import {
+  imagePart,
   nullTraceSink,
   type AgentActivity,
   type Budgets,
@@ -473,6 +480,14 @@ export async function runAgent(
    * and only the dispatcher can see the handle behind a name.
    */
   const neverElide = new Set<string>();
+  /**
+   * Pictures appended to this run's messages (§26.4). Counted per run, not per
+   * conversation — nothing of a run's transcript outlives it — and handed to
+   * every call, so the tool can refuse past `view_image_max_per_run`. Calls in
+   * one turn are dispatched in order, so which of them is refused is decided
+   * by their order in the response, never by timing.
+   */
+  let imagesShown = 0;
   const futileThreshold = req.futileThreshold ?? FUTILE_STREAK_THRESHOLD;
   const targetThreshold = req.futileTargetThreshold ?? FUTILE_TARGET_THRESHOLD;
   let reasoningChars = 0;
@@ -953,6 +968,13 @@ export async function runAgent(
       let fatal: string | null = null;
       if (valid.length) {
         const results: ToolMessage['content'] = [];
+        /**
+         * Whether the endpoint that served this turn can see (§26.3) — it is
+         * the one the next call goes to. A tool cannot know; `files.view_image`
+         * is told, and says so honestly when it cannot show anything (§26.4).
+         */
+        const vision = turn.endpoint.caps.includes('vision');
+        const shown: ShownImage[] = [];
         for (const call of valid) {
           // A fatal result, or a Stop that landed mid-batch (§35.3.3): the run
           // is over, so nothing more is dispatched — pressing Stop at a confirm
@@ -1020,6 +1042,7 @@ export async function runAgent(
                 // The result budget is the run's (§20.12): the hub caps, and
                 // the sandbox sizes its streams, by the window it started with.
                 ...(runWindow !== undefined ? { runWindow } : {}),
+                runImages: { vision, shown: imagesShown },
               });
             } catch (e) {
               // A dispatcher that throws is a bug, but the run should survive it.
@@ -1214,8 +1237,38 @@ export async function runAgent(
             output: { type: 'json' as const, value: delivered as never },
           });
           if (outcome.fatal) fatal = outcome.fatal;
+          // The bytes go nowhere but the image part below: not the result,
+          // not the trace row above, not the activity line (§26.4).
+          if (outcome.image && vision) {
+            shown.push(outcome.image);
+            imagesShown += 1;
+          }
         }
         messages.push({ role: 'tool', content: results });
+        /**
+         * A tool result cannot carry an image on the endpoints this runs
+         * against, so the pictures this round showed follow it in one
+         * user-role message (§26.4) — appended, never inserted, so everything
+         * already sent stays byte-identical and the prefix cache holds (§20).
+         * One message for the round however many pictures, laid out the way
+         * an upload's message is (§26.3): the text first — one reserved line
+         * per picture, in call order, saying what it is and that it is data —
+         * then the image parts in the same order. Never persisted: the turn
+         * keeps its record, and a later turn that needs the picture looks
+         * again (§20.2).
+         */
+        if (shown.length) {
+          messages.push({
+            role: 'user',
+            content: [
+              {
+                type: 'text' as const,
+                text: shown.map((image) => viewedImageMarker(image.path, 'shown')).join('\n'),
+              },
+              ...shown.map((image) => imagePart(image.data, image.mediaType)),
+            ],
+          });
+        }
       }
       if (fatal) {
         stopReason = 'error';

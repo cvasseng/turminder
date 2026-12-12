@@ -1,4 +1,5 @@
 import type { z } from 'zod';
+import type { RunImages, ShownImage } from '../model/dispatcher.js';
 
 /** Read-only tools may auto-execute; side-effecting tools are gated (§11.3). */
 export type ToolTier = 'ro' | 'se';
@@ -31,6 +32,13 @@ export interface ToolContext {
    */
   runWindow?: number;
   /**
+   * What the calling run can see (§26.4): whether the endpoint serving it has
+   * the `vision` capability, and how many pictures it has been shown. Absent
+   * when no run is calling, which `files.view_image` reads as "nothing here
+   * can look". Bundled tools only — never sent to an external server.
+   */
+  runImages?: RunImages;
+  /**
    * Set only when a human approved this very call at a `confirm` (§35.3): a
    * call under a grant that does not ask is not confirmed, and a denied or
    * expired one never runs. `basis` is what the tool's own summary said the
@@ -42,6 +50,13 @@ export interface ToolContext {
 }
 
 export const META_KEY = 'turminder';
+
+/**
+ * What a picture hook gives back (§26.4): the picture, an error that replaces
+ * a result claiming `shown: true` when the picture could not be shown after
+ * all, or `null` when the call showed nothing and there is nothing to say.
+ */
+export type ImageOutcome = ShownImage | { error: string; message: string } | null;
 
 /**
  * An expected failure, as a tool returns it (§35.4.1): a snake_case `error`
@@ -162,6 +177,17 @@ export interface ToolDefinition<A = any> {
    * none gets `<tool> <target>`; declare it wherever a phrase beats that.
    */
   effect?(args: A, result: any): string | null;
+  /**
+   * The picture a successful call shows the model (§26.4): read by the
+   * dispatcher after the call, with the tool's real result, and handed to the
+   * loop as bytes beside the result rather than in it — a result crosses the
+   * MCP transport and the trace as text, and no image may ride either. `null`
+   * shows nothing; an `{error, message}` replaces the transcript's result,
+   * for a result that said it showed a picture and could not (the trace keeps
+   * the original). Declare it only on a tool whose job is putting a picture
+   * in front of the model.
+   */
+  image?(args: A, result: any): Promise<ImageOutcome>;
   execute(args: A, ctx: ToolContext): Promise<unknown>;
 }
 
@@ -225,6 +251,8 @@ export interface ToolHandle {
   ): ConfirmLines | Promise<ConfirmLines>;
   /** The run-record phrase for a successful call (§20.2); bundled only. */
   effect?(args: unknown, result: unknown): string | null;
+  /** The picture a successful call shows (§26.4); bundled only. */
+  image?(args: unknown, result: unknown): Promise<ImageOutcome>;
   call(args: unknown, ctx: ToolContext): Promise<ToolCallOutcome>;
 }
 

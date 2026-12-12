@@ -73,6 +73,7 @@ const ALL_MANIFESTS: IntegrationManifest[] = [
       'files.append',
       'files.edit',
       'files.search',
+      'files.view_image',
       'files.delete',
     ],
     ['file.request', 'file.changed'],

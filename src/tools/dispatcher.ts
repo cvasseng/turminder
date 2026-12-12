@@ -5,7 +5,14 @@ import { effectPhrase, fallbackEffect } from '../core/markers.js';
 import type { DispatchCall, DispatchResult, ToolDispatcher } from '../model/dispatcher.js';
 import { grantsCover, type GrantPattern } from './grants.js';
 import { redactTraceArgs } from './redact.js';
-import { isNoop, toolError, type ToolContext, type ToolHandle } from './types.js';
+import {
+  isNoop,
+  toolError,
+  type ImageOutcome,
+  type ToolCallOutcome,
+  type ToolContext,
+  type ToolHandle,
+} from './types.js';
 
 const l = log('tools');
 
@@ -250,13 +257,18 @@ export class GrantedDispatcher implements ToolDispatcher {
       // succeeded: a refused or failed write stored nothing, and a stub saying
       // "written and is stored" over content that was not is exactly the lie
       // that sent a model re-sending its writes (2026-08-30).
-      const outcome = await handle.call(
+      let outcome: ToolCallOutcome = await handle.call(
         call.args,
-        call.signal || call.runWindow !== undefined || confirmed || this.ctx.confirmed
+        call.signal ||
+          call.runWindow !== undefined ||
+          call.runImages ||
+          confirmed ||
+          this.ctx.confirmed
           ? {
               ...this.ctx,
               ...(call.signal ? { signal: call.signal } : {}),
               ...(call.runWindow !== undefined ? { runWindow: call.runWindow } : {}),
+              ...(call.runImages ? { runImages: call.runImages } : {}),
               // Never inherited from the run's context: only the approval above
               // confirms a call.
               confirmed,
@@ -272,6 +284,22 @@ export class GrantedDispatcher implements ToolDispatcher {
           handle.external === true,
         );
       const effect = stored ? effectOf(handle, redacted, outcome) : null;
+      const shown = stored ? await imageOf(handle, call.args, outcome) : null;
+      const image = shown && !('error' in shown) ? shown : null;
+      if (shown && 'error' in shown) {
+        /**
+         * `shown: true` means it was shown (§26.4). The result said so and the
+         * picture could not be handed over after all — the file changed or
+         * went in between — so the transcript gets the honest error, nothing
+         * is attached and no slot is spent. The trace keeps what the tool
+         * actually returned.
+         */
+        outcome = {
+          ok: false,
+          output: shown,
+          traceOutput: outcome.traceOutput !== undefined ? outcome.traceOutput : outcome.output,
+        };
+      }
       return {
         ...outcome,
         ...traceArgs,
@@ -282,6 +310,9 @@ export class GrantedDispatcher implements ToolDispatcher {
         // A static property of the tool, reported per call for the same reason
         // `bulkArgs` is: the loop holds the transcript, and the handle is here.
         ...(handle.neverElide ? { neverElide: true } : {}),
+        // The picture rides beside the result, never in it (§26.4): the loop
+        // turns it into an image part, and nothing else ever sees the bytes.
+        ...(image ? { image } : {}),
         // Who served it, for external tools only (§35.2.5): the loop's futility
         // streak counts per server, and a bundled tool has no server to blame.
         ...(handle.external ? { source: handle.source } : {}),
@@ -372,6 +403,33 @@ function missedOf(handle: ToolHandle, args: unknown, output: unknown): { missed?
     return target ? { missed: target } : {};
   } catch {
     return {};
+  }
+}
+
+/**
+ * The picture a successful call shows (§26.4), from the tool's own hook and
+ * the tool's real result: the picture, an error that must replace a result
+ * claiming `shown: true`, or null. Bundled tools only — no external handle
+ * carries the hook. A hook that throws on a result that claimed a picture
+ * makes that claim false, so it becomes the same honest error.
+ */
+async function imageOf(
+  handle: ToolHandle,
+  args: unknown,
+  outcome: { output: unknown; traceOutput?: unknown },
+): Promise<ImageOutcome> {
+  if (!handle.image || handle.external) return null;
+  const result = outcome.traceOutput !== undefined ? outcome.traceOutput : outcome.output;
+  try {
+    return await handle.image(args, result);
+  } catch (e) {
+    l.warn({ tool: handle.name, err: errMessage(e) }, 'image hook failed; nothing shown');
+    return (result as { shown?: unknown } | null)?.shown === true
+      ? toolError(
+          'not_an_image',
+          'The picture could not be read when it was to be shown, so nothing was shown.',
+        )
+      : null;
   }
 }
 

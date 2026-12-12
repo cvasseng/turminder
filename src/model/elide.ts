@@ -1,5 +1,11 @@
 import type { ModelMessage } from 'ai';
-import { ELIDED_PREFIX, markerSafe, STORED_PREFIX } from '../core/markers.js';
+import {
+  ELIDED_PREFIX,
+  markerSafe,
+  STORED_PREFIX,
+  viewedImageMarker,
+  viewedImagePath,
+} from '../core/markers.js';
 import { capResult } from '../tools/budget.js';
 
 /**
@@ -228,6 +234,12 @@ function skillName(value: unknown, fallback: string): string {
  *
  * A `tools.open` that carried a skill keeps `opened` and `tools`; only its
  * `skill` field becomes the stub.
+ *
+ * A picture `files.view_image` showed (§26.4) goes at rung 1 when its message
+ * is older than the latest round: each image part becomes its `[[image: <path>,
+ * shown earlier …]]` line, in place. A picture is the largest thing a
+ * transcript holds, so it goes with the large results; the newest round's
+ * picture is the one the model has not looked at yet, and stays.
  */
 export function compactRung(
   messages: ModelMessage[],
@@ -263,6 +275,10 @@ export function compactRung(
   let replaced = 0;
   for (let i = 0; i < latest; i += 1) {
     const message = messages[i]!;
+    if (rung === 1 && message.role === 'user') {
+      replaced += dropShownImages(message);
+      continue;
+    }
     if (message.role !== 'tool' || !Array.isArray(message.content)) continue;
     for (const part of message.content) {
       if (part.type !== 'tool-result') continue;
@@ -300,6 +316,32 @@ export function compactRung(
     }
   }
   return replaced;
+}
+
+/**
+ * Replace the image parts of a §26.4 message with their `shown earlier` lines,
+ * in place; returns how many it replaced. The message is recognised by its
+ * exact layout — one text part of `shown` lines, then one part per line — and
+ * nothing else is touched: an upload's parts belong to the user's turn and
+ * leave by their own rule (§26.3). Monotonic: a replaced part is text, and
+ * text is never turned back into a picture.
+ */
+function dropShownImages(message: ModelMessage): number {
+  if (message.role !== 'user' || !Array.isArray(message.content)) return 0;
+  const [head, ...rest] = message.content;
+  if (head?.type !== 'text') return 0;
+  const paths = head.text.split('\n').map(viewedImagePath);
+  if (paths.length !== rest.length || paths.some((p) => p === null)) return 0;
+  let dropped = 0;
+  rest.forEach((part, k) => {
+    if (part.type !== 'image') return;
+    (message.content as unknown[])[k + 1] = {
+      type: 'text',
+      text: viewedImageMarker(paths[k]!, 'dropped'),
+    };
+    dropped += 1;
+  });
+  return dropped;
 }
 
 /**

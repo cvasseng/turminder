@@ -9,6 +9,19 @@ import type { Purpose } from './routes.js';
 export type { ModelCap, ModelClass, ModelEffort, ModelEndpointKind };
 export type { Purpose };
 
+/**
+ * The one image part (§26): how picture bytes enter a prompt, for an upload
+ * the user attached (§26.3) and for a file the assistant asked to look at
+ * (§26.4) alike. The bytes ride as a part the gateway sends as the endpoint's
+ * own image form — never described, never base64'd into a text part.
+ */
+export function imagePart(
+  bytes: Uint8Array,
+  mediaType: string,
+): { type: 'image'; image: Uint8Array; mediaType: string } {
+  return { type: 'image', image: bytes, mediaType };
+}
+
 /** Inference scheduler priorities (§10.3). Strict order, highest first. */
 export type Priority = 'interactive' | 'event' | 'background';
 
