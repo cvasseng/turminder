@@ -22,6 +22,23 @@
    Creating or changing an event asks which account when there are several.
    `turminder auth google --account <name>` signs one in from the terminal.
 
+ * A code workspace can be given network access to named hosts. The assistant
+   asks with `code.request_network`; a form shows the host list for you to
+   edit and approve, and whether that workspace may still read your files.
+   Its runs then reach those hosts through a proxy (`curl`, now in the image,
+   and Python use it without setup), any other host answers 403 saying how to
+   ask, and addresses on the machine itself or a cloud metadata service are
+   never reachable. A granted name covers every site served from its
+   addresses. Asking for sandbox network in the wrong place now points to the
+   right tool.
+
+ * The sandbox can no longer use up memory by writing outside its workspace:
+   only `/work`, `/tmp` and a small `/dev/shm` are writable.
+
+ * On the forms where you approve what the assistant may do (tool access,
+   handlers, sandbox network), the assistant's own reason is shown as one
+   plain line, so it cannot be made to look like the form's own text.
+
  * The assistant can run shell commands and scripts in a sandbox (Linux, with
    bubblewrap): `grep` and `jq` over your files, a Python script over a CSV,
    a small program it keeps and reuses. Each run sees one workspace folder of
