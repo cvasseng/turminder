@@ -1,6 +1,7 @@
 import http from 'node:http';
 import type net from 'node:net';
 import { Duplex } from 'node:stream';
+import tls from 'node:tls';
 import { log } from '../core/logger.js';
 import type { EgressConnection, UpstreamConnection } from '../net/egress-listener.js';
 import {
@@ -198,9 +199,30 @@ export interface EgressRequest {
   kind: 'connect' | 'http';
 }
 
+/**
+ * A key the proxy adds on the way out (§38.5). Only ever on a plain-HTTP
+ * request: a policy that hands one out for a `CONNECT` is ignored.
+ */
+export interface UpstreamAuth {
+  /** The header that carries it — an HTTP token the grant was checked for. */
+  header: string;
+  /**
+   * The header's value — prefix and key — resolved at this moment, for this
+   * one request, and never kept: the proxy calls it right before it connects.
+   */
+  value: () => KeyResolution;
+  /** The port the request leaves on, over TLS. */
+  tlsPort: number;
+  /** How the run's `keys_missing` names the entry: `host` or `host:port`. */
+  entry: string;
+}
+
+/** A key, or why there is none — which never says anything stored. */
+export type KeyResolution = { value: string } | { error: 'secret_missing'; message: string };
+
 export type PolicyDecision =
   /** `allowPrivate`: private addresses may pass for this host (the never-pass classes never do). */
-  { allow: true; allowPrivate: boolean } | { allow: false };
+  { allow: true; allowPrivate: boolean; auth?: UpstreamAuth } | { allow: false };
 
 /**
  * Who may go where. The workspace grant is one policy (`src/code/grants.ts`);
@@ -236,6 +258,12 @@ export interface EgressProxyDeps {
   headerTimeoutMs?: number;
   /** `code_egress_max_lookups`; a test may lower it. */
   maxLookups?: number;
+  /**
+   * The roots a TLS upstream's certificate is checked against (§38.5).
+   * Production passes none and gets Node's own; a test passes its CA.
+   * Verification itself is never switched off.
+   */
+  tlsCa?: string[];
 }
 
 /** Per host, for the run's result: counts only, never a header or a body. */
@@ -269,7 +297,21 @@ const HOP_BY_HOP = new Set([
   'upgrade',
 ]);
 
-type Refused = { ok: false; status: 403 | 502; body: string };
+/**
+ * On a request that carries a key (§38.5), besides the above: every copy of
+ * the key's own header, anything addressed to a proxy, and `Expect`, which
+ * asks the upstream to answer before it has the request.
+ */
+const NOT_WITH_A_KEY = (name: string, header: string): boolean =>
+  name === header || name === 'expect' || name.startsWith('proxy-');
+
+/**
+ * What a key may be sent as: printable text, nothing that ends a header line
+ * or that Node would refuse to write (§38.5 "a line break or control character").
+ */
+const SENDABLE = /^[\x20-\x7e\xa0-\xff]*$/;
+
+type Refused = { ok: false; status: 400 | 403 | 405 | 502; body: string };
 type Admitted = { ok: true; addresses: { address: string; family: 4 | 6 }[] } | Refused;
 
 /**
@@ -310,6 +352,8 @@ export class EgressProxy {
   private readonly tallies = new Map<string, EgressTally>();
   private readonly denied = new Set<string>();
   private readonly deniedOver = new Set<string>();
+  /** Entries whose key was asked for and was not stored (§38.5 `keys_missing`). */
+  private readonly missingKeys = new Set<string>();
   /**
    * Every `host\nport` the proxy answered for itself — refused (403), or
    * could not resolve, reach or relay (502) — for `answeredItself`.
@@ -469,6 +513,14 @@ export class EgressProxy {
     };
   }
 
+  /**
+   * Hosts whose key was asked for during the run and was not stored —
+   * bounded by the grant, whose entries these are.
+   */
+  keysMissing(): string[] {
+    return [...this.missingKeys];
+  }
+
   /** Destroy everything still open; nothing is accepted afterwards. */
   close(): void {
     this.closed = true;
@@ -516,9 +568,9 @@ export class EgressProxy {
     return this.answeredAt.has(`${host.toLowerCase()}\n${port}`);
   }
 
-  private async admit(req: EgressRequest): Promise<Admitted> {
+  private async admit(req: EgressRequest, decided?: PolicyDecision): Promise<Admitted> {
     // 1. The policy: exact host, and its port.
-    const decision = this.deps.policy(req);
+    const decision = decided ?? this.deps.policy(req);
     if (!decision.allow) return this.refuseAt(req);
     // 2. Resolve once; every address must pass.
     const resolved = await this.lookup(req.host);
@@ -654,15 +706,68 @@ export class EgressProxy {
     } catch {
       url = null;
     }
-    if (!url || url.protocol !== 'http:' || url.username || url.password) {
+    if (!url || url.protocol !== 'http:') {
       const host = url ? stripBrackets(url.hostname) : hostOfAuthority(req.headers.host ?? '');
       return httpAnswer(res, this.refuse(host.toLowerCase()));
     }
     const host = stripBrackets(url.hostname).toLowerCase();
     const port = url.port ? Number(url.port) : 80;
-    const admitted = await this.admit({ host, port, kind: 'http' });
+    const asked: EgressRequest = { host, port, kind: 'http' };
+    const decision = this.deps.policy(asked);
+    // A key goes only where the grant says, on the port it says (§38.5).
+    const auth = decision.allow ? decision.auth : undefined;
+    if (url.username || url.password) {
+      if (!auth) return httpAnswer(res, this.refuse(host));
+      return this.answerItself(
+        res,
+        asked,
+        400,
+        `a user name in the address is not sent to ${host}, which carries a key`,
+      );
+    }
+    if (auth) {
+      // An upstream that echoes the request, or one the connection is handed
+      // over to, would show the code its key (§38.5).
+      if (req.method === 'TRACE' || req.headers.upgrade !== undefined) {
+        const what = req.method === 'TRACE' ? 'TRACE' : 'an upgrade';
+        return this.answerItself(
+          res,
+          asked,
+          405,
+          `${what} is not sent to ${host}, which carries a key`,
+        );
+      }
+    }
+    const admitted = await this.admit(asked, decision);
     if (!admitted.ok) return httpAnswer(res, admitted);
-    const sock = await this.open(req.socket, host, port, admitted.addresses);
+
+    // The key, read now and for this request only; refused before anything
+    // leaves for the upstream.
+    let keyed: string | null = null;
+    if (auth) {
+      const v = auth.value();
+      if ('error' in v) {
+        this.missingKeys.add(auth.entry);
+        return this.answerItself(
+          res,
+          asked,
+          502,
+          `the key for ${host} is not stored — code.request_network asks for it`,
+        );
+      }
+      if (!SENDABLE.test(v.value)) {
+        return this.answerItself(
+          res,
+          asked,
+          502,
+          `the key for ${host} cannot be sent (it contains a line break)`,
+        );
+      }
+      keyed = v.value;
+    }
+
+    const upPort = auth ? auth.tlsPort : port;
+    const sock = await this.open(req.socket, host, upPort, admitted.addresses);
     if (!sock) {
       this.answered(host, port);
       return httpAnswer(res, {
@@ -671,17 +776,38 @@ export class EgressProxy {
         body: `turminder: could not connect to ${host}`,
       });
     }
+    // The way to the upstream: the connection itself, or TLS over it for a
+    // request that carries a key — verified for this host, never not.
+    let wire: Duplex = sock;
+    if (auth) {
+      const secured = await this.secure(req.socket, sock, host);
+      if (!secured) {
+        this.answered(host, port);
+        return httpAnswer(res, {
+          ok: false,
+          status: 502,
+          body: `turminder: could not connect to ${host}`,
+        });
+      }
+      wire = secured;
+    }
+    const drop = (): void => {
+      wire.destroy();
+      sock.destroy();
+    };
     const failed = (): void => {
       this.answered(host, port);
       failResponse(res, `turminder: ${host} failed`);
-      sock.destroy();
+      drop();
     };
+    const header = auth?.header.toLowerCase() ?? '';
     const headers: string[] = [];
     const named = connectionNamed(req.headers.connection);
     for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
       const k = req.rawHeaders[i]!;
       const lower = k.toLowerCase();
       if (HOP_BY_HOP.has(lower) || named.has(lower) || PROXY_WRITES.has(lower)) continue;
+      if (auth && NOT_WITH_A_KEY(lower, header)) continue;
       headers.push(k, req.rawHeaders[i + 1]!);
     }
     // The body is re-framed, never piped unframed (§38.4): a GET's body sent
@@ -695,13 +821,14 @@ export class EgressProxy {
     const sized = !chunked && length !== undefined && /^\d+$/.test(length);
     if (chunked) headers.push('Transfer-Encoding', 'chunked');
     else if (sized) headers.push('Content-Length', length);
-    headers.push('Host', url.host, 'Connection', 'close');
+    headers.push('Host', auth ? tlsHostHeader(host, upPort) : url.host, 'Connection', 'close');
+    if (auth && keyed !== null) headers.push(auth.header, keyed);
     const up = http.request({
       method: req.method ?? 'GET',
       path: `${url.pathname}${url.search}`,
       headers,
       setHost: false,
-      createConnection: () => sock as unknown as net.Socket,
+      createConnection: () => wire as unknown as net.Socket,
     });
     up.on('error', failed);
     // An upstream that answers 101 is not something a plain request asked for.
@@ -712,7 +839,9 @@ export class EgressProxy {
     up.on('response', (upRes) => {
       upRes.on('error', () => res.destroy());
       // Only what can be relayed as it is: a final status, headers Node
-      // will write. Anything else is the upstream's failure, not ours.
+      // will write. Anything else is the upstream's failure, not ours. A
+      // redirect is relayed like any answer — the proxy follows nothing,
+      // so a key never goes where the code did not send it (§38.5).
       const status = upRes.statusCode ?? 0;
       if (status < 200 || status > 599) {
         upRes.resume();
@@ -734,12 +863,80 @@ export class EgressProxy {
       }
       upRes.pipe(res);
     });
-    res.on('close', () => sock.destroy());
+    res.on('close', drop);
     if (chunked || sized) req.pipe(up);
     else {
       req.resume();
       up.end();
     }
+  }
+
+  /** An answer the proxy gives itself, with nothing sent upstream (§38.5). */
+  private answerItself(
+    res: http.ServerResponse,
+    req: EgressRequest,
+    status: 400 | 405 | 502,
+    text: string,
+  ): void {
+    this.answered(req.host, req.port);
+    httpAnswer(res, { ok: false, status, body: `turminder: ${text}` });
+  }
+
+  /**
+   * TLS over a connection to a checked address (§38.5): the certificate is
+   * verified for `host` — SNI too, for a name — and nothing is written until
+   * the handshake is done. Null when it fails, times out, or the client or
+   * the run goes away meanwhile; the connection is destroyed then.
+   */
+  private secure(
+    client: Duplex,
+    sock: UpstreamConnection,
+    host: string,
+  ): Promise<Duplex | null> {
+    const clientGone = this.gone.get(client)?.signal;
+    if (!clientGone || clientGone.aborted || this.closed) {
+      sock.destroy();
+      return Promise.resolve(null);
+    }
+    const signal = AbortSignal.any([clientGone, this.ended.signal]);
+    return new Promise((resolve) => {
+      const isAddress = canonicalAddress(host) !== null;
+      const wrapped = tls.connect({
+        socket: sock,
+        host,
+        ...(isAddress ? {} : { servername: host }),
+        rejectUnauthorized: true,
+        ALPNProtocols: ['http/1.1'],
+        ...(this.deps.tlsCa ? { ca: this.deps.tlsCa } : {}),
+      });
+      let settled = false;
+      const settle = (ok: boolean, why?: string): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        if (ok) {
+          // From here an error ends in 'close', which the request hears.
+          wrapped.on('error', () => {});
+          wrapped.on('close', () => sock.destroy());
+          resolve(wrapped);
+          return;
+        }
+        l.info({ host, err: why ?? 'error' }, 'egress TLS to a keyed host failed');
+        wrapped.destroy();
+        sock.destroy();
+        resolve(null);
+      };
+      const onAbort = (): void => settle(false, 'aborted');
+      const timer = setTimeout(
+        () => settle(false, 'timed out'),
+        this.deps.connectTimeoutMs ?? CODE_EGRESS_CONNECT_TIMEOUT_S * 1000,
+      );
+      signal.addEventListener('abort', onAbort, { once: true });
+      wrapped.once('secureConnect', () => settle(true));
+      wrapped.once('error', (e) => settle(false, describe(e)));
+      wrapped.once('close', () => settle(false, 'closed'));
+    });
   }
 }
 
@@ -851,4 +1048,10 @@ function httpAnswer(res: http.ServerResponse, a: Refused): void {
 function failResponse(res: http.ServerResponse, body: string): void {
   if (res.headersSent || res.writableEnded) res.destroy();
   else httpAnswer(res, { ok: false, status: 502, body });
+}
+
+/** `Host` for a request that left over TLS: the port only when it is not 443. */
+function tlsHostHeader(host: string, port: number): string {
+  const name = host.includes(':') ? `[${host}]` : host;
+  return port === 443 ? name : `${name}:${port}`;
 }

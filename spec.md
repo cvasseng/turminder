@@ -8591,20 +8591,87 @@ included. A run cannot write the store.
 ### 38.5 A key for a granted host
 
 An authenticated API needs a key the code must not see (§27).
-`code.request_network`'s `auth` names hosts that need one; the form gains a
-secret field per such host (blank keeps the key already stored), stored as
-`CODE_<WORKSPACE>_<HOST>` (upper-cased, every non-alphanumeric → `_`), and
-the grant entry records `auth: {header, value}` with `value` a
-`${secret:…}` reference behind an optional literal prefix.
+`code.request_network`'s `auth` names hosts that need one, each with the
+header that carries it and an optional literal prefix (F.24).
 
-The proxy injects it without decrypting anything: a **plain-HTTP**
-absolute-form request to a host that has `auth` is sent upstream over
-**TLS** (port 443 unless the entry names one) with the header set,
-replacing any the code sent; redirects are returned, not followed. A
-`CONNECT` to the same host is still allowed and carries no key. So code
-calls `http://<host>/…` and the key is added on the way out; the result's
-`note` says exactly that for each such host. The key is never in the
-sandbox's environment, files or output.
+**The key's name.** `CODE_<workspace>__<host>` and, when the entry names a
+port, `_<port>` after it — the workspace and host exactly as written
+(lower-case, their own `.` and `-` kept), joined by two underscores. A
+workspace name and a host cannot contain `_`, so no two different
+workspace, host and port combinations share a name; a host with `_` in it
+cannot carry a key (`invalid_auth`). The grant entry records
+`auth: {header, value}` with `value` the prefix followed by the
+`${secret:…}` reference (G.15).
+
+**What `auth` may say** — checked before the form opens, and again when
+the file is read (an entry that fails is ignored with its key, and the
+host stays granted without one): `header` is an HTTP token and none of
+`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`,
+`Upgrade`, `TE`, `Trailer`, `Expect`, `Cookie`, or any `Proxy-…`; `prefix`
+is printable ASCII and spaces without `$`, at most 40 characters (so it
+can never hold a second `${secret:…}` reference); each `auth[].host` is
+one of `hosts`, is named once, and is a name, not an IPv6 literal.
+Otherwise `{error: "invalid_auth", message}`.
+
+**The form.** One secret field per `auth` host, after the hosts field:
+name `key_<n>` (n from 1, in `auth` order), label `Key for <host> — sent
+as the <Header> header, after "<prefix>"; leave blank to keep the one
+stored` (the `after "…"` clause only when there is a prefix, shown as
+§14.2 item 6 shows agent text, so trimmed; when the host already has a key
+recorded under another header, the label ends `(was: <old header>)`), not
+required, stored under the key's name by the form machinery (§14.4.2). A
+blank field keeps what is stored. A host with `auth` and no stored key is
+still granted and recorded; it is left out of `keys`, and the result's
+`message` says its key was not given. A key typed for a host the human
+then removed from the hosts field is stored and referenced by nothing —
+the same end state as removing a host later (§19.6). The form machinery
+stores a typed key at submit, before the form's other fields are checked,
+so a key typed into a submit that is then refused is stored too, and
+replaces the one held for that host; it can only ever be sent to the host
+its label named. A host's `auth` is
+carried forward by later forms for that workspace; taking it off is a
+hand edit of the file in v1.
+
+**The proxy adds it.** The reference is resolved by the proxy at the
+moment of each upstream request, through the config loader's resolver
+(G.6), and is never resolved into the parsed record. On a **plain-HTTP**
+absolute-form request whose host is exactly an entry with `auth`, on the
+entry's port (80 when it names none):
+
+- the request goes upstream over **TLS**, certificate verified for that
+  host, to the entry's port (443 when it names none), at the address the
+  proxy checked (§38.4's rules are unchanged);
+- every copy of the configured header the code sent is dropped and the
+  header is set to the prefix and key; hop-by-hop and `Proxy-…` headers
+  are dropped, `Expect` is dropped, `Host` is the host (and port, when not
+  443); the framing rules of §38.4 hold as on any plain request;
+- a response is relayed as it is: a redirect is returned to the code,
+  never followed.
+
+Refused, each answered by the proxy itself with nothing sent upstream:
+
+| When | Answer |
+|---|---|
+| the key is not stored | `502 turminder: the key for <host> is not stored — code.request_network asks for it` |
+| the stored key holds a line break or control character | `502 turminder: the key for <host> cannot be sent (it contains a line break)` |
+| `TRACE`, or a request carrying `Upgrade` | `405 turminder: <METHOD> is not sent to <host>, which carries a key` (`an upgrade` in place of the method for the latter) |
+| the request target carries a user name or password | `400 turminder: a user name in the address is not sent to <host>, which carries a key` |
+
+A `CONNECT` to the same host is still allowed and carries no key. So code
+calls `http://<host>/…` and the key is added on the way out. The run's
+result says so in `note`, one sentence per host that holds a key, joined
+by spaces: `<host> adds your key itself: call http://<host>/… (plain
+http) and the proxy sends it over https with the <Header> header;
+https://<host> reaches the host without the key.` — and
+`code.request_network`'s granted result carries the same `note`. Hosts
+whose key was asked for and not stored during a run are listed in the
+result's `keys_missing`.
+
+The key is never in the sandbox's environment, files or output, nor in
+any result, trace, log or error text. An upstream that echoes request
+headers back in its response hands the key to the code; nothing filters
+that, and refusing `TRACE` only narrows it — `auth` belongs on hosts you
+would give the key to.
 
 ### 38.6 In a container
 
@@ -8738,11 +8805,11 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | Voice first-word budget | ≤ 3s on the reference box, no tools | §33.4 — an exit criterion, measured, not enforced |
 | Voice preview sentence | "Hello — I'm <instance name>. This is how I sound." | §33.5 — the only text `GET /api/voice/preview` ever speaks |
 | `speech_probe_max_candidates` | 3 | §10.9 — models a speech probe tries, in listing order, when none is named |
-| `web_fetch_max_redirects` | 5 | F.5 — redirect hops a fetch follows, each re-checked |
-| `web_fetch_max_body_mb` | 8 | F.5 — decompressed bytes of a page `web.fetch` / `web.query` will read; the rest is left unread |
 | `screenshot_timeout_s` / `screenshot_max_height_px` | 30s / 16384 | §23.7 — one `web.screenshot`; the tallest full-page capture |
 | `screenshot_max_megapixels` / `screenshot_max_mb` / `screenshot_max_concurrent` | 20 / 20 / 1 | §23.7 — the most pixels in one picture; the largest file saved; captures at once |
 | `screenshot_text_max_chars` / `confirm_summary_lookup_s` | 300 / 5s | §23.7, §35.3 — `title` and `final_url` in a result; the lookup a confirm summary may wait for |
+| `web_fetch_max_redirects` | 5 | F.5 — redirect hops a fetch follows, each re-checked |
+| `web_fetch_max_body_mb` | 8 | F.5 — decompressed bytes of a page `web.fetch` / `web.query` will read; the rest is left unread |
 | `view_image_max_mb` / `view_image_max_megapixels` / `view_image_max_per_run` | 8 / 40 / 4 | §26.4 — one picture `files.view_image` will show, by size and by the pixels its header claims; pictures shown in one run |
 | `print_probe_timeout_s` | 10s | §34.1 — one IPP `Get-Printer-Attributes` or eSCL `ScannerCapabilities` call |
 | `print_discovery_window_s` | 4s | §34.3 — how long the mDNS listener stays open |
@@ -10167,10 +10234,10 @@ the skill loader, so it exists whether or not any skill does.
 
 | tool | tier | args | returns |
 |---|---|---|---|
-| `code.run` | se | `{workspace: string, command: string (run by bash in /work), files?: {<relative path>: string} (written into the workspace first), stdin?: string, timeout_s?: int=60 (≤ 100)}` | `{workspace, created?: true, exit_code: int, stdout, stderr, truncated?: {stdout?: int, stderr?: int} (chars omitted; the whole streams are in `.run/`), duration_ms, files_mounted: bool, network: [hosts], denied_hosts?: [hosts], denied_more?: int, egress?: [{host, requests, bytes_out, bytes_in}] (only when a host was reached, §38.4), over_quota?: true, note?}` — a non-zero `exit_code` is a result. `{error: "sandbox_unavailable", reason: "bwrap_missing"\|"bwrap_too_old"\|"namespaces_denied", message}`, `{error: "invalid_workspace", message}` (the name rule, or something that is not a directory holds the name — checked before `files` is looked at), `{error: "invalid_path", path, message}` (a `files` key that is absolute, leaves the workspace, crosses a symlink, or is longer than the filesystem takes), `{error: "too_large", max_kb, message}` (content over the cap, too many keys, or a key too long), `{error: "proxy_unavailable", message}` (a granted workspace whose proxy socket could not be opened; nothing ran), `{error: "too_many_workspaces", max, message}` (a new name past `code_max_workspaces`), `{error: "busy", message}`, `{error: "timeout", timeout_s, stdout, stderr, message}`, `{error: "stopped", message}` |
+| `code.run` | se | `{workspace: string, command: string (run by bash in /work), files?: {<relative path>: string} (written into the workspace first), stdin?: string, timeout_s?: int=60 (≤ 100)}` | `{workspace, created?: true, exit_code: int, stdout, stderr, truncated?: {stdout?: int, stderr?: int} (chars omitted; the whole streams are in `.run/`), duration_ms, files_mounted: bool, network: [hosts], denied_hosts?: [hosts], denied_more?: int, egress?: [{host, requests, bytes_out, bytes_in}] (only when a host was reached, §38.4), keys_missing?: [hosts] (§38.5), over_quota?: true, note?}` — a non-zero `exit_code` is a result. `{error: "sandbox_unavailable", reason: "bwrap_missing"\|"bwrap_too_old"\|"namespaces_denied", message}`, `{error: "invalid_workspace", message}` (the name rule, or something that is not a directory holds the name — checked before `files` is looked at), `{error: "invalid_path", path, message}` (a `files` key that is absolute, leaves the workspace, crosses a symlink, or is longer than the filesystem takes), `{error: "too_large", max_kb, message}` (content over the cap, too many keys, or a key too long), `{error: "proxy_unavailable", message}` (a granted workspace whose proxy socket could not be opened; nothing ran), `{error: "too_many_workspaces", max, message}` (a new name past `code_max_workspaces`), `{error: "busy", message}`, `{error: "timeout", timeout_s, stdout, stderr, message}`, `{error: "stopped", message}` |
 | `code.list` | ro | `{}` | `{available: bool, reason?, message?, workspaces: [{name, bytes, over_quota: bool, last_run_at?, files_mounted: bool, network: [{host, port?, private?: true, auth?: true}]}]}` — `auth: true` says a key is held, never which |
 | `code.export` | se | `{workspace: string, path: string (in the workspace), to: string (file-store path, §18), message: string}` | the F.8 write result `{path, committed, action: "created"\|"overwritten"}`; `{error: "invalid_workspace"\|"busy"\|"invalid_path"\|"not_found"\|"not_a_file"\|"too_large", message}`, plus F.8's own path errors for `to` |
-| `code.request_network` | se | `{workspace: string, hosts: [string] (`host` or `host:port`), files?: bool, auth?: [{host: string, header?: string="Authorization", prefix?: string="Bearer "}], reason: string}` | form round-trip (§38.4–38.5): `{granted: true, workspace, hosts: [...], files_mounted: bool, keys: [hosts that hold one]}` — the lists are what the human **submitted**, which may differ from what was asked — or `{granted: false, reason}`; `{error: "invalid_workspace"\|"invalid_host"\|"workspaces_unreadable"\|"no_conversation", message}` (`invalid_host`: a wildcard, a URL, a metadata address; `workspaces_unreadable`: the file exists and does not parse, §35.1.2). Declares `awaitsHuman`; an abandoned form writes nothing |
+| `code.request_network` | se | `{workspace: string, hosts: [string] (`host` or `host:port`), files?: bool, auth?: [{host: string, header?: string="Authorization", prefix?: string="Bearer "}], reason: string}` | form round-trip (§38.4–38.5): `{granted: true, workspace, hosts: [...], files_mounted: bool, keys: [hosts that hold one], note?, message?}` — the lists are what the human **submitted**, which may differ from what was asked — or `{granted: false, reason}`; `{error: "invalid_workspace"\|"invalid_host"\|"invalid_auth"\|"workspaces_unreadable"\|"no_conversation", message}` (`invalid_host`: a wildcard, a URL, a metadata address; `workspaces_unreadable`: the file exists and does not parse, §35.1.2). Declares `awaitsHuman`; an abandoned form writes nothing |
 
 `code.*` exists on Linux only (§38). Every tool returns
 `sandbox_unavailable` where the probe failed, `code.list` included (as
@@ -10404,6 +10471,10 @@ per server, `MCP_OAUTH_<NAME>` (§27).
 
 `${secret:KEY}` interpolation is resolved at config load by the config
 loader only — secrets never appear in traces, logs, or model context.
+One reference is resolved later, by the same resolver: a sandbox grant's
+`auth.value` (§38.5), which the egress proxy resolves for each upstream
+request, so that `config/workspaces.yaml` is read without resolving it
+and a missing key fails that one request, not the file.
 Storage is the configured backend (G.1 `secrets.backend`, §27.1):
 
 - `plain` — `secrets/secrets.yaml`, flat `KEY: value` map, chmod 600,
@@ -10632,7 +10703,7 @@ workspaces:
       - host: api.example.org
         auth:                    # §38.5 — added by the proxy, never seen by the code
           header: Authorization
-          value: Bearer ${secret:CODE_WEATHER_API_EXAMPLE_ORG}
+          value: Bearer ${secret:CODE_weather__api.example.org}
 ```
 
 Written only by `code.request_network`; carved out of `config.write`

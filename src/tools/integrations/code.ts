@@ -8,7 +8,7 @@ import {
   type FormBroker,
   type FormOutcome,
 } from '../../chat/forms.js';
-import type { Config } from '../../core/config.js';
+import { resolveSecretRefs, type Config } from '../../core/config.js';
 import type { DataHome } from '../../core/datadir.js';
 import { log } from '../../core/logger.js';
 import { resultBudget } from '../../core/result-budget.js';
@@ -50,12 +50,20 @@ import {
   type AddressClass,
   type Connector,
   type EgressReport,
+  type KeyResolution,
   type Resolver,
 } from '../../code/egress.js';
 import {
+  DEFAULT_AUTH_HEADER,
+  DEFAULT_AUTH_PREFIX,
   WorkspaceGrants,
+  authKeyName,
+  authValue,
+  checkAuth,
+  entryAuth,
   filesMounted as filesMountedFor,
   grantPolicy,
+  type InvalidAuth,
   type NetworkEntry,
   type WorkspaceRecord,
 } from '../../code/grants.js';
@@ -113,6 +121,11 @@ export interface CodeEgressDeps {
    * test lets the one loopback address its fake upstream listens on through.
    */
   classify?: (address: string) => AddressClass;
+  /**
+   * The roots a keyed host's certificate is checked against (§38.5).
+   * Production passes none and gets Node's own; a test passes its CA.
+   */
+  tlsCa?: string[];
 }
 
 export interface CodeDeps {
@@ -137,6 +150,21 @@ interface WorkspaceInfo {
 }
 
 const nameArg = z.string().describe('workspace name: lower-case letters, digits, -');
+
+/** A run's proxy, as its result reports it (§38.4–38.5). */
+type RunEgress = EgressReport & { keys_missing: string[] };
+
+/**
+ * The `note` for hosts that hold a key (§38.5): one sentence each, so the
+ * code is written to call plain http and let the proxy add the key.
+ */
+function keyNote(entries: readonly NetworkEntry[]): string[] {
+  return entries.map((e) => {
+    const at = formatHostSpec(e);
+    const header = e.auth?.header ?? DEFAULT_AUTH_HEADER;
+    return `${at} adds your key itself: call http://${at}/… (plain http) and the proxy sends it over https with the ${header} header; https://${at} reaches the host without the key.`;
+  });
+}
 
 const MB = 1024 * 1024;
 
@@ -170,6 +198,27 @@ export class CodeService {
     this.sandbox = new Sandbox({ systools: deps.systools, ...(deps.sandbox ?? {}) });
     this.workspaces = new Workspaces(deps.home, CODE_MAX_CONCURRENT);
     this.grants = new WorkspaceGrants(deps.home);
+  }
+
+  /**
+   * One `${secret:…}` reference, resolved now through the config loader's
+   * resolver (G.6, §38.5). A store that cannot be read is a key that is not
+   * there: nothing is sent, and nothing about the store is said.
+   */
+  private resolveKey(ref: string): KeyResolution {
+    try {
+      const r = resolveSecretRefs(ref, this.deps.config.secrets);
+      return 'error' in r ? { error: r.error, message: r.message } : r;
+    } catch {
+      l.warn('the secret store could not be read for a workspace key');
+      return { error: 'secret_missing', message: 'the secret store could not be read' };
+    }
+  }
+
+  /** Whether an entry's key may be used and is stored — never which, never what. */
+  private holdsKey(workspace: string, entry: NetworkEntry): boolean {
+    const auth = entryAuth(workspace, entry);
+    return auth !== null && !('error' in this.resolveKey(auth.ref));
   }
 
   private classify(address: string): AddressClass {
@@ -314,7 +363,7 @@ export class CodeService {
       );
       const budget = resultBudget(ctx.runWindow, settings);
       let outcome: RunOutcome;
-      let traffic: EgressReport | null = null;
+      let traffic: RunEgress | null = null;
       try {
         outcome = await this.sandbox.run({
           command: status.command,
@@ -377,6 +426,19 @@ export class CodeService {
         );
       }
 
+      const notes = [
+        ...(entries.length && !egress
+          ? [
+              'this workspace has granted hosts, but the network proxy is not running in this process, so this run had no network',
+            ]
+          : []),
+        ...(overQuota
+          ? [
+              `this workspace is over its ${settings.codeWorkspaceMaxMb} MB limit, so this run could not write files — delete what it no longer needs (rm in a run) to get writing back`,
+            ]
+          : []),
+        ...(egress ? keyNote(entries.filter((e) => this.holdsKey(name, e))) : []),
+      ];
       return fitStreams(outcome, budget.capChars, (stdout, stderr) => {
         const truncated = {
           ...(stdout.omitted ? { stdout: stdout.omitted } : {}),
@@ -395,17 +457,9 @@ export class CodeService {
           ...(traffic?.denied_hosts.length ? { denied_hosts: traffic.denied_hosts } : {}),
           ...(traffic?.denied_more ? { denied_more: traffic.denied_more } : {}),
           ...(traffic?.egress.length ? { egress: traffic.egress } : {}),
-          ...(entries.length && !egress
-            ? {
-                note: 'this workspace has granted hosts, but the network proxy is not running in this process, so this run had no network',
-              }
-            : {}),
-          ...(overQuota
-            ? {
-                over_quota: true,
-                note: `this workspace is over its ${settings.codeWorkspaceMaxMb} MB limit, so this run could not write files — delete what it no longer needs (rm in a run) to get writing back`,
-              }
-            : {}),
+          ...(traffic?.keys_missing.length ? { keys_missing: traffic.keys_missing } : {}),
+          ...(overQuota ? { over_quota: true } : {}),
+          ...(notes.length ? { note: notes.join(' ') } : {}),
         };
       });
     } finally {
@@ -431,7 +485,7 @@ export class CodeService {
     | {
         socketPath: string;
         nodePath: string;
-        close(): Promise<EgressReport>;
+        close(): Promise<RunEgress>;
       }
     | { error: string; message: string }
     | null
@@ -439,7 +493,10 @@ export class CodeService {
     const net = this.deps.egress;
     if (!net) return null;
     const proxy = new EgressProxy({
-      policy: grantPolicy(entries),
+      policy: grantPolicy(entries, {
+        workspace: name,
+        resolve: (ref) => this.resolveKey(ref),
+      }),
       classify: (a) => this.classify(a),
       resolve: net.resolve,
       connect: net.connect,
@@ -448,6 +505,7 @@ export class CodeService {
       connectTimeoutMs: this.limits.egressConnectTimeoutMs,
       maxConnections: this.limits.egressMaxConnections,
       headerTimeoutMs: this.limits.egressHeaderTimeoutMs,
+      ...(net.tlsCa ? { tlsCa: net.tlsCa } : {}),
     });
     const unavailable = (why: string) =>
       toolError(
@@ -479,13 +537,13 @@ export class CodeService {
       fs.rmSync(dir, { recursive: true, force: true });
       return unavailable(listener.message);
     }
-    let closing: Promise<EgressReport> | null = null;
+    let closing: Promise<RunEgress> | null = null;
     return {
       socketPath,
       nodePath,
       close: () =>
         (closing ??= (async () => {
-          const report = proxy.report();
+          const report = { ...proxy.report(), keys_missing: proxy.keysMissing() };
           proxy.close();
           await listener.close();
           fs.rmSync(dir, { recursive: true, force: true });
@@ -509,6 +567,16 @@ export class CodeService {
         workspace: nameArg,
         hosts: z.array(z.string().min(1)).min(1).describe('host or host:port, exact'),
         files: z.boolean().optional().describe('keep /files mounted beside the network'),
+        auth: z
+          .array(
+            z.object({
+              host: z.string().min(1),
+              header: z.string().optional().describe('default Authorization'),
+              prefix: z.string().optional().describe('default "Bearer "'),
+            }),
+          )
+          .optional()
+          .describe('hosts that need a key: the user types it, the proxy adds it'),
         reason: z.string().min(1).describe('shown to the user as your words'),
       }),
       execute: (args, ctx) => this.requestNetwork(args, ctx),
@@ -529,7 +597,13 @@ export class CodeService {
   }
 
   async requestNetwork(
-    args: { workspace: string; hosts: string[]; files?: boolean; reason: string },
+    args: {
+      workspace: string;
+      hosts: string[];
+      files?: boolean;
+      auth?: { host: string; header?: string; prefix?: string }[];
+      reason: string;
+    },
     ctx: ToolContext,
   ): Promise<unknown> {
     const unavailable = this.sandbox.unavailable();
@@ -542,6 +616,25 @@ export class CodeService {
       const spec = checkHostOnItsFace(raw);
       if ('error' in spec) return spec;
       asked.push(spec);
+    }
+    // What `auth` may say (§38.5), before anything else happens.
+    const keyed: { at: HostSpec; header: string; prefix: string }[] = [];
+    for (const a of args.auth ?? []) {
+      const at = parseHostSpec(a.host);
+      const invalid = (message: string): InvalidAuth => ({ error: 'invalid_auth', message });
+      if ('error' in at || !asked.some((h) => sameSpec(h, at))) {
+        return invalid(
+          `${'error' in at ? 'a host in auth' : formatHostSpec(at)} is not one of hosts; auth names hosts that are asked for in the same call`,
+        );
+      }
+      if (keyed.some((k) => sameSpec(k.at, at))) {
+        return invalid(`${formatHostSpec(at)} is named twice in auth`);
+      }
+      const header = a.header ?? DEFAULT_AUTH_HEADER;
+      const prefix = a.prefix ?? DEFAULT_AUTH_PREFIX;
+      const bad = checkAuth(name, at, header, prefix);
+      if (bad) return bad;
+      keyed.push({ at, header, prefix });
     }
     const doc = this.grants.read();
     if ('error' in doc) return doc;
@@ -596,6 +689,23 @@ export class CodeService {
           required: false,
           value: resulting.join(', '),
         },
+        // One per host that needs a key (§38.5). The header is a checked
+        // token; the prefix is the agent's text, shown as its words.
+        ...keyed.map((k, i) => {
+          const prefix = agentWords(k.prefix);
+          // A key already recorded under another header says which (§38.5):
+          // the human is about to move it.
+          const held = current?.network.find((e) => sameSpec(e, k.at));
+          const was = held ? entryAuth(name, held)?.header : undefined;
+          const moved = was !== undefined && was.toLowerCase() !== k.header.toLowerCase();
+          return {
+            name: `key_${i + 1}`,
+            label: `Key for ${formatHostSpec(k.at)} — sent as the ${k.header} header${k.prefix ? `, after "${prefix}"` : ''}; leave blank to keep the one stored${moved ? ` (was: ${was})` : ''}`,
+            type: 'secret' as const,
+            required: false,
+            secret_key: authKeyName(name, k.at.host, k.at.port)!,
+          };
+        }),
         {
           name: 'files',
           label: 'Also let this workspace read my files',
@@ -640,11 +750,17 @@ export class CodeService {
         continue;
       }
       const kept = current?.network.find((e) => e.host === h.host && e.port === h.port);
+      // A key asked for now is recorded with this call's header and prefix;
+      // one recorded before is carried forward (§38.5).
+      const key = keyed.find((k) => sameSpec(k.at, h));
+      const auth = key
+        ? { header: key.header, value: authValue(name, h, key.prefix) }
+        : kept?.auth;
       entries.push({
         host: h.host,
         ...(h.port !== undefined ? { port: h.port } : {}),
         ...(look.private ? { private: true } : {}),
-        ...(kept?.auth ? { auth: kept.auth } : {}),
+        ...(auth ? { auth } : {}),
       });
     }
     const files = outcome.values.files === 'Yes';
@@ -660,20 +776,36 @@ export class CodeService {
         : `code: close the network of workspace ${name}`,
     );
     if (written) return written;
-    l.info({ workspace: name, hosts: hosts.length, files }, 'workspace network granted');
+    const holding = entries.filter((e) => this.holdsKey(name, e));
+    const notGiven = entries
+      .filter((e) => entryAuth(name, e) !== null && !holding.includes(e))
+      .map(formatHostSpec);
+    l.info(
+      { workspace: name, hosts: hosts.length, files, keys: holding.length },
+      'workspace network granted',
+    );
+    const messages = [
+      ...(leftOut.length
+        ? [
+            `left out ${leftOut.join(', ')}: it resolves to a loopback or cloud metadata address, which a workspace may never reach`,
+          ]
+        : []),
+      ...(hosts.length ? [] : [`workspace ${name} has no network now, and reads /files again`]),
+      ...(notGiven.length
+        ? [
+            `no key was given for ${notGiven.join(', ')}: granted without one until it is stored — ask again with auth to add it`,
+          ]
+        : []),
+    ];
+    const note = keyNote(holding);
     return {
       granted: true,
       workspace: name,
       hosts,
       files_mounted: filesMountedFor(record),
-      keys: entries.filter((e) => e.auth).map(formatHostSpec),
-      ...(leftOut.length
-        ? {
-            message: `left out ${leftOut.join(', ')}: it resolves to a loopback or cloud metadata address, which a workspace may never reach`,
-          }
-        : hosts.length
-          ? {}
-          : { message: `workspace ${name} has no network now, and reads /files again` }),
+      keys: holding.map(formatHostSpec),
+      ...(note.length ? { note: note.join(' ') } : {}),
+      ...(messages.length ? { message: messages.join(' ') } : {}),
     };
   }
 
@@ -730,7 +862,7 @@ export class CodeService {
           ...(e.port !== undefined ? { port: e.port } : {}),
           ...(e.private ? { private: true } : {}),
           // That a key is held, never which (F.24).
-          ...(e.auth ? { auth: true } : {}),
+          ...(this.holdsKey(name, e) ? { auth: true } : {}),
         })),
       };
     });
@@ -1175,4 +1307,8 @@ export function fitStreams<T>(
     else lo = mid + 1;
   }
   return at(hi);
+}
+
+function sameSpec(a: HostSpec, b: HostSpec): boolean {
+  return a.host === b.host && a.port === b.port;
 }

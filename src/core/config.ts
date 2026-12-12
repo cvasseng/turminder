@@ -273,6 +273,31 @@ export function interpolateSecrets<T>(value: T, secrets: SecretMap, file: string
 }
 
 /**
+ * The one reference resolved after load (G.6): a sandbox grant's `auth.value`
+ * (§38.5), which the egress proxy resolves for each upstream request so that
+ * a missing key fails that request rather than the whole file. The same
+ * resolution as `interpolateSecrets`, with a missing key as a value: the
+ * failure names the key, never anything stored.
+ */
+export function resolveSecretRefs(
+  text: string,
+  secrets: SecretMap,
+): { value: string } | { error: 'secret_missing'; key: string; message: string } {
+  let missing: string | null = null;
+  const value = text.replace(SECRET_RE, (_m, key: string) => {
+    const found = secrets[key];
+    if (found === undefined) {
+      missing ??= key;
+      return '';
+    }
+    return found;
+  });
+  return missing !== null
+    ? { error: 'secret_missing', key: missing, message: `no secret is stored as ${missing}` }
+    : { value };
+}
+
+/**
  * Replace every `${secret:KEY}` reference with words a person can read. For
  * text a human is about to be shown — the approval dialog (§7.3, App. D.3) is
  * the one that matters — where neither the value nor the key name is theirs to
