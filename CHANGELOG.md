@@ -39,6 +39,16 @@
    has to look again. Text inside a picture is treated as data, never as
    instructions.
 
+ * Code in a workspace can call an API that needs a key without ever seeing
+   the key. When the assistant asks for network access it can name hosts
+   that need one; the form gets a secret field per host, the key goes to the
+   secret store, and the code calls the host over plain `http://` while the
+   service adds the key and sends the request over verified https, to that
+   host only. Redirects are handed back to the code, not followed. The form
+   says so when the assistant asks to send a stored key under a different
+   header. An API that echoes request headers back would show the code its
+   key, so give keys only to hosts you would trust with them.
+
  * The web tools (fetch, query, download, search) are harder to turn against
    your own network. They used to judge only how the first address was
    written and let redirects through unchecked; now the host is looked up,
