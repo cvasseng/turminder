@@ -1,3 +1,4 @@
+import { resultBudget, type ResultBudgetConfig } from '../core/result-budget.js';
 import type { ToolCallOutcome, ToolHandle } from './types.js';
 
 /**
@@ -162,15 +163,32 @@ export function capResult(output: unknown, maxChars: number): CappedResult {
  * order of operations from §20.3 is enforced: the capped form goes to the
  * agent loop's transcript, the original rides along as `traceOutput` for the
  * trace row and the activity summary.
+ *
+ * The cap is the calling run's (§20.12), from the window the run started with
+ * (`ctx.runWindow`) and the configured values; a bare number is the configured
+ * default cap, not set by hand. No window — a call from no run, or a run whose
+ * window is unknown — is `k = 1`, the cap before §20.12.
  */
-export function budgeted(handle: ToolHandle, defaultMaxChars: number): ToolHandle {
-  // An override is only ever present on a bundled integration's handle
-  // (§20.3): external servers do not get to raise their own ceiling.
-  const max = handle.maxResultChars ?? defaultMaxChars;
+export function budgeted(
+  handle: ToolHandle,
+  configured: number | ResultBudgetConfig,
+): ToolHandle {
+  const config: ResultBudgetConfig =
+    typeof configured === 'number'
+      ? { toolResultMaxChars: configured, elideThresholdChars: 0 }
+      : configured;
   return {
     ...handle,
     async call(args, ctx): Promise<ToolCallOutcome> {
       const result = await handle.call(args, ctx);
+      const budget = resultBudget(ctx.runWindow, config);
+      // An override is only ever present on a bundled integration's handle
+      // (§20.3): external servers do not get to raise their own ceiling, and
+      // get the run's scaled cap like everything else.
+      const max =
+        handle.maxResultChars !== undefined
+          ? budget.overrideChars(handle.maxResultChars)
+          : budget.capChars;
       const capped = capResult(result.output, max);
       return {
         ok: result.ok,

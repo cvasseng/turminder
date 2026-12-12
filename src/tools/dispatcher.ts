@@ -225,7 +225,13 @@ export class GrantedDispatcher implements ToolDispatcher {
       // that sent a model re-sending its writes (2026-08-30).
       const outcome = await handle.call(
         call.args,
-        call.signal ? { ...this.ctx, signal: call.signal } : this.ctx,
+        call.signal || call.runWindow !== undefined
+          ? {
+              ...this.ctx,
+              ...(call.signal ? { signal: call.signal } : {}),
+              ...(call.runWindow !== undefined ? { runWindow: call.runWindow } : {}),
+            }
+          : this.ctx,
       );
       // The tool's real result when the transcript form was capped (§20.3):
       // a cut-off string would hide the very keys the no-op test reads.

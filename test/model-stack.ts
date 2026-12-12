@@ -4,8 +4,17 @@ import { ModelGateway } from '../src/model/gateway.js';
 import { ModelRouter } from '../src/model/router.js';
 import { InferenceScheduler } from '../src/model/scheduler.js';
 import type { DispatchCall, DispatchResult, ToolDispatcher } from '../src/model/dispatcher.js';
+import type { ObservedContextStore } from '../src/model/types.js';
 
-export function gatewayFor(baseUrl: string, opts: { concurrency?: number } = {}): ModelGateway {
+export function gatewayFor(
+  baseUrl: string,
+  opts: {
+    concurrency?: number;
+    /** G.2 `context_size`; absent, the window is unknown (§20.11). */
+    contextSize?: number;
+    observed?: ObservedContextStore;
+  } = {},
+): ModelGateway {
   const router = new ModelRouter(
     ModelsYamlSchema.parse({
       endpoints: [
@@ -15,11 +24,16 @@ export function gatewayFor(baseUrl: string, opts: { concurrency?: number } = {})
           classes: ['fast', 'best'],
           caps: ['json', 'tools'],
           ...(opts.concurrency ? { concurrency: opts.concurrency } : {}),
+          ...(opts.contextSize ? { context_size: opts.contextSize } : {}),
         },
       ],
     }),
   );
-  return new ModelGateway(router, new InferenceScheduler(1));
+  return new ModelGateway(
+    router,
+    new InferenceScheduler(1),
+    opts.observed ? { observedContext: opts.observed } : {},
+  );
 }
 
 /** A dispatcher that records calls and answers from a canned map. */

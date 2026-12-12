@@ -32,12 +32,6 @@ export const CODE_NPROC = 256;
 export const CODE_TMP_MB = 256;
 /** The `/dev/shm` tmpfs: ordinary programs (Python's multiprocessing) expect one. */
 export const CODE_SHM_MB = 64;
-/**
- * Per stream in a result: the first third and the last two thirds (§38.3).
- * Small, so a whole result fits `tool_result_max_chars` (§20.3) — the complete
- * output is in `.run/`, which is what `head`, `tail` and `rg` are for.
- */
-export const CODE_OUTPUT_MAX_CHARS = 1_500;
 /** The `files` a call writes before running, in total. */
 export const CODE_FILES_ARG_MAX_KB = 256;
 /**
@@ -360,8 +354,8 @@ export class Sandbox {
    */
   run(req: RunRequest): Promise<RunOutcome> {
     const started = Date.now();
-    const stdout = new StreamCapture(CODE_OUTPUT_MAX_CHARS);
-    const stderr = new StreamCapture(CODE_OUTPUT_MAX_CHARS);
+    const stdout = new StreamCapture(req.outputMaxChars);
+    const stderr = new StreamCapture(req.outputMaxChars);
     return new Promise<RunOutcome>((resolve) => {
       let ended: 'timeout' | 'stopped' | null = null;
       let child: ChildProcess;
@@ -380,6 +374,7 @@ export class Sandbox {
           exitCode: null,
           stdout: stdout.result('stdout'),
           stderr: stderr.result('stderr'),
+          held: { stdout: stdout.held(), stderr: stderr.held() },
           durationMs: Date.now() - started,
         });
         return;
@@ -437,6 +432,7 @@ export class Sandbox {
           exitCode: code,
           stdout: stdout.result('stdout'),
           stderr: stderr.result('stderr'),
+          held: { stdout: stdout.held(), stderr: stderr.held() },
           durationMs: Date.now() - started,
         };
         if (ended) resolve({ outcome: ended, ...base });
@@ -465,12 +461,73 @@ export interface RunRequest {
   stderrFd: number | null;
   /** Each saved stream stops here (`code_file_max_mb`). */
   saveMaxBytes: number;
+  /**
+   * Each stream in the result: the first third and the last two thirds
+   * (§38.3). Not a constant: it follows the calling run's result cap
+   * (§20.12, `code_output_max_chars`); `code.run` cuts further if escapes
+   * would still overrun it. The complete output is in `.run/`, which is what
+   * `head`, `tail` and `rg` are for.
+   */
+  outputMaxChars: number;
 }
 
 export interface CapturedStream {
   text: string;
   /** Chars left out of `text`, when it was capped. */
   omitted: number;
+}
+
+/**
+ * What a capture still holds of one stream: its first chars, its last ones,
+ * and how many it saw in all. Enough to cut it again, shorter, without the
+ * stream (§20.12) — the whole of it is in `.run/` regardless.
+ */
+export interface HeldStream {
+  head: string;
+  tail: string;
+  total: number;
+}
+
+const isHighSurrogate = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLowSurrogate = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+
+/**
+ * A held stream as a result carries it, at `keep` chars of output: whole when
+ * it fits, else the first third and the last two thirds joined by the line
+ * that points at `.run/<name>` (§38.3). `keep` may be anything up to the size
+ * the capture held; 0 leaves only that line. A cut never splits a surrogate
+ * pair, so a stream may keep one char less than `keep`.
+ */
+export function renderStream(
+  name: 'stdout' | 'stderr',
+  held: HeldStream,
+  keep: number,
+): CapturedStream {
+  const contiguous = held.total === held.head.length + held.tail.length;
+  if (held.total <= keep && contiguous) return { text: held.head + held.tail, omitted: 0 };
+  const h = Math.floor(keep / 3);
+  const t = keep - h;
+  let head: string;
+  let tail: string;
+  if (contiguous) {
+    const whole = held.head + held.tail;
+    head = whole.slice(0, h);
+    tail = t > 0 ? whole.slice(whole.length - t) : '';
+  } else {
+    head = held.head.slice(0, h);
+    // `slice(-0)` is the whole string: a zero-sized tail keeps nothing.
+    tail = t > 0 ? held.tail.slice(-t) : '';
+  }
+  // A cut between the halves of a surrogate pair would leave a lone half,
+  // which `JSON.stringify` writes as `\udXXX` and a strict parser refuses:
+  // each cut backs off by one instead, and the omitted count includes it.
+  if (isHighSurrogate(head.charCodeAt(head.length - 1))) head = head.slice(0, -1);
+  if (isLowSurrogate(tail.charCodeAt(0))) tail = tail.slice(1);
+  const omitted = held.total - head.length - tail.length;
+  return {
+    text: `${head}\n… [${omitted} chars omitted — the whole output is in .run/${name}: head, tail or rg it] …\n${tail}`,
+    omitted,
+  };
 }
 
 export interface RunOutcome {
@@ -480,6 +537,8 @@ export interface RunOutcome {
   exitCode: number | null;
   stdout: CapturedStream;
   stderr: CapturedStream;
+  /** What the captures hold, for cutting the streams again to fit (§20.12). */
+  held: { stdout: HeldStream; stderr: HeldStream };
   durationMs: number;
 }
 
@@ -510,16 +569,19 @@ export class StreamCapture {
     }
     if (!rest) return;
     this.tail += rest;
-    if (this.tail.length > this.tailMax * 2) this.tail = this.tail.slice(-this.tailMax);
+    // `slice(-0)` is the whole string: a zero-sized tail keeps nothing.
+    if (this.tail.length > this.tailMax * 2) this.tail = this.lastOf(this.tail);
+  }
+
+  private lastOf(text: string): string {
+    return this.tailMax > 0 ? text.slice(-this.tailMax) : '';
+  }
+
+  held(): HeldStream {
+    return { head: this.head, tail: this.tail, total: this.total };
   }
 
   result(name: 'stdout' | 'stderr'): CapturedStream {
-    if (this.total <= this.maxChars) return { text: this.head + this.tail, omitted: 0 };
-    const tail = this.tail.slice(-this.tailMax);
-    const omitted = this.total - this.head.length - tail.length;
-    return {
-      text: `${this.head}\n… [${omitted} chars omitted — the whole output is in .run/${name}: head, tail or rg it] …\n${tail}`,
-      omitted,
-    };
+    return renderStream(name, this.held(), this.maxChars);
   }
 }

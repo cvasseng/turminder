@@ -262,6 +262,67 @@ describe('tool-result budget at the hub boundary (§20.3)', () => {
     expect(JSON.stringify(result.traceOutput)).toContain(huge);
   });
 
+  /**
+   * The same numbers at the run's window (§20.12): the cap, a document tool's
+   * override and an external server's cap, each pinned at five windows. A run
+   * with no window is the 4000 above, to the character.
+   */
+  const WINDOWS: [string, number | undefined, number, number][] = [
+    // label, run window, cap, a 20k override
+    ['unknown', undefined, 4000, 20_000],
+    ['32,768', 32_768, 4000, 20_000],
+    ['65,536', 65_536, 8000, 40_000],
+    ['192,000', 192_000, 23_400, 117_100],
+    ['10,000,000', 10_000_000, 32_000, 120_000],
+  ];
+  const ctxAt = (runWindow: number | undefined) => ({
+    runId: null,
+    eventId: null,
+    ...(runWindow !== undefined ? { runWindow } : {}),
+  });
+
+  it.each(WINDOWS)(
+    'at a %s window the excerpt is the scaled cap, and the trace keeps the original',
+    async (_l, w, cap) => {
+      const big = { body: 'x'.repeat(200_000) };
+      const r = await budgeted(handle('web.fetch', big), 4000).call({}, ctxAt(w));
+      const out = r.output as { _truncated: boolean; excerpt: string; hint: string };
+      expect(out._truncated).toBe(true);
+      expect(out.excerpt).toHaveLength(cap);
+      expect(out.hint).toBe(TRUNCATION_HINT);
+      expect(r.traceOutput).toBe(big);
+      expect(r.truncatedFrom).toBe(JSON.stringify(big).length);
+    },
+  );
+
+  it.each(WINDOWS)(
+    'at a %s window a declared override scales the same way, to its own ceiling',
+    async (_l, w, _cap, override) => {
+      const big = { body: 'y'.repeat(200_000) };
+      const r = await budgeted(handle('files.read', big, 20_000), 4000).call({}, ctxAt(w));
+      expect((r.output as { excerpt: string }).excerpt).toHaveLength(override);
+    },
+  );
+
+  it.each(WINDOWS)(
+    'at a %s window an external MCP result gets the scaled cap and no override',
+    async (_l, w, cap) => {
+      const huge = 'z'.repeat(200_000);
+      const external: ToolHandle = {
+        name: 'bulky.dump',
+        description: 'returns far too much',
+        tier: 'ro',
+        inputSchema: { type: 'object', properties: {} },
+        source: 'bulky',
+        external: true,
+        call: async () => ({ ok: true, output: { text: huge } }),
+      };
+      const r = await budgeted(external, 4000).call({}, ctxAt(w));
+      expect((r.output as { excerpt: string }).excerpt).toHaveLength(cap);
+      expect(JSON.stringify(r.traceOutput)).toContain(huge);
+    },
+  );
+
   it('order of operations: the trace shows the tool, the transcript shows the cap', async () => {
     h = await bootService({ onboarded: true, watchFiles: false, dataDefaults: {} });
     // web.fetch returns a page far over the budget.
@@ -438,9 +499,16 @@ describe('mid-run elision of stale large results (§20.4)', () => {
     expect(JSON.stringify([messages[0], messages[1]])).toBe(before);
   });
 
-  it('a tool-heavy run ends with stubs where the early results were', async () => {
-    h = await bootService({ onboarded: true, watchFiles: false });
-    // Six turns, each fetching something large, then an answer.
+  /**
+   * §20.12: with a known window, elision waits until the estimated prompt is
+   * half of it; with an unknown one it does not wait. So the rule is proven
+   * where it fires — the unknown window, and a 32k window the fake says is
+   * more than half full — and shown to wait below that line.
+   */
+  const fourPages = async (
+    window: number | null,
+    reportedPrompt?: number,
+  ): Promise<{ results: unknown[]; eventId: string }> => {
     const page = 'p'.repeat(3000);
     const fetchImpl = (async (url: any) => {
       if (String(url).includes('example.test')) {
@@ -448,82 +516,124 @@ describe('mid-run elision of stale large results (§20.4)', () => {
       }
       return globalThis.fetch(url);
     }) as unknown as typeof globalThis.fetch;
-    await h.cleanup();
-    h = await bootService({ onboarded: true, watchFiles: false, fetch: fetchImpl });
+    h = await bootService({
+      onboarded: true,
+      watchFiles: false,
+      fetch: fetchImpl,
+      contextSize: window,
+    });
 
     let calls = 0;
+    const usage = reportedPrompt ? { usage: { prompt: reportedPrompt, completion: 5 } } : {};
     h.fake.always((req) => {
       if (req.body.tools && calls < 4) {
         calls += 1;
         return {
           toolCalls: [{ name: 'web.fetch', args: { url: `http://example.test/${calls}` } }],
+          ...usage,
         };
       }
-      return { text: 'Read them all.' };
+      return { text: 'Read them all.', ...usage };
     });
     const sent = h.service.chat.send({ text: 'read four pages' });
     await drain(h);
-
-    // The wire format the endpoint actually received: one tool message per
-    // result, its content the serialized value.
     const final = h.fake.requests.at(-1)!.body.messages as { role: string; content: string }[];
-    const results = final
-      .filter((m) => m.role === 'tool')
-      .map((m) => JSON.parse(m.content) as Record<string, unknown>);
+    return {
+      results: final
+        .filter((m) => m.role === 'tool')
+        .map((m) => JSON.parse(m.content) as Record<string, unknown>),
+      eventId: sent.eventId,
+    };
+  };
+
+  it('a tool-heavy run on a known window below half of it elides nothing (§20.12)', async () => {
+    const { results } = await fourPages(32_768);
     expect(results.length).toBe(4);
-    const serialized = JSON.stringify(results);
-    // The early ones are stubs; the most recent are still there in full.
-    expect(serialized).toContain('[[elided:');
-    expect(results.filter((r: any) => typeof r === 'string').length).toBeGreaterThan(0);
-    expect(results.filter((r: any) => typeof r !== 'string').length).toBeGreaterThan(0);
-
-    // And the trace still has the originals (§20.3/§20.4).
-    const traced = h.service.repos.trace
-      .forEvent(sent.eventId)
-      .filter((t) => t.kind === 'tool_call')
-      .map((t) => (t.data as any).result_excerpt)
-      .join('\n');
-    expect(traced).toContain('pppp');
-    expect(traced).not.toContain('[[elided:');
+    expect(JSON.stringify(results)).not.toContain('[[elided:');
+    expect(results.every((r: any) => typeof r !== 'string')).toBe(true);
   });
 
-  it('a fetched skill survives the whole run, whole, with no re-fetch', async () => {
-    h = await bootService({ onboarded: true, watchFiles: false });
-    // Bigger than the elision threshold and older than its age by the end:
-    // under the old rule this was a stub by turn 4, and the observed model
-    // answered by fetching it again (2026-09-11).
-    const body = `# Long skill\n\n${'guidance. '.repeat(400)}`;
-    fs.writeFileSync(
-      path.join(h.app.home.skillsDir, 'long-thing.md'),
-      `---\nname: long-thing\ndescription: A long one.\n---\n\n${body}\n`,
-      'utf8',
-    );
-    let calls = 0;
-    h.fake.always((req) => {
-      if (!req.body.tools) return { text: 'ok' };
-      calls += 1;
-      if (calls === 1)
-        return { toolCalls: [{ name: 'skills.fetch', args: { name: 'long-thing' } }] };
-      if (calls <= 4) return { toolCalls: [{ name: 'time.now', args: {} }] };
-      return { text: 'Done, following the skill.' };
-    });
-    h.service.chat.send({ text: 'use the long skill' });
-    await drain(h);
+  it.each([
+    ['an unknown window', null, undefined],
+    ['a 32k window past its half-window line', 32_768, 17_000],
+  ])(
+    'a tool-heavy run on %s ends with stubs where the early results were',
+    async (_l, window, prompt) => {
+      const { results, eventId } = await fourPages(window, prompt);
+      const sent = { eventId };
 
-    const final = h.fake.requests.at(-1)!.body.messages as { role: string; content: unknown }[];
-    const results = final
-      .filter((m) => m.role === 'tool')
-      .map((m) => String(m.content))
-      .join('\n');
-    expect(results).toContain('guidance. guidance.');
-    expect(results).not.toContain('[[elided: skills.fetch');
-    // And it never had to ask twice — the point of keeping it. Counted by the
-    // wire-safe name (`tool-names.ts` sends dots as `__`), so this counts the
-    // calls the endpoint was actually asked to make, not the prose in the
-    // system prompt that also says "skills.fetch".
-    const asks = JSON.stringify(final).split('skills__fetch').length - 1;
-    expect(asks).toBe(1);
-  });
+      // The wire format the endpoint actually received: one tool message per
+      // result, its content the serialized value.
+      expect(results.length).toBe(4);
+      const serialized = JSON.stringify(results);
+      // The early ones are stubs; the most recent are still there in full.
+      expect(serialized).toContain('[[elided:');
+      expect(results.filter((r: any) => typeof r === 'string').length).toBeGreaterThan(0);
+      expect(results.filter((r: any) => typeof r !== 'string').length).toBeGreaterThan(0);
+
+      // And the trace still has the originals (§20.3/§20.4).
+      const traced = h.service.repos.trace
+        .forEvent(sent.eventId)
+        .filter((t) => t.kind === 'tool_call')
+        .map((t) => (t.data as any).result_excerpt)
+        .join('\n');
+      expect(traced).toContain('pppp');
+      expect(traced).not.toContain('[[elided:');
+    },
+  );
+
+  it.each([
+    ['an unknown window', null, undefined],
+    ['a 32k window past its half-window line', 32_768, 17_000],
+  ])(
+    'a fetched skill survives the whole run on %s, whole, with no re-fetch',
+    async (_l, window, prompt) => {
+      // Where elision runs at all (§20.12): below a known window's half-window
+      // line nothing is elided, and this would pass for the wrong reason.
+      h = await bootService({ onboarded: true, watchFiles: false, contextSize: window });
+      const usage = prompt ? { usage: { prompt, completion: 5 } } : {};
+      // Bigger than the elision threshold and older than its age by the end:
+      // under the old rule this was a stub by turn 4, and the observed model
+      // answered by fetching it again (2026-09-11).
+      const body = `# Long skill\n\n${'guidance. '.repeat(400)}`;
+      fs.writeFileSync(
+        path.join(h.app.home.skillsDir, 'long-thing.md'),
+        `---\nname: long-thing\ndescription: A long one.\n---\n\n${body}\n`,
+        'utf8',
+      );
+      let calls = 0;
+      h.fake.always((req) => {
+        if (!req.body.tools) return { text: 'ok' };
+        calls += 1;
+        if (calls === 1)
+          return {
+            toolCalls: [{ name: 'skills.fetch', args: { name: 'long-thing' } }],
+            ...usage,
+          };
+        if (calls <= 4) return { toolCalls: [{ name: 'time.now', args: {} }], ...usage };
+        return { text: 'Done, following the skill.', ...usage };
+      });
+      h.service.chat.send({ text: 'use the long skill' });
+      await drain(h);
+
+      const final = h.fake.requests.at(-1)!.body.messages as {
+        role: string;
+        content: unknown;
+      }[];
+      const results = final
+        .filter((m) => m.role === 'tool')
+        .map((m) => String(m.content))
+        .join('\n');
+      expect(results).toContain('guidance. guidance.');
+      expect(results).not.toContain('[[elided: skills.fetch');
+      // And it never had to ask twice — the point of keeping it. Counted by the
+      // wire-safe name (`tool-names.ts` sends dots as `__`), so this counts the
+      // calls the endpoint was actually asked to make, not the prose in the
+      // system prompt that also says "skills.fetch".
+      const asks = JSON.stringify(final).split('skills__fetch').length - 1;
+      expect(asks).toBe(1);
+    },
+  );
 
   it('a skill comes back whole rather than cut at the default cap', async () => {
     h = await bootService({ onboarded: true, watchFiles: false });

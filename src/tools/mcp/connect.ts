@@ -341,6 +341,12 @@ export class McpConnection {
               event_id: ctx.eventId,
               conversation_id: ctx.conversationId ?? null,
               handler_name: ctx.handlerName ?? null,
+              // The run's window (§20.12), for the bundled tools that size what
+              // they return by it (`code.run`'s streams). Not an external
+              // server's business: the hub caps its results either way.
+              ...(!this.external && ctx.runWindow !== undefined
+                ? { run_window: ctx.runWindow }
+                : {}),
             },
           },
         },

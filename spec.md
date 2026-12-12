@@ -2946,7 +2946,7 @@ the result reaches the agent loop — so it covers bundled integrations and
 external MCP servers identically:
 
 - Serialize the output. If it exceeds `tool_result_max_chars` (App. A,
-  default 4000) and is a list, it is **cut at whole items** (below);
+  default 4000, scaled to the run's window by §20.12) and is a list, it is **cut at whole items** (below);
   otherwise the transcript receives instead:
 
 ```jsonc
@@ -3061,6 +3061,8 @@ tool if you need it again. Never copy this marker into a tool call]]"
   *important* has misread this paragraph. External MCP tools never declare it
   — nothing out there authors this run's instructions.
 - The trace is untouched: it recorded the original at call time (§20.3).
+- Both numbers here scale with the window, and elision waits until the
+  window is half used (§20.12).
 - Interaction with §20.3: the cap bounds any single result at 4000 chars,
   so elision targets the 2000–4000 band and, more importantly, the *sum*
   of many mid-size results in long tool-heavy runs.
@@ -3536,6 +3538,67 @@ treats the window as a budget it manages, not a wall it hits.
   it in full again. The trace keeps the real result (§20.3).
 - Applies to every agent-loop run, handlers included: an unattended
   handler fills its window the same way.
+
+### 20.12 Result budgets scale with the window (normative)
+
+§20.3's cap and §20.4's elision were sized for a 32k-token window and held
+there by hand. An install whose model has six times that was being made to
+work through the same keyhole: on a 192k endpoint a sandbox run's output
+was cut at 1,500 characters and the model re-ran a command three times to
+read three short files (2026-12-12). Owner's call the same day: relax what
+is stripped from results in proportion to the window; leave §20.11's
+budget and compaction as they are.
+
+- **The scale.** `k = W / result_scale_reference_tokens` (App. A: 32,768),
+  never below 1, where `W` is the effective window (§20.11) of the endpoint
+  the run resolved to **when the run started**. It is fixed for the run: a
+  budget that moved mid-run would re-cut nothing already in the transcript
+  and would make two identical calls return different shapes. `W` unknown
+  → `k = 1`, which is exactly the behaviour before this section.
+- **The cap (§20.3)** is `tool_result_max_chars × k`, rounded down to a
+  hundred, at most `tool_result_max_chars_ceiling`. A tool's declared
+  `maxResultChars` scales the same way, at most
+  `tool_result_override_ceiling`. External MCP tools get the scaled cap
+  and still no override. Everything else in §20.3 is unchanged: lists are
+  cut at whole items, the hint, `truncated_from` on the trace, the trace
+  recording the original.
+- **Elision (§20.4)** changes in two ways. Its size threshold is
+  `elide_threshold_chars × k`. And it **waits for pressure**: nothing is
+  elided while the estimated prompt (§20.11's estimate) is under
+  `elide_start_fraction` of `W`. Elision buys space with a prefix
+  reprocess, and below that line there is nothing to buy. The wait ends
+  once per run: after the line is crossed elision runs on every later turn
+  of that run, monotonic as before. At very large windows (about half a
+  million tokens and up) the scaled threshold passes the cap's ceiling, so
+  only override-sized results are ever elided and §20.11's compaction is
+  the relief; that is accepted. `W` unknown → no
+  waiting, as before.
+- **The sandbox's streams (§38.3)** follow the cap, not a constant: each
+  stream gets `floor((cap − 1000) / 2)` characters, which is 1,500 at
+  `k = 1`. That is a size in characters of output; written into a
+  result, a newline or a quote costs two, so a stream of many short lines
+  can still overrun. When the serialized result would exceed the cap, both
+  streams are cut further by the same amount (head and tail kept in the
+  same proportion, the omitted count corrected) until it fits, so a
+  `code.run` result always arrives as itself and never as an excerpt of
+  itself (the one exception: when its other fields alone exceed the cap —
+  a full list of refused hosts with very long names at a small window —
+  the hub's excerpt applies as to any result). A cut never splits a
+  character. A cap set by hand below 1,000 leaves the streams nothing: they
+  carry only the line that points at `.run/`.
+- **A value set by hand is used as set.** `tool_result_max_chars` or
+  `elide_threshold_chars` present in `data_defaults` (G.1) is not scaled,
+  at any window: someone chose it.
+- **What it costs, said once:** a larger result is more tokens for the
+  server to read each turn. The cap is still a cap. A run on a local
+  endpoint that fetches a great deal will be slower than before and will
+  have what it fetched.
+
+| `W` | `k` | cap | document tools | a sandbox stream | elision starts |
+|---|---|---|---|---|---|
+| unknown / ≤ 32,768 | 1 | 4,000 | 20,000 | 1,500 | at once (unknown) / at half the window |
+| 65,536 | 2 | 8,000 | 40,000 | 3,500 | at half the window |
+| 192,000 | 5.86 | 23,400 | 117,100 | 11,200 | at half the window |
 
 ---
 
@@ -8452,7 +8515,10 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `pair_poll_interval_s` | 2s | §24.4 — the gate's claim poll |
 | `whoami_confirm_ms` | 1500 ms | §24.4 — the pause before the second look that condemns a stored token |
 | Trace payload retention | 90 days | §13.1 |
-| Tool-result transcript cap (`tool_result_max_chars`) | 4000 chars serialized; per-tool `maxResultChars` override, never for external MCP | §20.3 |
+| Tool-result transcript cap (`tool_result_max_chars`) | 4000 chars serialized at the reference window; per-tool `maxResultChars` override, never for external MCP | §20.3, scaled by §20.12 |
+| `result_scale_reference_tokens` | 32,768 | §20.12 — the window the result budgets were sized for; `k = W /` this, never below 1 |
+| `tool_result_max_chars_ceiling` / `tool_result_override_ceiling` | 32,000 / 120,000 chars | §20.12 — the most a scaled cap, and a scaled per-tool override, may reach |
+| `elide_start_fraction` | 0.5 | §20.12 — share of the window the prompt must reach before §20.4 elides anything |
 | Elision threshold (`elide_threshold_chars`) | 2000 chars serialized | §20.4 |
 | Elision age (`elide_after_turns`) | ≥ 2 assistant turns old | §20.4 |
 | Chat core namespaces (`chat.core_namespaces`) | `[memory, files, schedule, deliver, time, weather, web, skills]` | §21.2 |
@@ -8521,7 +8587,7 @@ stated otherwise. All JSON stored in SQLite is stored as TEXT.
 | `code.memory_mb` | 2048 | §38.2 — address space (`ulimit -v`) |
 | `code.workspace_max_mb` | 512 | §38.1 — above it runs cannot write |
 | `code_file_max_mb` / `code_nproc` / `code_tmp_mb` / `code_shm_mb` | 256 / 256 / 256 / 64 | §38.2 — one file, processes, the `/tmp` tmpfs, the `/dev/shm` tmpfs |
-| `code_output_max_chars` | 1,500 per stream | §38.3 — first third + last two thirds; small so a whole result fits `tool_result_max_chars` (§20.3) — the complete output is in `.run/`, which is what `head`, `tail` and `rg` are for |
+| `code_output_max_chars` | 1,500 per stream at the reference window, `floor((cap − 1000) / 2)` in general (§20.12) | §38.3 — first third + last two thirds; sized so a whole result fits the run's result cap (§20.3) — the complete output is in `.run/`, which is what `head`, `tail` and `rg` are for |
 | `code_files_arg_max_kb` / `code_files_max_keys` / `code_files_key_max_chars` | 256 KB of content in total / 100 keys / 1024 chars a key | §38.3 — the `files` a call writes before running; the key limits keep a call from stalling the service on thousands of paths |
 | `code_max_concurrent` | 2 | §38.3 — runs at once, across workspaces |
 | `code_max_workspaces` | 50 | §38.1 — workspaces that may exist; the bound on what the sandbox can hold on disk is this times `code.workspace_max_mb`, plus what one run can write before its quota is next measured |

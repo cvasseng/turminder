@@ -15,6 +15,11 @@ export interface BootOptions extends ServiceOptions {
   /** Write identity.md + personality.md, i.e. onboarding already done. */
   onboarded?: boolean;
   caps?: string[];
+  /**
+   * The fake endpoint's G.2 `context_size`; default 32,768. `null` leaves it
+   * out, so the window is unknown (§20.11) — what §20.12 calls `k = 1`.
+   */
+  contextSize?: number | null;
   /** Extra lines merged into config/turminder.yaml under data_defaults. */
   dataDefaults?: Record<string, string | number>;
   /** Extra top-level config/turminder.yaml sections, e.g. `files`. */
@@ -66,7 +71,7 @@ export async function bootService(opts: BootOptions = {}): Promise<ServiceHarnes
             url: fakeUrl,
             classes: ['fast', 'best'],
             caps: opts.caps ?? ['json', 'tools'],
-            context_size: 32768,
+            ...(opts.contextSize === null ? {} : { context_size: opts.contextSize ?? 32768 }),
           },
         ],
         embedding: { url: fake.baseUrl },
@@ -93,6 +98,7 @@ export async function bootService(opts: BootOptions = {}): Promise<ServiceHarnes
     configured: _c,
     onboarded: _o,
     caps: _caps,
+    contextSize: _cs,
     dataDefaults: _dd,
     config: _cfg,
     channels: _ch,

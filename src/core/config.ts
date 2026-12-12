@@ -391,6 +391,12 @@ export interface Settings {
   toolResultMaxChars: number;
   /** Size above which a stale tool result is elided mid-run (§20.4). */
   elideThresholdChars: number;
+  /**
+   * Set when `data_defaults` names the value (§20.12): someone chose it, so it
+   * is used as set at every window rather than scaled with the run's.
+   */
+  toolResultMaxCharsSet?: boolean;
+  elideThresholdCharsSet?: boolean;
   /** How many assistant turns old a result must be before elision. */
   elideAfterTurns: number;
   /** Consecutive empty results per namespace before the §20.9 note. */
@@ -678,8 +684,14 @@ export function resolveSettings(
   }
   if (d.schedule_grace_s !== undefined) s.scheduleGraceS = d.schedule_grace_s;
   if (d.form_timeout_s !== undefined) s.formTimeoutS = d.form_timeout_s;
-  if (d.tool_result_max_chars !== undefined) s.toolResultMaxChars = d.tool_result_max_chars;
-  if (d.elide_threshold_chars !== undefined) s.elideThresholdChars = d.elide_threshold_chars;
+  if (d.tool_result_max_chars !== undefined) {
+    s.toolResultMaxChars = d.tool_result_max_chars;
+    s.toolResultMaxCharsSet = true;
+  }
+  if (d.elide_threshold_chars !== undefined) {
+    s.elideThresholdChars = d.elide_threshold_chars;
+    s.elideThresholdCharsSet = true;
+  }
   if (d.elide_after_turns !== undefined) s.elideAfterTurns = d.elide_after_turns;
   if (d.futile_streak_threshold !== undefined) {
     s.futileStreakThreshold = d.futile_streak_threshold;

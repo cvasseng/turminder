@@ -11,6 +11,7 @@ import {
   Sandbox,
   StreamCapture,
   buildBwrapArgs,
+  renderStream,
   type HostLayout,
   type SandboxInput,
 } from '../src/code/sandbox.js';
@@ -263,6 +264,40 @@ describe('StreamCapture', () => {
       `${all.slice(0, 4000)}\n… [${omitted} chars omitted — the whole output is in .run/stdout: head, tail or rg it] …\n${all.slice(-8000)}`,
     );
   });
+
+  it('never splits a surrogate pair, at any cut, and counts what it dropped', () => {
+    // Astral characters are two UTF-16 units each: a cut at an odd offset
+    // would leave half of one, which JSON writes as a lone `\\udXXX` that a
+    // strict parser refuses.
+    const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    const emoji = '😀🚀🌍🎉'.repeat(500);
+    for (const max of [60, 300]) {
+      const c = new StreamCapture(max);
+      // Pushed in chunks that split pairs too, as a decoder never would.
+      for (let i = 0; i < emoji.length; i += 7) c.push(emoji.slice(i, i + 7));
+      const held = c.held();
+      for (let keep = 0; keep <= max; keep += 1) {
+        const r = renderStream('stdout', held, keep);
+        expect(lone.test(r.text), `keep ${keep} of ${max}`).toBe(false);
+        expect(JSON.stringify(r.text)).not.toMatch(/\\ud[89a-f]/i);
+        const kept = r.text.split('\n… [')[0]!.length + r.text.split('it] …\n')[1]!.length;
+        expect(r.omitted).toBe(emoji.length - kept);
+        expect(kept).toBeLessThanOrEqual(keep);
+        expect(kept).toBeGreaterThanOrEqual(keep - 2);
+      }
+    }
+  });
+
+  it('keeps nothing but the hint at a size of zero (a hand-set cap under 1000, §20.12)', () => {
+    // `slice(-0)` is the whole string: without the guard a zero-sized tail
+    // would hand back everything it was meant to drop.
+    const c = new StreamCapture(0);
+    for (let i = 0; i < 50; i += 1) c.push('0123456789');
+    expect(c.result('stderr')).toEqual({
+      text: '\n… [500 chars omitted — the whole output is in .run/stderr: head, tail or rg it] …\n',
+      omitted: 500,
+    });
+  });
 });
 
 /* ── live: what is inside, and what is not ──────────────────────────────── */
@@ -414,9 +449,35 @@ live(`the sandbox, live${SKIP_NOTE}`, () => {
       expect(fs.readFileSync(path.join(dir, '.run', stream), 'utf8')).toBe(
         whole.slice(0, 1000),
       );
-      // The result's own cap is applied to the whole stream, not the saved one.
-      expect(r[stream].endsWith(whole.slice(-1000))).toBe(true);
+      // The result's own cap is applied to the whole stream, not the saved one:
+      // its tail is the stream's last characters, far past the saved 1000.
+      // (Two newline-dense streams overrun a 4000-char result, so §20.12 cuts
+      // both a little further to fit; the tail is shorter than 1000, never cut
+      // from the saved file.)
+      expect(r[stream].endsWith(whole.slice(-600))).toBe(true);
     }
+    expect(JSON.stringify(r).length).toBeLessThanOrEqual(4000);
+  });
+
+  it('a cap set by hand below 1,000 leaves each stream only its pointer (§20.12)', async () => {
+    const f = fixture();
+    // Replaces the scaffold's settings before anything has read them.
+    fs.writeFileSync(
+      f.home.path('config', 'turminder.yaml'),
+      'data_defaults:\n  tool_result_max_chars: 800\n',
+    );
+    const r = (await f.code.run(
+      { workspace: 'tiny', command: 'seq 1 100; echo oops >&2' },
+      { ...ctx, runWindow: 192_000 },
+    )) as any;
+    expect(r.exit_code).toBe(0);
+    expect(r.stdout).toBe(
+      '\n… [292 chars omitted — the whole output is in .run/stdout: head, tail or rg it] …\n',
+    );
+    expect(r.stderr).toBe(
+      '\n… [5 chars omitted — the whole output is in .run/stderr: head, tail or rg it] …\n',
+    );
+    expect(r.truncated).toEqual({ stdout: 292, stderr: 5 });
   });
 
   it('an abort kills everything the run started, and says stopped', async () => {

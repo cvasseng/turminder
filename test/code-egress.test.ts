@@ -1282,17 +1282,19 @@ describe('nothing past the one message is kept (§38.4, round 8)', () => {
             c.on('data', (d) => (got += d.toString()));
             c.on('close', () => done({ closedMs: Date.now() - t0, got }));
             c.write(first + burst);
-            setTimeout(() => c.destroy(), 5000);
+            setTimeout(() => c.destroy(), 15_000);
           }),
       ),
     );
     expect(closed.every((c) => c.got === '')).toBe(true);
-    expect(Math.max(...closed.map((c) => c.closedMs))).toBeLessThan(2000);
+    // ~0.8 s alone, over 1 s under a parallel suite; the old behaviour never
+    // closed them at all, so the headroom costs the guard nothing.
+    expect(Math.max(...closed.map((c) => c.closedMs))).toBeLessThan(8000);
     await new Promise((r) => setTimeout(r, 100));
     expect(proxy.inFlight()).toEqual({ slots: 0, lookups: 0, connects: 0, upstreams: 0 });
     gc();
     expect(heapMb() - before).toBeLessThan(40);
-  }, 20_000);
+  }, 30_000);
 });
 
 describe('a half-close after a complete request is answered; a client that is gone is not waited for', () => {

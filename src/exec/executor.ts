@@ -159,6 +159,7 @@ export class HandlerExecutor {
         elision: {
           thresholdChars: config.settings.elideThresholdChars,
           afterTurns: config.settings.elideAfterTurns,
+          ...(config.settings.elideThresholdCharsSet ? { thresholdSetByHand: true } : {}),
         },
         futileThreshold: config.settings.futileStreakThreshold,
         futileTargetThreshold: config.settings.futileTargetThreshold,

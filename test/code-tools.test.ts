@@ -6,10 +6,17 @@ import { Config, DEFAULT_SETTINGS } from '../src/core/config.js';
 import { openDataHome } from '../src/core/datadir.js';
 import { SystoolRegistry } from '../src/core/systools.js';
 import { FileStore } from '../src/files/store.js';
-import { Sandbox } from '../src/code/sandbox.js';
+import { Sandbox, StreamCapture } from '../src/code/sandbox.js';
+import { resultBudget } from '../src/core/result-budget.js';
+import { CODE_DENIED_HOSTS_MAX, CODE_EGRESS_HOSTS_MAX } from '../src/code/egress.js';
 import { SETTINGS_PINNED_KEYS } from '../src/tools/paths.js';
 import { manifestsFor } from '../src/tools/integrations/registry.js';
-import { CodeService, codeServiceFor, type CodeDeps } from '../src/tools/integrations/code.js';
+import {
+  CodeService,
+  codeServiceFor,
+  fitStreams,
+  type CodeDeps,
+} from '../src/tools/integrations/code.js';
 import { bootService, type ServiceHarness } from './service-harness.js';
 import { runCli, tmpDir } from './helpers.js';
 
@@ -79,6 +86,72 @@ describe('Linux only (§38)', () => {
       'code.request_network',
     ]);
   });
+});
+
+describe("a result fits the run's cap, network rows and all (§20.12)", () => {
+  // The rest of a result is not only a few keys: a granted workspace's run
+  // carries as many `denied_hosts` and `egress` rows as App. A allows, each
+  // with a long name. The re-cut has to make room for those too.
+  // Ordinary names (~30 chars). At the App. A maxima with names near 253
+  // chars the rows alone exceed a 4000 cap, and no cut of the streams helps.
+  const host = (i: number) => `api-${i}.service-mirror.example.test`;
+  const network = {
+    network: Array.from({ length: 5 }, (_, i) => host(100 + i)),
+    denied_hosts: Array.from({ length: CODE_DENIED_HOSTS_MAX }, (_, i) => host(i)),
+    denied_more: 37,
+    egress: Array.from({ length: CODE_EGRESS_HOSTS_MAX }, (_, i) => ({
+      host: host(50 + i),
+      requests: 1234,
+      bytes_out: 123_456_789,
+      bytes_in: 987_654_321,
+    })),
+  };
+  const kinds: [string, string][] = [
+    ['newline-dense', 'row of the input\n'],
+    ['quote-dense', '"q"\n'],
+    ['control characters', '\u0001\u001b'],
+    // Astral characters: two units each, so a cut can land inside a pair.
+    ['astral characters', '😀a🚀'],
+  ];
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const windows = [undefined, 32_768, 65_536, 192_000, 10_000_000];
+
+  for (const [kind, unit] of kinds) {
+    it.each(windows)(`a ${kind} run at window %s fits`, (w) => {
+      const budget = resultBudget(w, DEFAULT_SETTINGS);
+      const capture = () => {
+        const c = new StreamCapture(budget.codeStreamChars);
+        c.push(unit.repeat(Math.ceil(60_000 / unit.length)));
+        return c;
+      };
+      const out = capture();
+      const err = capture();
+      const outcome = {
+        stdout: out.result('stdout'),
+        stderr: err.result('stderr'),
+        held: { stdout: out.held(), stderr: err.held() },
+      };
+      const build = (stdout: { text: string; omitted: number }, stderr: typeof stdout) => ({
+        workspace: 'w',
+        exit_code: 0,
+        stdout: stdout.text,
+        stderr: stderr.text,
+        truncated: { stdout: stdout.omitted, stderr: stderr.omitted },
+        duration_ms: 12_345,
+        files_mounted: true,
+        ...network,
+      });
+      const r = fitStreams(outcome, budget.capChars, build);
+      expect(JSON.stringify(r).length).toBeLessThanOrEqual(budget.capChars);
+      expect(lone.test(r.stdout) || lone.test(r.stderr)).toBe(false);
+      // Deterministic: the same held streams give the same result.
+      expect(fitStreams(outcome, budget.capChars, build)).toEqual(r);
+      // Cut by the same amount: both streams kept the same number of chars.
+      const total = outcome.held.stdout.total;
+      expect(total - r.truncated.stdout).toBe(total - r.truncated.stderr);
+      expect(r.truncated.stdout).toBeGreaterThan(total - budget.codeStreamChars);
+    });
+  }
 });
 
 describe('the grant and the pin (F.7, §35.1.1)', () => {
@@ -231,6 +304,120 @@ live(`code.run, live${SKIP_NOTE}`, () => {
     const dir = f.code.workspaces.dir('loud');
     expect(fs.readFileSync(path.join(dir, '.run', 'stdout'), 'utf8')).toBe(whole);
     expect(fs.readFileSync(path.join(dir, '.run', 'stderr'), 'utf8')).toBe('1\n2\n3\n4\n5\n');
+  });
+
+  /**
+   * The streams follow the calling run's cap (§20.12, §38.3): `floor((cap −
+   * 1000) / 2)` each, pinned at five windows. No window is the 1,500 above.
+   */
+  const STREAMS: [string, number | undefined, number, number][] = [
+    // label, run window, the run's cap, chars per stream
+    ['unknown', undefined, 4000, 1500],
+    ['32,768', 32_768, 4000, 1500],
+    ['65,536', 65_536, 8000, 3500],
+    ['192,000', 192_000, 23_400, 11_200],
+    ['10,000,000', 10_000_000, 32_000, 15_500],
+  ];
+  const ctxAt = (runWindow: number | undefined) => ({
+    ...ctx,
+    ...(runWindow !== undefined ? { runWindow } : {}),
+  });
+
+  it.each(STREAMS)(
+    "at a %s window each stream is cut at the run's share of its cap",
+    async (_l, w, _cap, stream) => {
+      const f = fixture();
+      const r = (await f
+        .tool('code.run')
+        .execute({ workspace: 'loud', command: 'seq 1 20000; seq 1 5 >&2' }, ctxAt(w))) as any;
+      const whole = Array.from({ length: 20000 }, (_, i) => `${i + 1}\n`).join('');
+      expect(r.truncated).toEqual({ stdout: whole.length - stream });
+      const head = Math.floor(stream / 3);
+      expect(r.stdout.startsWith(whole.slice(0, head))).toBe(true);
+      expect(r.stdout.endsWith(whole.slice(-(stream - head)))).toBe(true);
+      expect(r.stdout).toContain('the whole output is in .run/stdout: head, tail or rg it] …');
+    },
+  );
+
+  /**
+   * A result always arrives as itself (§20.12): a stream of output that
+   * escapes to more characters than it has — newlines and quotes cost two,
+   * control characters six — is cut further until the whole result fits the
+   * run's cap. Fails without the re-cut: each of these overruns at some
+   * window and the hub turns the result into an excerpt of itself.
+   */
+  const DENSE: [string, string][] = [
+    [
+      'newline-dense',
+      'for i in $(seq 1 3000); do echo "processed row $i of the input"; echo "warning: row $i had an empty field" >&2; done',
+    ],
+    ['quote-dense', `yes '"q"' | head -c 60000; yes '"q"' | head -c 60000 >&2`],
+    [
+      'control characters',
+      `head -c 60000 /dev/zero | tr '\\0' '\\1'; head -c 60000 /dev/zero | tr '\\0' '\\33' >&2`,
+    ],
+  ];
+  const omittedIn = (text: string) => Number(/… \[(\d+) chars omitted/.exec(text)?.[1]);
+
+  for (const [kind, command] of DENSE) {
+    it.each(STREAMS)(
+      `at a %s window a ${kind} result fits the run's cap, as itself`,
+      async (_l, w, cap, stream) => {
+        const f = fixture();
+        const r = (await f
+          .tool('code.run')
+          .execute({ workspace: 'loud', command }, ctxAt(w))) as any;
+        const size = JSON.stringify(r).length;
+        expect(size, `serialised result is ${size} chars`).toBeLessThanOrEqual(cap);
+        expect(r).not.toHaveProperty('_truncated');
+        expect(r.exit_code).toBe(0);
+        for (const name of ['stdout', 'stderr'] as const) {
+          // The count in the marker and in `truncated` agree, and both say
+          // at least as much as the formula alone would have left out.
+          expect(r.truncated[name]).toBe(omittedIn(r[name]));
+          expect(r.truncated[name]).toBeGreaterThanOrEqual(60_000 - stream);
+          expect(r[name]).toContain(
+            `the whole output is in .run/${name}: head, tail or rg it] …`,
+          );
+        }
+      },
+    );
+  }
+
+  it.each(STREAMS)(
+    'at a %s window ordinary output is cut exactly as the formula says, no further',
+    async (_l, w, cap, stream) => {
+      const f = fixture();
+      // Long lines: few escapes, so both streams at their size fit as they are.
+      const line = 'x'.repeat(199);
+      const r = (await f.tool('code.run').execute(
+        {
+          workspace: 'plain',
+          command: `for i in $(seq 1 400); do echo ${line}; echo ${line} >&2; done`,
+        },
+        ctxAt(w),
+      )) as any;
+      expect(r.truncated).toEqual({ stdout: 80_000 - stream, stderr: 80_000 - stream });
+      expect(JSON.stringify(r).length).toBeLessThanOrEqual(cap);
+    },
+  );
+
+  it('a 10,000-character output is whole on a 192k run and cut on a 32k one', async () => {
+    const f = fixture();
+    // 2,000 lines of four digits and a newline: exactly 10,000 characters.
+    const command = 'seq 1000 2999';
+    const whole = Array.from({ length: 2000 }, (_, i) => `${i + 1000}\n`).join('');
+    expect(whole).toHaveLength(10_000);
+    const wide = (await f
+      .tool('code.run')
+      .execute({ workspace: 'w', command }, ctxAt(192_000))) as any;
+    expect(wide.stdout).toBe(whole);
+    expect(wide).not.toHaveProperty('truncated');
+    const narrow = (await f
+      .tool('code.run')
+      .execute({ workspace: 'w', command }, ctxAt(32_768))) as any;
+    expect(narrow.truncated).toEqual({ stdout: 10_000 - 1500 });
+    expect(narrow.stdout).toContain('[8500 chars omitted');
   });
 
   it('refuses a timeout_s above the max at the edge', () => {
@@ -691,3 +878,50 @@ live(
     }, 30_000);
   },
 );
+
+/* ── the streams follow the run's window, end to end (§20.12) ─────────── */
+
+live(`a chat run's window reaches the sandbox's streams${SKIP_NOTE}`, () => {
+  let h: ServiceHarness | undefined;
+  afterEach(async () => {
+    await h?.cleanup();
+    h = undefined;
+  });
+
+  // Loop → dispatcher → hub → the in-process MCP transport → code.run: the
+  // window rides each hop. Fails if any one drops it — the run would get the
+  // 1,500-char streams of an unknown window.
+  it.each([
+    [192_000, false],
+    [32_768, true],
+  ])('a 10,000-character output on a %s-token run is cut: %s', async (window, cut) => {
+    h = await bootService({
+      onboarded: true,
+      watchFiles: false,
+      runSources: false,
+      contextSize: window,
+    });
+    let asked = false;
+    h.fake.always((req) => {
+      if (req.body.tools && !asked) {
+        asked = true;
+        return {
+          toolCalls: [{ name: 'code.run', args: { workspace: 'w', command: 'seq 1000 2999' } }],
+        };
+      }
+      return { text: 'ran it' };
+    });
+    h.service.chat.send({ text: 'run it' });
+    await h.service.queue.drain();
+    const tool = (h.fake.requests.at(-1)!.body.messages as { role: string; content: string }[])
+      .filter((m) => m.role === 'tool')
+      .map((m) => JSON.parse(m.content) as { stdout: string; truncated?: unknown })[0]!;
+    const whole = Array.from({ length: 2000 }, (_, i) => `${i + 1000}\n`).join('');
+    if (cut) {
+      expect(tool.truncated).toEqual({ stdout: 8500 });
+    } else {
+      expect(tool.stdout).toBe(whole);
+      expect(tool).not.toHaveProperty('truncated');
+    }
+  });
+});

@@ -17,6 +17,12 @@ export interface DispatchCall {
    * for it (§35.3.3). Absent means nobody is keeping time.
    */
   onConfirmWait?: (waiting: boolean) => void;
+  /**
+   * The effective window the run started with (§20.12), handed to the tool as
+   * `ToolContext.runWindow` so the result budget scales with it. Absent when
+   * the window is unknown, which is the budget before §20.12.
+   */
+  runWindow?: number;
 }
 
 export interface DispatchResult {

@@ -277,8 +277,15 @@ export class ToolHub {
    * the catalog.
    */
   async refresh(): Promise<void> {
-    // Read once per refresh: the cap is a service setting, not a per-call one.
-    const maxChars = this.config.settings.toolResultMaxChars;
+    // Read once per refresh: the configured values are service settings; only
+    // the window they scale with is per call — the calling run's (§20.12).
+    const { toolResultMaxChars, elideThresholdChars, toolResultMaxCharsSet } =
+      this.config.settings;
+    const budget = {
+      toolResultMaxChars,
+      elideThresholdChars,
+      ...(toolResultMaxCharsSet ? { toolResultMaxCharsSet } : {}),
+    };
     const listed = new Map<string, ToolHandle[]>();
     for (const conn of this.connections.values()) {
       try {
@@ -288,7 +295,7 @@ export class ToolHub {
         // is itself a transcript marker never reaches the tool.
         listed.set(
           conn.name,
-          (await conn.listTools()).map((h) => budgeted(placeholderGuarded(h), maxChars)),
+          (await conn.listTools()).map((h) => budgeted(placeholderGuarded(h), budget)),
         );
       } catch (e) {
         l.warn({ source: conn.name, err: errMessage(e) }, 'listing tools failed');

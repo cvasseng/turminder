@@ -11,6 +11,7 @@ import {
 import type { Config } from '../../core/config.js';
 import type { DataHome } from '../../core/datadir.js';
 import { log } from '../../core/logger.js';
+import { resultBudget } from '../../core/result-budget.js';
 import { nowIso } from '../../core/time.js';
 import type { SystoolRegistry } from '../../core/systools.js';
 import { FileStoreError, looksBinary, type FileStore } from '../../files/store.js';
@@ -29,6 +30,8 @@ import {
   CODE_WORKSPACE_MAX_ENTRIES,
   Sandbox,
   buildBwrapArgs,
+  renderStream,
+  type CapturedStream,
   type RunOutcome,
   type SandboxDeps,
 } from '../../code/sandbox.js';
@@ -309,6 +312,7 @@ export class CodeService {
         args.timeout_s ?? settings.codeTimeoutS,
         this.limits.timeoutMaxS,
       );
+      const budget = resultBudget(ctx.runWindow, settings);
       let outcome: RunOutcome;
       let traffic: EgressReport | null = null;
       try {
@@ -334,6 +338,10 @@ export class CodeService {
           stdoutFd: streams.stdout,
           stderrFd: streams.stderr,
           saveMaxBytes: this.limits.streamSaveMaxBytes,
+          // The calling run's result cap decides how much of each stream the
+          // result carries (§20.12): 1,500 at the reference window, more where
+          // the run has room for it.
+          outputMaxChars: budget.codeStreamChars,
         });
       } finally {
         fs.closeSync(streams.stdout);
@@ -360,42 +368,46 @@ export class CodeService {
       }
 
       if (outcome.outcome === 'timeout') {
-        return toolError(
-          'timeout',
-          `the run took longer than ${timeoutS}s and was killed with everything it started — the streams so far are below, and in .run/`,
-          { timeout_s: timeoutS, stdout: outcome.stdout.text, stderr: outcome.stderr.text },
+        return fitStreams(outcome, budget.capChars, (stdout, stderr) =>
+          toolError(
+            'timeout',
+            `the run took longer than ${timeoutS}s and was killed with everything it started — the streams so far are below, and in .run/`,
+            { timeout_s: timeoutS, stdout: stdout.text, stderr: stderr.text },
+          ),
         );
       }
 
-      const truncated = {
-        ...(outcome.stdout.omitted ? { stdout: outcome.stdout.omitted } : {}),
-        ...(outcome.stderr.omitted ? { stderr: outcome.stderr.omitted } : {}),
-      };
-      return {
-        workspace: name,
-        ...(created ? { created: true } : {}),
-        exit_code: outcome.exitCode ?? -1,
-        stdout: outcome.stdout.text,
-        stderr: outcome.stderr.text,
-        ...(Object.keys(truncated).length ? { truncated } : {}),
-        duration_ms: outcome.durationMs,
-        files_mounted: filesMounted,
-        network: egress ? entries.map(formatHostSpec) : [],
-        ...(traffic?.denied_hosts.length ? { denied_hosts: traffic.denied_hosts } : {}),
-        ...(traffic?.denied_more ? { denied_more: traffic.denied_more } : {}),
-        ...(traffic?.egress.length ? { egress: traffic.egress } : {}),
-        ...(entries.length && !egress
-          ? {
-              note: 'this workspace has granted hosts, but the network proxy is not running in this process, so this run had no network',
-            }
-          : {}),
-        ...(overQuota
-          ? {
-              over_quota: true,
-              note: `this workspace is over its ${settings.codeWorkspaceMaxMb} MB limit, so this run could not write files — delete what it no longer needs (rm in a run) to get writing back`,
-            }
-          : {}),
-      };
+      return fitStreams(outcome, budget.capChars, (stdout, stderr) => {
+        const truncated = {
+          ...(stdout.omitted ? { stdout: stdout.omitted } : {}),
+          ...(stderr.omitted ? { stderr: stderr.omitted } : {}),
+        };
+        return {
+          workspace: name,
+          ...(created ? { created: true } : {}),
+          exit_code: outcome.exitCode ?? -1,
+          stdout: stdout.text,
+          stderr: stderr.text,
+          ...(Object.keys(truncated).length ? { truncated } : {}),
+          duration_ms: outcome.durationMs,
+          files_mounted: filesMounted,
+          network: egress ? entries.map(formatHostSpec) : [],
+          ...(traffic?.denied_hosts.length ? { denied_hosts: traffic.denied_hosts } : {}),
+          ...(traffic?.denied_more ? { denied_more: traffic.denied_more } : {}),
+          ...(traffic?.egress.length ? { egress: traffic.egress } : {}),
+          ...(entries.length && !egress
+            ? {
+                note: 'this workspace has granted hosts, but the network proxy is not running in this process, so this run had no network',
+              }
+            : {}),
+          ...(overQuota
+            ? {
+                over_quota: true,
+                note: `this workspace is over its ${settings.codeWorkspaceMaxMb} MB limit, so this run could not write files — delete what it no longer needs (rm in a run) to get writing back`,
+              }
+            : {}),
+        };
+      });
     } finally {
       // Every return path, early ones included: nothing the run's proxy
       // started outlives it (§38.4). Closing twice returns the same report.
@@ -1118,4 +1130,49 @@ function asText(data: Buffer): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * A `code.run` result arrives as itself, never as the hub's excerpt of itself
+ * (§20.12). The streams were sized in characters of output, and a result
+ * spends two on every newline or quote and six on a control character, so a
+ * dense stream can still overrun the run's cap. Then both streams are cut
+ * further by the same number of characters — head and tail in the same
+ * proportion, the omitted count with them — from what the captures hold; the
+ * whole streams are in `.run/` regardless. A cut that fits is found by
+ * bisection, so the same run always gets the same result. Size is not
+ * monotonic in the cut (a whole stream gains its marker at a cut of 1), so it
+ * may cut more than strictly necessary, never less than fits. Should even
+ * empty streams not fit (a cap set by hand far below the rest of the result),
+ * the streams carry only their pointers and the hub does what it must.
+ */
+export function fitStreams<T>(
+  outcome: Pick<RunOutcome, 'stdout' | 'stderr' | 'held'>,
+  capChars: number,
+  build: (stdout: CapturedStream, stderr: CapturedStream) => T,
+): T {
+  const size = (r: T) => JSON.stringify(r).length;
+  const first = build(outcome.stdout, outcome.stderr);
+  if (size(first) <= capChars) return first;
+  const { held } = outcome;
+  // Characters of output each stream carries now.
+  const out = held.stdout.total - outcome.stdout.omitted;
+  const err = held.stderr.total - outcome.stderr.omitted;
+  const at = (cut: number) =>
+    build(
+      renderStream('stdout', held.stdout, Math.max(0, out - cut)),
+      renderStream('stderr', held.stderr, Math.max(0, err - cut)),
+    );
+  let lo = 1;
+  let hi = Math.max(out, err);
+  if (hi < 1) return first;
+  const most = at(hi);
+  if (size(most) > capChars) return most;
+  // `hi` always fits, and bisection only ever moves it to another cut that does.
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (size(at(mid)) <= capChars) hi = mid;
+    else lo = mid + 1;
+  }
+  return at(hi);
 }

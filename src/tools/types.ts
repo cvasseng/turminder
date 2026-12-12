@@ -22,6 +22,14 @@ export interface ToolContext {
    * form broker, which is what stops an abandoned form from ever writing.
    */
   signal?: AbortSignal;
+  /**
+   * The effective window, in tokens, of the endpoint the calling run resolved
+   * to when it started (§20.12); absent when unknown or when no run is
+   * calling. A fact about the run, not a model the hub needs to know about:
+   * the result cap and the sandbox's streams scale with it, and with it fixed
+   * for the run, two identical calls get the same shape.
+   */
+  runWindow?: number;
 }
 
 export const META_KEY = 'turminder';

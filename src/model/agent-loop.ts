@@ -14,6 +14,7 @@ import {
   type TurnResult,
 } from './gateway.js';
 import { emptyDispatcher, type DispatchResult, type ToolDispatcher } from './dispatcher.js';
+import { resultBudget } from '../core/result-budget.js';
 import {
   compactRung,
   cutNewestRound,
@@ -516,6 +517,29 @@ export async function runAgent(
     }
     return { ep, size: learnedWindow ?? gateway.contextWindow(ep) };
   };
+  /**
+   * The run's result budget (§20.12), fixed here, before the first call: the
+   * window of the endpoint the run resolved to as it started. A window learned
+   * mid-run budgets the calls (above) but never re-sizes results — a cap that
+   * moved would make two identical calls return different shapes, and the
+   * prefix the cache holds must not change because of it. Every tool call
+   * carries this window, and every elision pass uses this threshold and line.
+   */
+  const runWindow = windowFor().size;
+  const runBudget = req.elision
+    ? resultBudget(runWindow, {
+        // The cap is the hub's to apply; only the elision half is read here.
+        toolResultMaxChars: 0,
+        elideThresholdChars: req.elision.thresholdChars,
+        ...(req.elision.thresholdSetByHand ? { elideThresholdCharsSet: true } : {}),
+      })
+    : null;
+  const staleElision = req.elision
+    ? { ...req.elision, thresholdChars: runBudget!.elideThresholdChars }
+    : null;
+  // §20.12: with a known window, elision waits until the prompt is half of it;
+  // once it has started it runs every turn after, as it always did.
+  let elisionStarted = runBudget?.elideStartTokens === null;
 
   try {
     for (;;) {
@@ -539,14 +563,27 @@ export async function runAgent(
         break;
       }
 
-      // Before the call, not after: the point is to shrink what this turn sends.
-      if (req.elision) {
-        const dropped = elideStaleResults(messages, req.elision, neverElide);
-        if (dropped.length)
-          l.debug({ tools: dropped, turn: turns + 1 }, 'elided stale results');
-      }
       const system = typeof req.system === 'function' ? req.system() : req.system;
       const toolSet = dispatcher.toolSet();
+      // Before the call, not after: the point is to shrink what this turn sends.
+      if (staleElision) {
+        // Below the line there is nothing to buy with a prefix reprocess
+        // (§20.12), so the pass waits for pressure — measured the way the
+        // window budget measures it (§20.11).
+        if (!elisionStarted && runBudget!.elideStartTokens !== null) {
+          const est = estimateTokens(
+            lastCall,
+            requestChars(system, messages, toolSet),
+            charsPerToken,
+          );
+          elisionStarted = est >= runBudget!.elideStartTokens;
+        }
+        if (elisionStarted) {
+          const dropped = elideStaleResults(messages, staleElision, neverElide);
+          if (dropped.length)
+            l.debug({ tools: dropped, turn: turns + 1 }, 'elided stale results');
+        }
+      }
       const { ep: windowEp, size: W } = windowFor();
       contextWindow = W;
       const estimate = () =>
@@ -980,6 +1017,9 @@ export async function runAgent(
                 // rather than left on screen to write for nobody (§19.1).
                 signal: controller.signal,
                 onConfirmWait,
+                // The result budget is the run's (§20.12): the hub caps, and
+                // the sandbox sizes its streams, by the window it started with.
+                ...(runWindow !== undefined ? { runWindow } : {}),
               });
             } catch (e) {
               // A dispatcher that throws is a bug, but the run should survive it.

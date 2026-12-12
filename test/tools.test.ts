@@ -5,6 +5,7 @@ import YAML from 'yaml';
 import { z } from 'zod';
 import { globMatch, globMatchAny } from '../src/core/glob.js';
 import { Config } from '../src/core/config.js';
+import { McpServerSchema } from '../src/core/config-schemas.js';
 import { openDataHome, type DataHome } from '../src/core/datadir.js';
 import { FormBroker } from '../src/chat/forms.js';
 import { GrantedDispatcher } from '../src/tools/dispatcher.js';
@@ -203,7 +204,34 @@ describe('granted dispatcher (§11.4, App. F.7)', () => {
       // The request's own abort signal (§19.1) — the transport's, never `_meta`.
       signal: expect.any(AbortSignal),
     });
+    // The run's window (§20.12) crosses the same way, when the run has one.
+    await d.dispatch({ toolCallId: '2', name: 'ctx.peek', args: {}, runWindow: 192_000 });
+    expect(seen[1]).toMatchObject({ runId: 'run-1', runWindow: 192_000 });
     await contextConn.close();
+  });
+
+  it('sends the run window to bundled tools only, never to an external server', async () => {
+    const ext = await McpConnection.external(
+      McpServerSchema.parse({
+        name: 'echo',
+        transport: 'stdio',
+        command: ['node', path.resolve('test/fixtures/mcp-bare-server.mjs')],
+        env: { SERVER_LABEL: 'echo', TOOLS: 'create_issue', ECHO_META: '1' },
+      }),
+    );
+    try {
+      const [issue] = await ext.listTools();
+      const r = await issue!.call(
+        {},
+        { runId: 'run-1', eventId: 'event-1', runWindow: 192_000 },
+      );
+      const meta = (r.output as { meta: { turminder: Record<string, unknown> } }).meta;
+      // The run context still rides along; the window does not (§20.12).
+      expect(meta.turminder).toMatchObject({ run_id: 'run-1', event_id: 'event-1' });
+      expect(meta.turminder).not.toHaveProperty('run_window');
+    } finally {
+      await ext.close();
+    }
   });
 
   it('makes confirm-tier tools visible but denies them until phase 8', async () => {

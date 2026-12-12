@@ -22,8 +22,14 @@ import { capResult } from '../tools/budget.js';
  * stops the re-fetch loop.
  */
 export interface ElisionSettings {
+  /**
+   * App. A `elide_threshold_chars`, as configured. The agent loop scales it
+   * with the run's window (§20.12) before any pass sees it.
+   */
   thresholdChars: number;
   afterTurns: number;
+  /** Set in `data_defaults` (§20.12): used as set, at every window. */
+  thresholdSetByHand?: boolean;
 }
 
 export function isElidedMarker(value: unknown): boolean {

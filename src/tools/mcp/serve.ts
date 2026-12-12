@@ -13,6 +13,9 @@ function contextFromMeta(meta: unknown, signal?: AbortSignal): ToolContext {
     eventId: typeof raw?.event_id === 'string' ? raw.event_id : null,
     conversationId: typeof raw?.conversation_id === 'string' ? raw.conversation_id : null,
     handlerName: typeof raw?.handler_name === 'string' ? raw.handler_name : null,
+    ...(typeof raw?.run_window === 'number' && raw.run_window > 0
+      ? { runWindow: raw.run_window }
+      : {}),
     // The request's own signal, aborted when the caller cancels or times out
     // the call (§19.1) — never something a caller can put in `_meta`.
     ...(signal ? { signal } : {}),
